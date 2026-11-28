@@ -772,7 +772,7 @@ void RunSession(std::shared_ptr<Session> s, Settings settings, std::string fallb
 		summary = FormatSummary(*s, best, elapsed);
 		if (best)
 		{
-			command = "connect " + best->ConnectAddress(s->serverPort);
+			command = "connect \"" + best->ConnectAddress(s->serverPort) + "\"";
 			summary += std::string("  -> connecting via ") + KindName(best->kind) + " (" + best->ConnectAddress(s->serverPort) + ")\n";
 			inviteAddress = IsUdpKind(best->kind) ? MappedIpv4(best->udp.ip)
 				: best->kind == Kind::Eos ? best->eosAddress
@@ -786,7 +786,7 @@ void RunSession(std::shared_ptr<Session> s, Settings settings, std::string fallb
 		}
 		else if (!fallbackTarget.empty())
 		{
-			command = "connect " + fallbackTarget;
+			command = "connect \"" + fallbackTarget + "\"";
 			plainFallback = true;
 			summary += "  -> no path answered, falling back to a plain connect\n";
 			inviteAddress = MappedIpv4(s->candidates.front().udp.ip);
@@ -948,7 +948,7 @@ void ConnectBest(const std::string& targetIn)
 		++g_generation;
 		ReleaseActiveOverlay();
 		// Hostnames, IPv6 literals and fake addresses go straight to the engine.
-		Cbuf_AddText(ECommandTarget_t::CBUF_FIRST_PLAYER, ("connect " + target + "\n").c_str());
+		Cbuf_AddText(ECommandTarget_t::CBUF_FIRST_PLAYER, ("connect \"" + target + "\"\n").c_str());
 		return;
 	}
 	if (server->port == 0)
@@ -989,7 +989,7 @@ void ConnectBest(const std::string& targetIn)
 				s->inviteTarget = target;
 			}
 			Log("%s does not advertise p2p routes; connecting directly\n", target.c_str());
-			Cbuf_AddText(ECommandTarget_t::CBUF_FIRST_PLAYER, ("connect " + target + "\n").c_str());
+			Cbuf_AddText(ECommandTarget_t::CBUF_FIRST_PLAYER, ("connect \"" + target + "\"\n").c_str());
 			WatchChallengeHang([s] { return StillCurrent(s); }, target,
 				info.status == kHttpNotFound ? "it is not listed on the master server, so there is no NAT assistance"
 				: info.status == kHttpOk ? "its build does not advertise p2p routes"
