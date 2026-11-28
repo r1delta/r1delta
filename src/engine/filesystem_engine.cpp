@@ -1,0 +1,125 @@
+//===========================================================================//
+//
+// Purpose: Keeps the SDK's addon state in step with the engine's addon
+//          search path update.
+//
+//===========================================================================//
+#include "core/stdafx.h"
+#include "engine/filesystem_engine.h"
+#include "filesystem/basefilesystem.h"
+#include "filesystem/addonmanager.h"
+#include "filesystem/filecache.h"
+#include "filesystem/vpkmount.h"
+#include "filesystem/negative_path_cache.h"
+
+// Buffer size the engine uses for the 'MOD' path in the update.
+constexpr int FILESYSTEM_MOD_PATH_SIZE = 260;
+
+//-----------------------------------------------------------------------------
+// Purpose: gets the first 'MOD' search path, without its trailing separator
+//-----------------------------------------------------------------------------
+static bool FileSystem_GetModPath(CBaseFileSystem* const pFileSystem, std::filesystem::path& modDir)
+{
+	char szPath[FILESYSTEM_MOD_PATH_SIZE];
+	szPath[0] = '\0';
+	pFileSystem->GetSearchPath("MOD", false, szPath, sizeof(szPath));
+
+	string svPath(szPath);
+	const size_t nSeparator = svPath.find(';');
+	if (nSeparator != string::npos)
+		svPath.resize(nSeparator);
+
+	while (!svPath.empty() && (svPath.back() == '\\' || svPath.back() == '/'))
+		svPath.pop_back();
+
+	if (svPath.empty())
+		return false;
+
+	modDir = std::filesystem::path(svPath);
+	return true;
+}
+
+// Called after every addon search path update, on the main thread.
+static vector<void (*)(void)> s_vecAddonsChangedCallbacks;
+
+//-----------------------------------------------------------------------------
+// Purpose: registers a function to run after each addon search path update
+//-----------------------------------------------------------------------------
+void FileSystem_AddAddonsChangedCallback(void (*const pfnCallback)(void))
+{
+	s_vecAddonsChangedCallbacks.push_back(pfnCallback);
+}
+
+//-----------------------------------------------------------------------------
+// Purpose: brackets the engine's update while reconciliation publishes the
+//          selected loose files before the native asset reloads
+//-----------------------------------------------------------------------------
+static void FileSystem_UpdateAddonSearchPaths(CBaseFileSystem* pFileSystem)
+{
+	// Directories may have appeared since they were probed; the engine's
+	// update itself opens files below the new addon search paths.
+	FileSystem_InvalidateNegativePathCache();
+
+	std::filesystem::path modDir;
+	if (!FileSystem_GetModPath(pFileSystem, modDir))
+	{
+		Warning(eDLL_T::FS, "The filesystem has no 'MOD' search path; addons are not loaded.\n");
+		v_FileSystem_UpdateAddonSearchPaths(pFileSystem);
+		return;
+	}
+
+	AddonManager_SetModDirectory(modDir);
+
+	CModFileCache& cache = ModFileCache();
+	cache.BeginAddonSearchPathUpdate();
+
+	// The engine removes only what its own list of archives holds, which is
+	// empty in this build; the SDK's mounts are dropped here and the engine
+	// announces the enabled ones again through AddVPKFile.
+	VPKMount_RemoveAllAddons();
+
+	v_FileSystem_UpdateAddonSearchPaths(pFileSystem);
+
+	cache.EndAddonSearchPathUpdate();
+	FileSystem_InvalidateNegativePathCache();
+
+	for (void (*const pfnCallback)(void) : s_vecAddonsChangedCallbacks)
+	{
+		pfnCallback();
+	}
+}
+
+//-----------------------------------------------------------------------------
+// Purpose: the SDK's reconciliation replaces the engine's, so the list
+//          'Addons_GetList' reports is the one the engine loads: directories
+//          need an 'addoninfo.txt', archives must be VPK directory files
+//-----------------------------------------------------------------------------
+DECLARE_HOOK(ReconcileAddonListFile, "engine.dll + 0x177F30 : 48 89 54 24 10 48 89 4C 24 08 55 53 56 57 41 54 41 55 41 56 41 57",
+	[](auto&, CBaseFileSystem* /*pFileSystem*/, const char* pszModPath) -> void
+{
+	vector<AddonListEntry_t> vecEntries;
+	AddonManager_Reconcile(vecEntries);
+	ModFileCache().PublishAddonRoot(std::filesystem::path(pszModPath) / ADDONS_DIR_NAME);
+});
+
+//-----------------------------------------------------------------------------
+// Purpose: Addons_Apply runs the update on the game's filesystem
+//-----------------------------------------------------------------------------
+static void FileSystem_ApplyAddons()
+{
+	if (!g_pFullFileSystem)
+	{
+		Warning(eDLL_T::FS, "Addons cannot be applied before the filesystem is initialized.\n");
+		return;
+	}
+
+	// Init publishes this native CFileSystem_Stdio through its IFileSystem base.
+	FileSystem_UpdateAddonSearchPaths(static_cast<CBaseFileSystem*>(g_pFullFileSystem));
+}
+
+ON_DLL_LOAD("engine.dll", FileSystemAddonsSetup, [](CModule&)
+{
+	AddonManager_SetApplyCallback(&FileSystem_ApplyAddons);
+});
+
+DECLARE_HOOK(FileSystem_UpdateAddons, "engine.dll + 0x178AD0 : 48 89 4C 24 08 55 56 57 41 54 41 55 41 56 41 57 48 8D AC 24 00 F2 FF FF", &v_FileSystem_UpdateAddonSearchPaths, FileSystem_UpdateAddonSearchPaths);

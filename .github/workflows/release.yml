@@ -1,0 +1,288 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Compatibility tag version (e.g. v5.0.0)'
+        required: true
+        default: 'v5.0.0'
+      display_version:
+        description: 'Human-readable display version (defaults to version)'
+        required: false
+        default: ''
+      core_repo:
+        description: 'CORE content repository (owner/repo)'
+        required: false
+        default: 'r1delta/CORE'
+      core_ref:
+        description: 'CORE branch, tag, or commit SHA'
+        required: false
+        default: 'master'
+      update_repo_url:
+        description: 'GitHub repository URL embedded in r1delta.exe for Velopack updates'
+        required: false
+        default: 'https://github.com/r1delta/r1delta'
+      draft_release:
+        description: 'Create GitHub Release as draft'
+        type: boolean
+        default: true
+      publish_release:
+        description: 'Publish a GitHub Release on workflow_dispatch'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout SDK repository
+        uses: actions/checkout@v4
+        with:
+          path: sdk
+
+      - name: Checkout CORE content repository
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.core_repo || 'r1delta/CORE' }}
+          ref: ${{ inputs.core_ref || 'master' }}
+          token: ${{ secrets.CORE_REPO_TOKEN || github.token }}
+          path: core
+
+      - name: Resolve version identifiers and stamp r1dversion.h
+        id: ver
+        run: |
+          $isTag = '${{ github.ref_type }}' -eq 'tag'
+          $version = if ($isTag) { '${{ github.ref_name }}' } else { '${{ inputs.version }}' }
+          if ([string]::IsNullOrWhiteSpace($version)) { throw 'Version could not be resolved.' }
+          $display = '${{ inputs.display_version }}'
+          if ([string]::IsNullOrWhiteSpace($display)) { $display = $version }
+          $commit = (git -C sdk rev-parse --short=12 HEAD).Trim()
+          $packVersion = $version.TrimStart('v')
+          if ($packVersion -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
+            throw "Version '$version' is not valid SemVer for Velopack packVersion '$packVersion'."
+          }
+          $updateRepo = '${{ inputs.update_repo_url }}'
+          if ([string]::IsNullOrWhiteSpace($updateRepo)) { $updateRepo = 'https://github.com/r1delta/r1delta' }
+
+          "r1d_version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "r1d_display_version=$display" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "r1d_commit=$commit" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "pack_version=$packVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "update_repo_url=$updateRepo" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+          $hdr = Join-Path $PWD 'sdk\src\public\r1dversion.h'
+          $text = Get-Content -LiteralPath $hdr -Raw
+          $text = $text -replace '#define R1D_VERSION "[^"]*"', "#define R1D_VERSION `"$version`""
+          $text = $text -replace '#define R1D_DISPLAY_VERSION "[^"]*"', "#define R1D_DISPLAY_VERSION `"$display`""
+          $text = $text -replace '#define R1D_COMMIT "[^"]*"', "#define R1D_COMMIT `"$commit`""
+          [System.IO.File]::WriteAllText($hdr, $text, [System.Text.UTF8Encoding]::new($false))
+          Write-Host "Stamped r1dversion.h: version=$version display=$display commit=$commit pack=$packVersion"
+
+      - name: Setup MSVC x64 developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: amd64
+
+      - name: Setup Rust toolchain (for r1delta_iroh.dll)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Setup Go toolchain (for r1delta_tailcat.dll)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: sdk/src/networksystem/p2p/plugins/tailcat/go.mod
+
+      - name: Setup .NET SDK (for vpk CLI)
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Configure and build native SDK (Release)
+        run: |
+          $outRoot = (Join-Path $PWD 'native_out').Replace('\', '/')
+          cmake -S sdk -B build_release -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl -DCMAKE_LINKER=link.exe `
+            -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded `
+            "-DR1D_BINARY_DIR:PATH=$outRoot"
+          cmake --build build_release --parallel
+
+      - name: Run native unit tests
+        run: |
+          $testDir = Join-Path $PWD 'native_out\tests'
+          $tests = @(
+            'crash_report_minidump_tests.exe',
+            'dll_load_diagnostics_tests.exe',
+            'fastdl_tests.exe',
+            'filesystem_tests.exe',
+            'game_tests.exe',
+            'httpclient_tests.exe',
+            'p2p_tests.exe',
+            'rendering_tests.exe',
+            'scripterror_tests.exe',
+            'security_tests.exe'
+          )
+          foreach ($t in $tests) {
+            Write-Host "=== $t ==="
+            & (Join-Path $testDir $t)
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          Write-Host "=== hook_lifecycle_tests (client) ==="
+          & (Join-Path $testDir 'hook_lifecycle_tests.exe')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "=== hook_lifecycle_tests (dedicated) ==="
+          & (Join-Path $testDir 'hook_lifecycle_tests.exe') -dedicated
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "=== hook_lifecycle_tests (fail-first) ==="
+          $env:R1DELTA_HOOK_TEST_FAIL_FIRST = '1'
+          try {
+            & (Join-Path $testDir 'hook_lifecycle_tests.exe')
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Remove-Item Env:R1DELTA_HOOK_TEST_FAIL_FIRST -ErrorAction SilentlyContinue
+          }
+
+      - name: Build P2P overlay plugins (iroh + tailcat)
+        run: |
+          Push-Location sdk\src\networksystem\p2p\plugins\iroh
+          try {
+            cargo build --release --target x86_64-pc-windows-msvc
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally { Pop-Location }
+
+          Push-Location sdk\src\networksystem\p2p\plugins\tailcat
+          try {
+            $env:CGO_ENABLED = '1'
+            $env:GOOS = 'windows'
+            $env:GOARCH = 'amd64'
+            go build -buildmode=c-shared -ldflags='-s -w' -o r1delta_tailcat.dll .
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally { Pop-Location }
+
+      - name: Build GUI launcher (sdklauncher, .NET 4.7.2 + Velopack)
+        run: |
+          msbuild sdk\src\sdklauncher\sdklauncher.csproj `
+            -restore -p:RestorePackagesConfig=true `
+            -p:Configuration=Release -p:Platform=AnyCPU `
+            "-p:R1DVersion=${{ steps.ver.outputs.r1d_version }}" `
+            "-p:R1DDisplayVersion=${{ steps.ver.outputs.r1d_display_version }}" `
+            "-p:R1DCommit=${{ steps.ver.outputs.r1d_commit }}" `
+            "-p:R1DeltaUpdateRepoUrl=${{ steps.ver.outputs.update_repo_url }}"
+
+      - name: Run offline launcher tests
+        run: |
+          $launcher = Join-Path $PWD 'sdk\src\sdklauncher\bin\Release\r1delta.exe'
+          foreach ($script in @(
+            'sdk\tests\launcher\launcher_installer_integration_tests.ps1',
+            'sdk\tests\launcher\launcher_install_progress_tests.ps1',
+            'sdk\tests\launcher\fastdownload_httpclient_idle_tests.ps1',
+            'sdk\tests\launcher\fastdownload_process_cleanup_tests.ps1'
+          )) {
+            Write-Host "=== $script ==="
+            pwsh -NoProfile -ExecutionPolicy Bypass -File $script -LauncherPath $launcher
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Stage release payload and generate content_manifest.txt
+        run: |
+          $stage = Join-Path $PWD 'stage'
+          $stageMod = Join-Path $stage 'r1delta'
+          $stageDelta = Join-Path $stageMod 'bin_delta'
+          New-Item -ItemType Directory -Force -Path $stageDelta | Out-Null
+
+          # 1. Copy CORE content into stage\r1delta (excluding .git, bin_thirdparty, README, .gitignore)
+          $coreRoot = Join-Path $PWD 'core'
+          Get-ChildItem -LiteralPath $coreRoot -Force | Where-Object {
+            $_.Name -notin @('.git', '.gitignore', 'README.md', 'bin_thirdparty')
+          } | ForEach-Object {
+            Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $stageMod $_.Name) -Recurse -Force
+          }
+
+          # 2. Copy third-party runtime DLLs (EOS + Discord) into stage\r1delta\bin_delta
+          Copy-Item -Path (Join-Path $coreRoot 'bin_thirdparty\*.dll') -Destination $stageDelta -Force
+
+          # 3. Copy native SDK loaders and DLLs (no PDBs)
+          Copy-Item -LiteralPath (Join-Path $PWD 'native_out\Titanfall.exe') -Destination $stage -Force
+          Copy-Item -LiteralPath (Join-Path $PWD 'native_out\R1Delta_DS.exe') -Destination $stage -Force
+          Copy-Item -Path (Join-Path $PWD 'native_out\r1delta\bin_delta\*.dll') -Destination $stageDelta -Force
+
+          # 4. Copy P2P overlay plugins
+          Copy-Item -LiteralPath (Join-Path $PWD 'sdk\src\networksystem\p2p\plugins\iroh\target\x86_64-pc-windows-msvc\release\r1delta_iroh.dll') -Destination $stageDelta -Force
+          Copy-Item -LiteralPath (Join-Path $PWD 'sdk\src\networksystem\p2p\plugins\tailcat\r1delta_tailcat.dll') -Destination $stageDelta -Force
+
+          # 5. Copy GUI launcher + bundled curl
+          $launcherDir = Join-Path $PWD 'sdk\src\sdklauncher\bin\Release'
+          Copy-Item -LiteralPath (Join-Path $launcherDir 'r1delta.exe') -Destination $stage -Force
+          Copy-Item -LiteralPath (Join-Path $launcherDir 'r1delta.exe.config') -Destination $stage -Force
+          Copy-Item -LiteralPath (Join-Path $launcherDir 'tools') -Destination (Join-Path $stage 'tools') -Recurse -Force
+
+          # 6. Generate content_manifest.txt and verify pre-pack stage
+          pwsh -NoProfile -ExecutionPolicy Bypass -File sdk\ci\new_content_manifest.ps1 -ModDir $stageMod
+          pwsh -NoProfile -ExecutionPolicy Bypass -File sdk\ci\verify_release_payload.ps1 -StageDir $stage
+
+      - name: Package with Velopack (vpk 1.2.161) and verify artifacts
+        run: |
+          dotnet tool install -g vpk --version 1.2.161
+          $vpkOut = Join-Path $PWD 'release_out'
+          New-Item -ItemType Directory -Force -Path $vpkOut | Out-Null
+
+          vpk pack `
+            --packId R1Delta `
+            --packVersion "${{ steps.ver.outputs.pack_version }}" `
+            --packDir stage `
+            --mainExe r1delta.exe `
+            --runtime win-x64 `
+            --packTitle "R1Delta" `
+            --packAuthors "Interstellar Modding Corporation" `
+            --icon sdk\src\sdklauncher\icon1.ico `
+            --outputDir $vpkOut `
+            --delta BestSpeed
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          pwsh -NoProfile -ExecutionPolicy Bypass -File sdk\ci\verify_release_payload.ps1 `
+            -StageDir stage `
+            -PackageDir $vpkOut `
+            -PackagedPayload `
+            -ExpectedVersion "${{ steps.ver.outputs.pack_version }}"
+
+          # Archive debug PDBs separately from the user installer
+          $pdbStage = Join-Path $PWD 'pdb_stage'
+          New-Item -ItemType Directory -Force -Path $pdbStage | Out-Null
+          Get-ChildItem -LiteralPath (Join-Path $PWD 'native_out') -Recurse -File -Filter '*.pdb' | Copy-Item -Destination $pdbStage -Force
+          Compress-Archive -Path (Join-Path $pdbStage '*') -DestinationPath (Join-Path $PWD "r1delta-symbols-${{ steps.ver.outputs.r1d_version }}.zip") -Force
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: r1delta-release-${{ steps.ver.outputs.r1d_version }}
+          path: |
+            release_out/**
+            r1delta-symbols-${{ steps.ver.outputs.r1d_version }}.zip
+
+      - name: Publish GitHub Release
+        if: github.ref_type == 'tag' || inputs.publish_release == true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.r1d_version }}
+          name: R1Delta ${{ steps.ver.outputs.r1d_display_version }}
+          draft: ${{ github.ref_type == 'tag' && false || inputs.draft_release }}
+          files: |
+            release_out/RELEASES
+            release_out/releases.win.json
+            release_out/*-full.nupkg
+            release_out/*-delta.nupkg
+            release_out/*Setup.exe
+            release_out/*Portable.zip
+            r1delta-symbols-${{ steps.ver.outputs.r1d_version }}.zip

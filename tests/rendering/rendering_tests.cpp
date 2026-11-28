@@ -1,0 +1,27 @@
+//===========================================================================//
+//
+// Purpose: Engine-free region-cull and native HUD vertex ABI tests.
+//          Exits nonzero when any check fails.
+//
+//===========================================================================//
+#include "rendering_tests.h"
+
+#include <cstdio>
+
+int main()
+{
+	const int nRegionCull = RunRegionCullTests();
+	const int nEntGlow = RunEntGlowPolicyTests();
+	const int nPropDraw = RunR2LookPropDrawTests();
+	const int nHudwarpVertexAbi = RunHudwarpVertexAbiTests();
+	const int nTextureFormat = RunGfxTextureFormatTests();
+
+	if (nRegionCull != 0 || nEntGlow != 0 || nPropDraw != 0 || nHudwarpVertexAbi != 0 || nTextureFormat != 0)
+	{
+		std::printf("rendering tests failed\n");
+		return 1;
+	}
+
+	std::printf("All rendering tests passed\n");
+	return 0;
+}

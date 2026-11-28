@@ -1,0 +1,4 @@
+# Example: set( R1D_BINARY_DIR "C:/Games/R1Delta" )
+if( NOT DEFINED R1D_BINARY_DIR )
+    set( R1D_BINARY_DIR "@R1D_BINARY_DIR_DEFAULT@" )
+endif()

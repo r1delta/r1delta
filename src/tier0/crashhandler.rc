@@ -1,0 +1,5 @@
+// Sounds the crash handler plays on a client: one before the report is
+// written, one after it was opened. Paths are relative to the 'src' include
+// directory.
+CRASH_SOUND WAVE "tier0/crashhandler_snd_break1.wav"
+CRASH_SOUND2 WAVE "tier0/crashhandler_snd_break2.wav"

@@ -1,0 +1,19 @@
+# Build trees and outputs (anchored to the repository root: src/game is source)
+/build_intermediate/
+/build/
+/game/
+/lib/
+/.cache/
+
+# Local game-directory configuration
+/config.cmake
+
+# IDE and tool state
+.vs/
+*.user
+__pycache__/
+*.pyc
+
+# Test run artifacts
+/tests/e2e/out/
+

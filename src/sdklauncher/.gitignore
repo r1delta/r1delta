@@ -1,0 +1,4 @@
+# Restored NuGet packages and build output of the launcher
+packages/
+bin/
+obj/

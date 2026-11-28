@@ -1,0 +1,157 @@
+//=============================================================================//
+//
+// Purpose: Adjustments to the commands and variables the game ships with.
+//          They are applied while a game module registers the command, so
+//          every later lookup already sees the adjusted object.
+//
+//=============================================================================//
+#include "core/init.h"
+#include "tier1/convar.h"
+#include "tier1/cvar.h"
+#include "engine/cvar_engine.h"
+#include "security/command_policy.h"
+// Flags that keep a command out of the console: the engine refuses to run or
+// set development only commands, and hidden ones are left out of listings and
+// auto completion.
+constexpr int FCVAR_CONSOLE_HIDING_MASK = FCVAR_DEVELOPMENTONLY | FCVAR_HIDDEN;
+
+// Lowest mouse sensitivity the options menu and the console accept; the game
+// ships with a minimum of 1.
+constexpr float M_SENSITIVITY_MIN = 0.01f;
+
+// 'sv_portal_players' reads as this number whatever it is set to. The shipped
+// configuration (cfg/autoexec_delta.cfg) sets it to 12.
+constexpr float SV_PORTAL_PLAYERS_FORCED = 18.0f;
+
+// R1Delta's graphics defaults (docs/FEATURES.md REND-04): the values are in
+// cfg/autoexec_delta.cfg; these variables ship as cheats (flags 0x4000 in
+// materialsystem_dx11.dll, engine.dll and client.dll), which a config could
+// not set. r_lod_switch_scale (engine flags 0x10) only needs the hiding flags
+// cleared, as every client variable. docs/RENDER_PARITY.md, "mp_colony bushes".
+static const char* const s_ConfigSettableCheats[] =
+{
+	"mat_rimlightnearstrength",
+	"mat_rimlightfarstrength",
+	"model_fadeRangeFraction",
+	"model_defaultFadeDistMin",
+	"model_defaultFadeDistScale",
+};
+
+// 'cl_cmdrate' ships with a maximum of 100 (engine.dll 0x1615C6); R1Delta
+// sets 9999 (cfg/autoexec_delta.cfg, docs/FEATURES.md NET-23), so the client
+// sends one command packet per frame.
+constexpr float CL_CMDRATE_MAX = 9999.0f;
+
+//-----------------------------------------------------------------------------
+// Purpose: change callback of 'sv_portal_players'
+//-----------------------------------------------------------------------------
+static void SvPortalPlayers_Changed(IConVar* pIConVar, const char* /*pOldValue*/, float /*flOldValue*/, ChangeUserData_t /*pUserData*/)
+{
+	static_cast<ConVar*>(pIConVar)->SetNumericValueDirect(SV_PORTAL_PLAYERS_FORCED);
+}
+
+//-----------------------------------------------------------------------------
+// Purpose: true for the commands the SDK itself registers, which keep the
+//          flags they were declared with
+//-----------------------------------------------------------------------------
+static bool ConVar_IsOwnedBySDK(const ConCommandBase* const pCommandBase)
+{
+	return pCommandBase->GetDLLIdentifier() == ConVar_GetDLLIdentifier();
+}
+
+//-----------------------------------------------------------------------------
+// Purpose: adjusts a command of the game before the cvar system registers it
+// Input  : *pCommandBase - command a module passed to RegisterConCommand
+//-----------------------------------------------------------------------------
+void ConVar_AdjustShipped(ConCommandBase* const pCommandBase)
+{
+	if (ConVar_IsOwnedBySDK(pCommandBase))
+		return;
+
+	const char* const pszName = pCommandBase->GetName();
+
+	if (!pszName)
+		return;
+
+	// Development only and hidden commands are usable from the console and
+	// configs and show up in 'find' on both client and dedicated server
+	// (e.g. fps_max, sv_portal_players, save_enable, fatal_script_errors,
+	// sv_stressbots). The split screen commands keep the flag: a remote
+	// client's 'ss_disconnect <n>' reads past the client table on a listen
+	// host (docs/HARDENING.md row 15).
+	if (strcmp(pszName, "ss_connect") != 0 && strcmp(pszName, "ss_disconnect") != 0)
+		pCommandBase->RemoveFlags(FCVAR_CONSOLE_HIDING_MASK);
+
+	if (!pCommandBase->IsCommand() && !strcmp(pszName, "m_sensitivity"))
+	{
+		static_cast<ConVar*>(pCommandBase)->SetMin(M_SENSITIVITY_MIN);
+	}
+
+	// Legacy Source net_File transfers are dead in TFO, yet cl_allowupload 1 lets a
+	// server force SMB/UNC file opens (IP + NTLM leak). Default upload/download off.
+	if (!pCommandBase->IsCommand() &&
+		(!strcmp(pszName, "cl_allowupload") || !strcmp(pszName, "sv_allowupload") || !strcmp(pszName, "sv_allowdownload")))
+	{
+		ConVar* const pConVar = static_cast<ConVar*>(pCommandBase);
+		pConVar->SetDefault("0");
+		pConVar->SetValue(0);
+	}
+
+	if (!IsDedicated() && !pCommandBase->IsCommand())
+	{
+		for (const char* const pszCheat : s_ConfigSettableCheats)
+		{
+			if (!strcmp(pszName, pszCheat))
+			{
+				pCommandBase->RemoveFlags(FCVAR_CHEAT);
+				break;
+			}
+		}
+
+		if (!strcmp(pszName, "cl_cmdrate"))
+			static_cast<ConVar*>(pCommandBase)->SetMax(CL_CMDRATE_MAX);
+
+		// Addons may replace autoexec_delta.cfg without setting con_enable.
+		// Make console access a client default; later user/config values,
+		// including an explicit 0, still take precedence.
+		if (!strcmp(pszName, "con_enable"))
+		{
+			ConVar* const pConVar = static_cast<ConVar*>(pCommandBase);
+			pConVar->SetDefault("1");
+			pConVar->SetValue(1);
+		}
+	}
+
+	// Commands servers send that must run under the server-command
+	// restriction (security/command_policy.h).
+	if (SecServerCmd_NeedsServerCanExecute(pszName))
+		pCommandBase->AddFlags(FCVAR_SERVER_CAN_EXECUTE);
+}
+
+//-----------------------------------------------------------------------------
+// Purpose: adjusts a command of the game after the cvar system registered it;
+//          a variable that shares its name with an earlier one is linked to
+//          that one by now
+// Input  : *pCommandBase - command a module passed to RegisterConCommand
+//-----------------------------------------------------------------------------
+void ConVar_AdjustShippedRegistered(ConCommandBase* const pCommandBase)
+{
+	SecConVar_OnRegistered(pCommandBase);
+
+	if (ConVar_IsOwnedBySDK(pCommandBase) || pCommandBase->IsCommand())
+		return;
+
+	const char* const pszName = pCommandBase->GetName();
+
+	if (pszName && !strcmp(pszName, "sv_portal_players"))
+	{
+		// The client and the server module both declare this variable; the
+		// callback lands on the one they share and is installed once.
+		ConVar* const pConVar = static_cast<ConVar*>(pCommandBase);
+
+		if (!pConVar->HasChangeCallback(&SvPortalPlayers_Changed, nullptr))
+		{
+			pConVar->InstallChangeCallback(&SvPortalPlayers_Changed, nullptr, false);
+		}
+	}
+}
