@@ -200,6 +200,22 @@ void SQVM_BeginErrorReport(const SQCONTEXT context)
 	s_bErrorReportActive[static_cast<int>(context)] = true;
 }
 
+const char* SQVM_GetPendingErrorReport(const SQChar* pszContextName)
+{
+	SQCONTEXT ctx = SQCONTEXT::UI;
+	if (pszContextName)
+	{
+		if (_stricmp(pszContextName, "SERVER") == 0)
+			ctx = SQCONTEXT::SERVER;
+		else if (_stricmp(pszContextName, "CLIENT") == 0)
+			ctx = SQCONTEXT::CLIENT;
+		else
+			ctx = SQCONTEXT::UI;
+	}
+	SQVM_FlushPrintBuffer(ctx);
+	return s_ErrorReport[static_cast<int>(ctx)].c_str();
+}
+
 //---------------------------------------------------------------------------------
 // Purpose: ends the collection and hands the error to the subscribers
 // Input  : v -

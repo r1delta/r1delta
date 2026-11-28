@@ -7,6 +7,7 @@
 #include "sqvm.h"
 #include "sqstring.h"
 #include "sqstdaux.h"
+#include "game/client/ui_script_failure.h"
 
 //---------------------------------------------------------------------------------
 // Purpose: the error handler of every VM; reports a runtime error or a failed
@@ -38,10 +39,16 @@ DECLARE_HOOK(Squirrel_PrintRuntimeError, "launcher.dll + 0x40A60 : 40 53 55 56 5
 	return results;
 });
 
-ON_DLL_LOAD("launcher.dll", SquirrelStdAuxBindings, [](CModule&)
+// INVENTED NAME: no Source or binary evidence (docs/NAMES.md)
+DECLARE_HOOK(Squirrel_FatalError, "launcher.dll + 0x40100 : 48 83 EC 78 E8 E7 FE FF FF 84 C0 0F 84 1A 01 00 00 80 3D 72",
+	&v_sqstd_aux_fatalerror,
+	[](const SQChar* pszContextName) -> void
 {
-	// INVENTED NAME: no Source or binary evidence (docs/NAMES.md)
-	Module_CheckedRVA(g_LauncherDll, 0x40100, "48 83 EC 78 E8 E7 FE FF FF 84 C0 0F 84 1A 01 00 00 80 3D 72").GetPtr(v_sqstd_aux_fatalerror);
-	LogFunAdr("sqstd_aux_fatalerror", v_sqstd_aux_fatalerror);
+	if (SQVM_ShouldErrorBeFatal(pszContextName))
+	{
+		UIScriptFailure_ShowFatalDialog(pszContextName);
+	}
+
+	v_sqstd_aux_fatalerror(pszContextName);
 });
 

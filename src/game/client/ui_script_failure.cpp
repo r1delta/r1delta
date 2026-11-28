@@ -13,6 +13,7 @@
 #include "core/stdafx.h"
 #include "core/init.h"
 #include "engine/cmd.h"
+#include "filesystem/addons.h"
 #include "vscript/vscript.h"
 #include "game/client/ui_script_failure.h"
 
@@ -92,6 +93,73 @@ DECLARE_HOOK(FatalScriptErrorHandler, "engine.dll + 0x1C8280 : 40 57 48 83 EC 30
 
 	Cbuf_AddText(ECommandTarget_t::CBUF_FIRST_PLAYER, nChoice == IDRETRY ? "uiscript_reset\n" : "quit\n");
 }, [] { return !IsDedicated(); });
+
+void UIScriptFailure_ShowFatalDialog(const char* const pszContextName)
+{
+	if (IsDedicated() || g_bSdkNoMessageBox)
+		return;
+
+	const char* const pszCtx = (pszContextName && pszContextName[0]) ? pszContextName : "SCRIPT";
+	const char* const pszReport = SQVM_GetPendingErrorReport(pszCtx);
+
+	std::string svReport = (pszReport && pszReport[0]) ? std::string(pszReport) : std::string("(no script error details captured)");
+	if (svReport.size() > 2200)
+	{
+		svReport.resize(2200);
+		svReport.append("\n... (truncated; see r1delta/logs/gamesdk.log)");
+	}
+
+	std::vector<AddonInfo_t> vecAddons;
+	std::vector<std::string> vecEnabledNames;
+	if (Addons_GetList(vecAddons))
+	{
+		for (const AddonInfo_t& info : vecAddons)
+		{
+			if (info.m_bEnabled && !info.m_Name.empty())
+				vecEnabledNames.push_back(info.m_Name);
+		}
+	}
+
+	if (!vecEnabledNames.empty())
+	{
+		std::string svAddonList;
+		for (size_t i = 0; i < vecEnabledNames.size(); ++i)
+		{
+			if (i > 0)
+				svAddonList.append(", ");
+			svAddonList.append(vecEnabledNames[i]);
+		}
+
+		std::string svBody = "A fatal ";
+		svBody.append(pszCtx);
+		svBody.append(" script error occurred:\n\n");
+		svBody.append(svReport);
+		svBody.append("\n\nEnabled addons: ");
+		svBody.append(svAddonList);
+		svBody.append("\nOutdated or incompatible addons often cause script errors after an update.\n\n"
+			"Click YES to disable all addons now (then relaunch R1Delta), or NO to keep them.");
+
+		const int nChoice = MessageBoxA(UIScriptFailure_GetGameWindow(), svBody.c_str(),
+			"R1Delta - Fatal Script Error", MB_YESNO | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST);
+
+		if (nChoice == IDYES)
+		{
+			for (const std::string& svName : vecEnabledNames)
+				Addons_SetEnabled(svName.c_str(), false);
+		}
+
+		TerminateProcess(GetCurrentProcess(), 1);
+	}
+
+	std::string svBody = "A fatal ";
+	svBody.append(pszCtx);
+	svBody.append(" script error occurred:\n\n");
+	svBody.append(svReport);
+	svBody.append("\n\nSee r1delta\\logs\\gamesdk.log for the full log.");
+
+	MessageBoxA(UIScriptFailure_GetGameWindow(), svBody.c_str(),
+		"R1Delta - Fatal Script Error", MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST);
+}
 
 ON_DLL_LOAD_CLIENT("engine.dll", VUIScriptFailureBindings, [](CModule&)
 {

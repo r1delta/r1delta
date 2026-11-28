@@ -307,6 +307,7 @@ void SQVM_FlushPrintBuffer(const SQCONTEXT context);
 void SQVM_BeginErrorReport(const SQCONTEXT context);
 void SQVM_EndErrorReport(HSQUIRRELVM v, const ScriptErrorType_t type, const SQChar* const pszMessage,
 	const SQChar* const pszSourceFile, const SQInteger nLine, const SQInteger nColumn);
+const char* SQVM_GetPendingErrorReport(const SQChar* pszContextName);
 
 bool SQVM_ShouldErrorBeFatal(const SQChar* pszContextName);
 
