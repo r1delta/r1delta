@@ -20,6 +20,7 @@
 #include "filesystem/basefilesystem.h"
 #include "game/shared/dlc_ownership.h"
 #include "game/shared/dynamic_weapons.h"
+#include "game/shared/persistentdata.h"
 #include <filesystem>
 
 #include "tier0/icommandline.h"
@@ -330,14 +331,48 @@ static bool CL_BuildLoopbackCommand(const CCommand& args, std::string& svCommand
 }
 
 //-----------------------------------------------------------------------------
+// Purpose: the connect command line for a quoted local target of a process
+//          that runs a server: the same addresses without their quotes.
+//          The callback tests the raw argument string for "localhost", and
+//          the engine's own retry (engine.dll+0x86DD0) writes
+//          tfoconnect "<address>": with the quote in front, the host of a
+//          listen server takes the remote path, which shuts its server down
+//          and then waits for it until the connection times out.
+// Input  : &args - the command as typed
+// Output : false when the first address is not a quoted local target
+//-----------------------------------------------------------------------------
+static bool CL_BuildLocalServerCommand(const CCommand& args, std::string& svCommand)
+{
+	std::vector<std::pair<std::string, bool>> vecAddresses;
+	if (!CL_SplitAddresses(args.ArgS(), vecAddresses))
+		return false;
+
+	const auto& [svFirst, bFirstQuoted] = vecAddresses.front();
+	if (!bFirstQuoted || svFirst.compare(0, CONNECT_LOCALHOST.size(), CONNECT_LOCALHOST) != 0)
+		return false;
+
+	svCommand = CONNECT_ENGINE_COMMAND;
+
+	for (const auto& [svAddress, bQuoted] : vecAddresses)
+	{
+		svCommand += ' ';
+		svCommand += svAddress;
+	}
+
+	return true;
+}
+
+//-----------------------------------------------------------------------------
 // Purpose: replacement of the engine's tfoconnect callback and the callback
-//          of connect: a local target in a process that runs no server is
-//          connected to as the loopback address
+//          of connect: a client that is connecting or connected disconnects
+//          first, a local target in a process that runs no server is
+//          connected to as the loopback address, and a quoted local target
+//          in a process that runs one is passed without its quotes
 //-----------------------------------------------------------------------------
 static void CL_Connect_f(const CCommand& args)
 {
 	std::string svCommand;
-	CCommand loopbackArgs;
+	CCommand rewrittenArgs;
 
 	// What this machine owns goes out in the connect packet's userinfo: recomputed from disk, never a saved value (docs/re/dlc.md).
 	Dlc_RefreshLocalPresence("connect");
@@ -348,14 +383,35 @@ static void CL_Connect_f(const CCommand& args)
 	// Signed FastDL addons installed and enabled on this client (docs/FASTDL.md).
 	FastDL_ClientPrepareConnect();
 
-	// A running local server is what "localhost" means to the engine (the
-	// listen server's own client, a reconnect after a map change).
-	if (g_pServer->GetState() == ss_dead
-		&& CL_BuildLoopbackCommand(args, svCommand)
-		&& loopbackArgs.Tokenize(svCommand.c_str()))
+	if (g_pServer->GetState() == ss_dead)
 	{
-		Msg(eDLL_T::ENGINE, "connect: '%s' without a local server is the loopback address: %s\n", args.ArgS(), svCommand.c_str());
-		v_CL_Connect_f(loopbackArgs);
+		// The callback disconnects first only when this process runs a server
+		// (Titanfall's 2015 engine always did for a remote target). A client
+		// that connects again to the server it is on (retry, a second connect)
+		// keeps its data block receiver (CBaseClientState +0x10F80), which only
+		// CBaseClientState::Disconnect (engine.dll+0x5FD60) resets: it still
+		// expects the next block of the old connection, acknowledges the
+		// server info block the server's new client slot sends as block 0 and
+		// drops it, and stays at SIGNONSTATE_CONNECTED for good.
+		if (g_pClientState->GetSignonState() != SIGNONSTATE::SIGNONSTATE_NONE)
+		{
+			Msg(eDLL_T::ENGINE, "connect: disconnecting from the current server first\n");
+			PData_Flush(false);
+			Host_Disconnect(false, nullptr);
+		}
+
+		// A running local server is what "localhost" means to the engine (the
+		// listen server's own client, a reconnect after a map change).
+		if (CL_BuildLoopbackCommand(args, svCommand) && rewrittenArgs.Tokenize(svCommand.c_str()))
+		{
+			Msg(eDLL_T::ENGINE, "connect: '%s' without a local server is the loopback address: %s\n", args.ArgS(), svCommand.c_str());
+			v_CL_Connect_f(rewrittenArgs);
+			return;
+		}
+	}
+	else if (CL_BuildLocalServerCommand(args, svCommand) && rewrittenArgs.Tokenize(svCommand.c_str()))
+	{
+		v_CL_Connect_f(rewrittenArgs);
 		return;
 	}
 
