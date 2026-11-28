@@ -153,6 +153,20 @@ static void ProcessMapped(const wchar_t* wideName, size_t length, uintp base)
 		name[i] = static_cast<char>(wideName[i]);
 	}
 	name[length] = '\0';
+	CModule* gameModule = GameModule_FindByName(wideName, length);
+	bool interested = gameModule != nullptr;
+	for (DllCallback* callback = s_callbacks; callback && !interested; callback = callback->next)
+		interested = ModuleMatches(callback->module, name);
+	for (const HookRegistration* hook = FirstHook(); hook && !interested; hook = hook->next)
+		interested = ModuleMatches(hook->module, name);
+	if (!interested)
+	{
+		// Third-party/OS DLLs (e.g. AudioDevProps2.dll from ASUS/Nahimic) can be
+		// mapped at multiple bases under the same basename simultaneously. Don't
+		// track or fatal-error on unrelated modules.
+		WPatch_ApplyToModule(wideName, length, base);
+		return;
+	}
 	ModuleRecord* record = FindRecord(name);
 	if (!record)
 	{
@@ -169,19 +183,11 @@ static void ProcessMapped(const wchar_t* wideName, size_t length, uintp base)
 	record->processing = true;
 	record->base = base;
 	WPatch_ApplyToModule(wideName, length, base);
-	record->module = GameModule_FindByName(wideName, length);
-	bool interested = record->module != nullptr;
-	for (DllCallback* callback = s_callbacks; callback && !interested; callback = callback->next)
-		interested = ModuleMatches(callback->module, name);
-	for (const HookRegistration* hook = FirstHook(); hook && !interested; hook = hook->next)
-		interested = ModuleMatches(hook->module, name);
-	if (interested)
-	{
-		if (!record->module) record->module = &record->owned;
-		record->module->InitFromBase(base);
-		RunLoadCallbacks(*record);
-		AttachModule(name, *record->module);
-	}
+	record->module = gameModule;
+	if (!record->module) record->module = &record->owned;
+	record->module->InitFromBase(base);
+	RunLoadCallbacks(*record);
+	AttachModule(name, *record->module);
 	record->processed = true;
 	record->processing = false;
 	record->previousLoaded = s_lastLoaded;
