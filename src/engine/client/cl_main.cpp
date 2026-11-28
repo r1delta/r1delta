@@ -366,6 +366,15 @@ static ConCommand s_ConnectCommand("connect", &CL_Connect_f, "Connect to specifi
 DECLARE_HOOK(CL_Connect, "engine.dll + 0x87100 : 48 8B C4 57 41 54 41 55 41 56 41 57 48 81 EC A0 00 00 00 48 C7 40 98 FE",
 	&v_CL_Connect_f, &CL_Connect_f);
 
+// TFO's MatchIsOver usermessage handler executes "disconnect" on the client so
+// players return to Nexon's external lobby between matches. In R1Delta servers
+// stay connected across changelevel; ignore the Nexon match-end disconnect.
+DECLARE_HOOK(CL_MsgFunc_MatchIsOver,
+	"client.dll + 0x1ED8E0 : 48 89 5C 24 08 57 48 83 EC 20 48 8B DA FF 15 0D FE 5F 00 4C 8D 05 36 D9",
+	[](auto&, void*, void*) -> void
+{
+}, [] { return !IsDedicated(); });
+
 static constexpr size_t PLATFORM_USER_ID_MIN_DIGITS = 10;
 static constexpr uint64 PLATFORM_USER_ID_SYNTHETIC_BASE = 9000000000000000000ull;
 static constexpr uint64 PLATFORM_USER_ID_SYNTHETIC_SPAN = 10000000000000000ull;

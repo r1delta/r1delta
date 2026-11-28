@@ -712,8 +712,35 @@ bool NET_SetConVar::ReadFromBuffer(NET_SetConVar* const pMessage, bf_read* pBuff
 			continue;
 
 		const ConVar* const pVar = g_pCVar ? g_pCVar->FindVar(entry.name) : nullptr;
+		const bool bServerSide = NetMessage_ServerSlotFromHandler(pMessage->m_pMessageHandler) >= 0;
 
-		if (!pVar || !(pVar->IsFlagSet(FCVAR_USERINFO) || pVar->IsFlagSet(FCVAR_REPLICATED)))
+		// Dedicated servers do not load client.dll, so client-owned FCVAR_USERINFO
+		// convars that server_local.dll reads via GetClientConVarValue (lagcomp,
+		// prediction, language, etc.) are absent from g_pCVar.
+		auto IsClientOnlyUserInfoVar = [](const char* const pszName) -> bool
+		{
+			static const char* const s_ClientUserInfoVars[] = {
+				"cl_predict", "cl_predictweapons", "cl_lagcompensation",
+				"cl_thirdperson", "english", "cl_interp", "cl_interp_ratio",
+				"cl_interpolate", "cl_updaterate", "cl_cmdrate",
+				"cl_autowepswitch", "closecaption", "cc_lang", "cl_language",
+				"cl_spec_mode", "cl_showhelp", "fov_desired",
+			};
+			for (const char* const pszAllowed : s_ClientUserInfoVars)
+				if (_stricmp(pszName, pszAllowed) == 0)
+					return true;
+			return false;
+		};
+
+		if (pVar)
+		{
+			if (!(pVar->IsFlagSet(FCVAR_USERINFO) || pVar->IsFlagSet(FCVAR_REPLICATED)))
+			{
+				Warning(eDLL_T::ENGINE, "Invalid userinfo convar (doesn't exist or missing FCVAR_USERINFO or FCVAR_REPLICATED flag): %s\n", entry.name);
+				continue;
+			}
+		}
+		else if (!((bServerSide || IsDedicated()) && IsClientOnlyUserInfoVar(entry.name)))
 		{
 			Warning(eDLL_T::ENGINE, "Invalid userinfo convar (doesn't exist or missing FCVAR_USERINFO or FCVAR_REPLICATED flag): %s\n", entry.name);
 			continue;
@@ -721,7 +748,7 @@ bool NET_SetConVar::ReadFromBuffer(NET_SetConVar* const pMessage, bf_read* pBuff
 
 		// A server's value lands in the client's config file when the convar
 		// is archived: no '"', ';' or line breaks.
-		if (NetMessage_ServerSlotFromHandler(pMessage->m_pMessageHandler) < 0 && !SecConVar_AcceptReplicated(entry.name, entry.value))
+		if (!bServerSide && !IsDedicated() && !SecConVar_AcceptReplicated(entry.name, entry.value))
 			continue;
 
 		staged.push_back(entry);

@@ -1036,7 +1036,7 @@ static SQInteger Script_MovementIsEnabled(HSQUIRRELVM v)
 	return PushBool(v, Movement_IsEnabledForPlayer(reinterpret_cast<uintp>(Script_GetServerEntity(v, 2)), pszName));
 }
 
-// True when the map is one of the converted Titanfall 2 maps.
+// True when the map is one of the converted Titanfall 2 or Apex maps.
 static SQInteger Script_MovementIsR2PortMap(HSQUIRRELVM v)
 {
 	const char* pszName = nullptr;
@@ -1044,7 +1044,7 @@ static SQInteger Script_MovementIsR2PortMap(HSQUIRRELVM v)
 	if (SQ_FAILED(sq_getstring(v, 2, &pszName)) || !pszName)
 		return MovementError(v, "Movement_IsR2PortMap requires a map name");
 
-	return PushBool(v, CModelLoader::IsTitanfall2Map(pszName));
+	return PushBool(v, CModelLoader::IsConvertedMap(pszName));
 }
 
 enum AuthorityValue_t { AUTHORITY_AVAILABLE, AUTHORITY_INT, AUTHORITY_FLOAT, AUTHORITY_COMMAND, AUTHORITY_SESSION, AUTHORITY_TIME };
