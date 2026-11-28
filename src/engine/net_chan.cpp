@@ -70,7 +70,7 @@ bool CNetChan::AbortMessageProcessing(const char* const pszReason)
 static CMemory g_pSubChannelDiscardRead;
 
 
-static ConVar net_chan_limit_msec("net_chan_limit_msec", "225", FCVAR_GAMEDLL | FCVAR_CHEAT,
+static ConVar net_chan_limit_msec("net_chan_limit_msec", "0", FCVAR_GAMEDLL | FCVAR_CHEAT,
 	"Netchannel processing is limited to so many milliseconds, abort connection if exceeding budget");
 
 // Nested processing calls tracked per thread (ProcessPacket ->
