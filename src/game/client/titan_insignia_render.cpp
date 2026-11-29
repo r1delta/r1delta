@@ -15,7 +15,6 @@
 #include "iclientunknown.h"
 #include "materialsystem/imaterial.h"
 #include "materialsystem/imaterialsystem.h"
-#include "materialsystem/imaterialinternal.h"
 #include "materialsystem/itexture.h"
 #include "game/client/titan_insignia_render.h"
 
@@ -53,7 +52,6 @@ static bool s_bInstalled = false;
 // Main thread only.
 struct InsigniaMaterial_t
 {
-	IMaterialInternal* m_pMaterial = nullptr;
 	ITexture* m_pTexture = nullptr;
 	bool m_bFailed = false;
 };
@@ -62,8 +60,8 @@ static std::unordered_map<std::string, InsigniaMaterial_t> s_Materials;
 static size_t s_nRemoteInsignias = 0;
 static std::array<std::string, TitanInsigniaRender::kMaxPlayers + 1> s_Assigned;
 
-// What OnBind reads, published by Frame(). Textures stay valid: their
-// materials are referenced for the rest of the process.
+// Frame publishes cache-owned textures. The cache holds its own texture reference
+// because a material can release its parameters during a level change.
 static std::array<std::atomic<void*>, TitanInsigniaRender::kMaxPlayers + 1> s_Players{};
 static std::array<std::atomic<ITexture*>, TitanInsigniaRender::kMaxPlayers + 1> s_Textures{};
 
@@ -187,8 +185,7 @@ static FileBytes_t MakeBytes(const std::string& svText)
 }
 
 //-----------------------------------------------------------------------------
-// Purpose: loads the insignia's material so its texture exists, and keeps it
-//          referenced for the rest of the process
+// Purpose: retain the texture published to render threads for the cache's lifetime
 //-----------------------------------------------------------------------------
 static void LoadMaterial(const std::string& svId, InsigniaMaterial_t& entry)
 {
@@ -198,8 +195,8 @@ static void LoadMaterial(const std::string& svId, InsigniaMaterial_t& entry)
 		return;
 
 	const std::string svName = MATERIAL_FOLDER + svId;
-	IMaterialInternal* const pMaterial = static_cast<IMaterialInternal*>(pMaterials->FindMaterialWithPathID(
-		svName.c_str(), FINDMATERIAL_PATH_ID, nullptr, FINDMATERIAL_CONTEXT, true, nullptr));
+	IMaterial* const pMaterial = pMaterials->FindMaterialWithPathID(
+		svName.c_str(), FINDMATERIAL_PATH_ID, nullptr, FINDMATERIAL_CONTEXT, true, nullptr);
 
 	if (!pMaterial || pMaterial->IsErrorMaterial())
 	{
@@ -218,8 +215,7 @@ static void LoadMaterial(const std::string& svId, InsigniaMaterial_t& entry)
 		return;
 	}
 
-	pMaterial->ArtificialAddRef();
-	entry.m_pMaterial = pMaterial;
+	pTexture->IncrementReferenceCount();
 	entry.m_pTexture = pTexture;
 }
 
@@ -323,7 +319,7 @@ void TitanInsigniaRender::Frame(const bool bShowOthers)
 
 	for (auto& [svId, entry] : s_Materials)
 	{
-		if (!entry.m_pMaterial && !entry.m_bFailed)
+		if (!entry.m_pTexture && !entry.m_bFailed)
 			LoadMaterial(svId, entry);
 	}
 
