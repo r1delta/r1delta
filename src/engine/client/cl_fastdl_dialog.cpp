@@ -39,6 +39,46 @@ static const char FASTDL_DIALOG_SCRIPT[] = R"(
 if ( !( "DeltaFastDL_SyncDialog" in getroottable() ) )
 {
 	::DeltaFastDL_dialogLayout <- null
+	::DeltaFastDL_spinnerHome <- null
+
+	// The choice dialog centres its spinner on the details' middle line: ours
+	// goes into the empty part of the frame under the button, so it covers no
+	// text at any resolution (the menu scales the elements; their live
+	// positions are measured). The image's box is larger than its ring.
+	::DeltaFastDL_PlaceSpinner <- function( menu )
+	{
+		local button = null
+		foreach ( b in GetElementsByClassname( menu, "ChoiceDialogButtonClass" ) )
+		{
+			if ( b.IsVisible() )
+				button = b
+		}
+
+		if ( button == null )
+			return
+
+		local below = button.GetAbsPos()[1] + button.GetHeight()
+		foreach ( img in GetElementsByClassname( menu, "SpinningCircle" ) )
+		{
+			local pos = img.GetPos()
+			if ( ::DeltaFastDL_spinnerHome == null )
+				::DeltaFastDL_spinnerHome = pos
+
+			img.SetPos( pos[0], pos[1] + ( below - img.GetAbsPos()[1] ) - img.GetHeight() / 12 )
+		}
+	}
+
+	// Other dialogs expect the spinner where the menu puts it.
+	::DeltaFastDL_RestoreSpinner <- function()
+	{
+		if ( ::DeltaFastDL_spinnerHome == null )
+			return
+
+		foreach ( img in GetElementsByClassname( GetMenu( "ChoiceDialog" ), "SpinningCircle" ) )
+			img.SetPos( ::DeltaFastDL_spinnerHome[0], ::DeltaFastDL_spinnerHome[1] )
+
+		::DeltaFastDL_spinnerHome = null
+	}
 
 	// Its button (after CloseDialog) or the back key (CloseDialog( true )).
 	::DeltaFastDL_OnPlayerClose <- function( ... )
@@ -63,8 +103,11 @@ if ( !( "DeltaFastDL_SyncDialog" in getroottable() ) )
 		return false
 	}
 
+	// Runs for every close of our dialog: its button, the back key, a script.
 	::DeltaFastDL_OnDialogClosed <- function( cancelled )
 	{
+		::DeltaFastDL_RestoreSpinner()
+
 		if ( cancelled && ::DeltaFastDL_IsOurs() )
 			::DeltaFastDL_OnPlayerClose()
 	}
@@ -83,6 +126,7 @@ if ( !( "DeltaFastDL_SyncDialog" in getroottable() ) )
 			if ( ours )
 			{
 				uiGlobal.dialogCloseCallback = null
+				::DeltaFastDL_RestoreSpinner()
 				CloseDialog()
 				::DeltaFastDL_dialogLayout = null
 				ours = false
@@ -107,6 +151,9 @@ if ( !( "DeltaFastDL_SyncDialog" in getroottable() ) )
 		OpenChoiceDialog( { header = state.header, detailsMessage = state.details, buttonData = buttons, footerData = footer, spinner = state.spinner } )
 		uiGlobal.dialogCloseCallback = ::DeltaFastDL_OnDialogClosed
 		::DeltaFastDL_dialogLayout = state.layout
+
+		if ( state.spinner )
+			::DeltaFastDL_PlaceSpinner( menu )
 	}
 }
 
@@ -167,6 +214,21 @@ static std::string FastDL_DescribeStage(const FastDlClientAddonStatus_t& addon)
 }
 
 //-----------------------------------------------------------------------------
+// Purpose: the name the player reads: the manifest's title once it is known,
+//          the addon ID before that or when the manifest has none
+//-----------------------------------------------------------------------------
+static const std::string& FastDL_AddonName(const FastDlClientStatus_t& status, const std::string& svAddonId)
+{
+	for (const FastDlClientAddonStatus_t& addon : status.m_vecAddons)
+	{
+		if (addon.m_svAddonId == svAddonId && !addon.m_svTitle.empty())
+			return addon.m_svTitle;
+	}
+
+	return svAddonId;
+}
+
+//-----------------------------------------------------------------------------
 // Purpose: what the dialog shows now
 //-----------------------------------------------------------------------------
 static DialogState_t FastDL_GetDialogState()
@@ -205,13 +267,14 @@ static DialogState_t FastDL_GetDialogState()
 				nCurrent = i;
 		}
 
-		// The choice dialog shows three lines of details, and its spinner sits
-		// over the middle one: the mod, a blank line, its progress. The total
-		// goes into the header once every mod's size is known.
+		// The choice dialog shows three lines of details (the spinner is moved
+		// under the button): the mod, which may wrap to a second line, and its
+		// progress. The total goes into the header once every mod's size is
+		// known.
 		const FastDlClientAddonStatus_t& current = status.m_vecAddons[nCurrent];
 		state.m_svHeader = bAllKnown ? "Downloading mods (" + FastDL_FormatMiB(nTotal) + ")" : "Downloading required mods";
-		state.m_svDetails = current.m_svAddonId + " (" + std::to_string(nCurrent + 1) + " of "
-			+ std::to_string(status.m_vecAddons.size()) + ")\n\n" + FastDL_DescribeStage(current);
+		state.m_svDetails = FastDL_AddonName(status, current.m_svAddonId) + " (" + std::to_string(nCurrent + 1) + " of "
+			+ std::to_string(status.m_vecAddons.size()) + ")\n" + FastDL_DescribeStage(current);
 		break;
 	}
 	case FastDlClientPhase_t::FAILED:
@@ -220,7 +283,7 @@ static DialogState_t FastDL_GetDialogState()
 		state.m_svHeader = "Could not install a required mod";
 		state.m_svButton = "OK";
 		// Three lines: the mod and its error; joining needs it.
-		state.m_svDetails = status.m_svFailedAddonId + ": " + status.m_svError;
+		state.m_svDetails = FastDL_AddonName(status, status.m_svFailedAddonId) + ": " + status.m_svError;
 		break;
 	case FastDlClientPhase_t::IDLE:
 		break;

@@ -326,6 +326,9 @@ static bool FastDL_StartDownloadJob(const std::string& svBaseUrl,
 					addon.m_svStage = prog.m_svStage;
 					addon.m_nBytesDone = prog.m_nBytesDownloaded;
 					addon.m_nTotalBytes = prog.m_nTotalBytes;
+
+					if (!prog.m_svTitle.empty())
+						addon.m_svTitle = prog.m_svTitle;
 				}
 			}
 

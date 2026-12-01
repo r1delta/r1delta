@@ -51,6 +51,7 @@ struct FastDlClientAddonStatus_t
 	std::string m_svStage; // "" (waiting), "manifest", "downloading", "verifying", "extracting", "done"
 	uint64 m_nBytesDone = 0;
 	uint64 m_nTotalBytes = 0; // 0 until the addon's manifest is read
+	std::string m_svTitle; // the manifest's display title once read; may stay empty
 };
 
 struct FastDlClientStatus_t

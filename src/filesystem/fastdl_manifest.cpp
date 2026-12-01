@@ -208,6 +208,40 @@ std::string FastDL_CanonicalManifestPayload(const FastDlManifest_t& manifest)
 	return svPayload;
 }
 
+std::string FastDL_SanitizeTitle(const std::string_view svTitle)
+{
+	std::string svOut;
+	svOut.reserve((std::min)(svTitle.size(), FASTDL_MAX_TITLE_LEN));
+
+	for (const char c : svTitle)
+	{
+		const unsigned char uc = static_cast<unsigned char>(c);
+
+		// Control characters (line breaks included) would break the dialog's layout.
+		svOut.push_back(uc < 0x20 || uc == 0x7F ? ' ' : c);
+	}
+
+	// A leading '#' makes the game's labels look the text up as a localization token.
+	const size_t nStart = svOut.find_first_not_of(" #");
+	svOut.erase(0, nStart == std::string::npos ? svOut.size() : nStart);
+
+	if (svOut.size() > FASTDL_MAX_TITLE_LEN)
+	{
+		size_t nLen = FASTDL_MAX_TITLE_LEN;
+
+		// Cut before a UTF-8 continuation byte, never inside a character.
+		while (nLen > 0 && (static_cast<unsigned char>(svOut[nLen]) & 0xC0) == 0x80)
+			--nLen;
+
+		svOut.resize(nLen);
+	}
+
+	while (!svOut.empty() && svOut.back() == ' ')
+		svOut.pop_back();
+
+	return svOut;
+}
+
 bool FastDL_ParseManifestJson(const std::string_view svJson, FastDlManifest_t& outManifest, std::string& svError)
 {
 	outManifest = FastDlManifest_t{};
@@ -307,6 +341,11 @@ bool FastDL_ParseManifestJson(const std::string_view svJson, FastDlManifest_t& o
 		svError = "unsigned addon refused: manifest signature is empty";
 		return false;
 	}
+
+	// Optional and unsigned: a missing or unusable title leaves the ID shown.
+	const auto titleIt = doc.find("title");
+	if (titleIt != doc.end() && titleIt->is_string())
+		outManifest.m_svTitle = FastDL_SanitizeTitle(titleIt->get<std::string>());
 
 	return true;
 }
