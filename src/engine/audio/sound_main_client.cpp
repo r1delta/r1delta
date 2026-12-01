@@ -12,6 +12,7 @@
 #include "icliententity.h"
 #include <algorithm>
 #include <cmath>
+#include <unordered_map>
 
 
 // The native entry belongs to client audio even when the dedicated runtime
@@ -122,6 +123,64 @@ bool SoundMiles_GetEntityOrigin(const int32 nEntity, Vector& origin)
 		return false;
 	origin = pEntity->GetAbsOrigin();
 	return origin.IsValid();
+}
+
+// Bank event names hash with '.' folded to '_'; aliases keep their '.', and
+// their hash is the same as the event name the server hashed.
+static const char* SoundMiles_FindFallbackAlias(const SoundId_t soundId)
+{
+	static std::unordered_map<SoundId_t, int> s_Aliases;
+	static int s_nAliases = -1;
+	static uint32 s_nCrc = 0;
+	const int nAliases = SoundAlias_GetCount();
+	if (nAliases != s_nAliases || SoundAlias_GetScriptCrc() != s_nCrc)
+	{
+		s_Aliases.clear();
+		s_Aliases.reserve(std::max(nAliases, 0));
+		for (int i = 0; i < nAliases; ++i)
+			if (const char* const pszName = SoundAlias_GetAliasName(i))
+				s_Aliases.emplace(SoundId_GenerateIdFromName(pszName), i);
+		s_nAliases = nAliases;
+		s_nCrc = SoundAlias_GetScriptCrc();
+	}
+	const auto found = s_Aliases.find(soundId);
+	return found == s_Aliases.end() ? nullptr : SoundAlias_GetAliasName(found->second);
+}
+
+// The client's named entries below take the alias path for a name no enabled
+// bank has; none of the native implementations reads its interface pointer.
+using ClientEmitSoundFn = __m128(*)(void*, const char*, uint32, const Vector*, const Vector*, float, float);
+using ClientStopSoundFn = uintp(*)(void*, const char*, uint32);
+using ClientStopSoundAtPositionFn = uintp(*)(void*, const char*, const Vector*);
+
+void SoundMiles_EmitFallback(const SoundId_t soundId, const int32 nEntity, const Vector* const pOrigin, const float flSeek)
+{
+	const char* const pszAlias = SoundMiles_FindFallbackAlias(soundId);
+	if (!pszAlias)
+		return;
+	// The native client emit reads both vectors unconditionally (a null one faulted at engine
+	// 0x51705): an entity event without a position starts at the entity's origin.
+	Vector origin(0, 0, 0);
+	if (pOrigin)
+		origin = *pOrigin;
+	else
+		SoundMiles_GetEntityOrigin(nEntity, origin);
+	const Vector velocity(0, 0, 0);
+	// A negative seek is the server's start delay, which the native client emit has no form for.
+	g_EngineDll.Offset(0x49450).RCast<ClientEmitSoundFn>()(nullptr, pszAlias, static_cast<uint32>(nEntity), &origin, &velocity,
+		std::max(flSeek, 0.0f), 0.0f);
+}
+
+void SoundMiles_StopFallback(const SoundId_t soundId, const int32 nEntity)
+{
+	if (const char* const pszAlias = SoundMiles_FindFallbackAlias(soundId))
+		g_EngineDll.Offset(0x49510).RCast<ClientStopSoundFn>()(nullptr, pszAlias, static_cast<uint32>(nEntity));
+}
+
+void SoundMiles_StopFallbackAtPosition(const SoundId_t soundId, const Vector& origin)
+{
+	if (const char* const pszAlias = SoundMiles_FindFallbackAlias(soundId))
+		g_EngineDll.Offset(0x49540).RCast<ClientStopSoundAtPositionFn>()(nullptr, pszAlias, &origin);
 }
 
 DECLARE_HOOK(ISoundC002_EmitSound, "engine.dll + 0x49450 : 48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 30",

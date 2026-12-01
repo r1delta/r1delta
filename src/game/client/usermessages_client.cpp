@@ -81,20 +81,31 @@ static void MsgFunc_MilesEvent(CUserMessageReader* pMsg)
 		MilesAudio_StopAll();
 		return;
 	}
-	if (!MilesAudio_FindEvent(soundId))
-		return;
+	// A client without an enabled bank of the event (no Titanfall 2 install
+	// here, while the server has one) plays the alias of the same name instead.
+	const bool bBank = MilesAudio_FindEvent(soundId) != nullptr;
 
 	switch (command)
 	{
 	case MilesEventCommand_t::Emit:
-		MilesAudio_Emit(soundId, nEntity, bPosition ? &origin : nullptr, flValue);
+		if (bBank)
+			MilesAudio_Emit(soundId, nEntity, bPosition ? &origin : nullptr, flValue);
+		else
+			SoundMiles_EmitFallback(soundId, nEntity, bPosition ? &origin : nullptr, flValue);
 		break;
 	case MilesEventCommand_t::Stop:
-		MilesAudio_Stop(soundId, nEntity);
+		if (bBank)
+			MilesAudio_Stop(soundId, nEntity);
+		else
+			SoundMiles_StopFallback(soundId, nEntity);
 		break;
 	case MilesEventCommand_t::StopAtPosition:
-		if (bPosition)
+		if (!bPosition)
+			break;
+		if (bBank)
 			MilesAudio_StopAtPosition(soundId, origin);
+		else
+			SoundMiles_StopFallbackAtPosition(soundId, origin);
 		break;
 	default:
 		break;
