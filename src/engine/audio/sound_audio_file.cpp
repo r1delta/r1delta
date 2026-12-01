@@ -4,6 +4,7 @@
 #include "core/stdafx.h"
 #include "core/init.h"
 #include "engine/audio/sound_audio_file.h"
+#include "engine/audio/sound_alias_capacity.h"
 #include "engine/addon_sound_scripts.h"
 #include "game/shared/sound_script_check.h"
 #include "game/client/r1/sound_internal.h"
@@ -41,13 +42,18 @@ const SoundAliasRecord_t* SoundAlias_Find(const char* const pszName)
 	return reinterpret_cast<const SoundAliasRecord_t*>(v_S_FindSoundAlias(pszName));
 }
 
+// The tables may have moved (LOCAL CHANGE: engine/audio/sound_alias_capacity.cpp).
 const uint8* SoundAlias_GetAliasRecords()
 {
+	if (const uint8* const pMoved = SoundAliasCapacity_GetAliasRecords())
+		return pMoved;
 	return g_EngineDll.Offset(0x6F9110).RCast<const uint8*>();
 }
 
 const uint8* SoundAlias_GetVariationRecords()
 {
+	if (const uint8* const pMoved = SoundAliasCapacity_GetVariationRecords())
+		return pMoved;
 	return g_EngineDll.Offset(0x100B130).RCast<const uint8*>();
 }
 
@@ -56,6 +62,20 @@ const char* SoundAlias_GetAliasName(const int nIndex)
 	if (nIndex < 0 || nIndex >= SoundAlias_GetCount())
 		return nullptr;
 	return reinterpret_cast<const SoundAliasRecord_t*>(SoundAlias_GetAliasRecords())[nIndex].m_pszName;
+}
+
+const char* SoundAlias_GetFirstWave(const SoundAliasRecord_t* const pAlias)
+{
+	const uint8* const pRecord = reinterpret_cast<const uint8*>(pAlias);
+	if (!pRecord || !pRecord[SOUNDALIAS_VARIATION_COUNT])
+		return nullptr;
+	const int nVariation = *reinterpret_cast<const int*>(pRecord + SOUNDALIAS_VARIATION_INDEXES);
+	if (nVariation < 0 || nVariation >= SoundAlias_GetVariationCount())
+		return nullptr;
+	const uint8* const pVariation = SoundAlias_GetVariationRecords() + static_cast<size_t>(nVariation) * SOUNDALIAS_VARIATION_RECORD_BYTES;
+	if (!pVariation[SOUNDALIAS_VARIATION_WAVE_COUNT])
+		return nullptr;
+	return *reinterpret_cast<const char* const*>(pVariation + SOUNDALIAS_VARIATION_WAVE_NAME);
 }
 
 ON_DLL_LOAD("engine.dll", VSoundAliasBindings, [](CModule&)
@@ -104,6 +124,7 @@ DECLARE_HOOK(S_FindSoundAlias, "engine.dll + 0x468A0 : 48 89 6C 24 10 48 89 74 2
 static void SoundAlias_TableInfo_f(const CCommand&)
 {
 	SoundScriptCheck_PrintLocalFingerprint("delta_soundtable_info");
+	SoundAliasCapacity_Report();
 	MilesAudio_Report();
 }
 

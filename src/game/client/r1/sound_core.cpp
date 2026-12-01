@@ -489,14 +489,15 @@ static void MilesAudio_Info_f(const CCommand& args)
 		return;
 	}
 
-	const MilesEventInfo_t* const event = MilesAudio_FindEvent(args.Arg(1));
+	const MilesEventInfo_t* const event = MilesAudio_FindEvent(SoundId_GenerateIdFromName(args.Arg(1)));
 	if (!event)
 	{
 		Msg(eDLL_T::AUDIO, "Miles: '%s' is not in an enabled bank digest\n", args.Arg(1));
 		return;
 	}
-	Msg(eDLL_T::AUDIO, "Miles: %s hash=%016llx duration=%.3f radius=%.3f tags=%08x\n", args.Arg(1),
-		static_cast<unsigned long long>(event->m_nSoundId), event->m_flDuration, event->m_flRadius, event->m_nTags);
+	Msg(eDLL_T::AUDIO, "Miles: %s hash=%016llx duration=%.3f radius=%.3f tags=%08x%s\n", args.Arg(1),
+		static_cast<unsigned long long>(event->m_nSoundId), event->m_flDuration, event->m_flRadius, event->m_nTags,
+		MilesAudio_FindEvent(args.Arg(1)) ? "" : " (not played: the game's own alias of this name plays)");
 }
 
 static ConCommand miles_audio_info("miles_audio_info", MilesAudio_Info_f,

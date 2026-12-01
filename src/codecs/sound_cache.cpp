@@ -9,6 +9,7 @@
 #include "filesystem/basefilesystem.h"
 #include "filesystem/filecache.h"
 #include "filesystem/vpkmount.h"
+#include "filesystem/addons.h"
 #include "codecs/sound_cache.h"
 #include "codecs/sound_commands.h"
 #include "codecs/sound_device.h"
@@ -108,6 +109,48 @@ static bool SoundCache_IsReplaced(const std::string& svStem)
 {
 	return SoundCache_Tier(svStem + ".ogg") != SoundFileTier_t::OTHER
 		|| SoundCache_Tier(svStem + ".wav") != SoundFileTier_t::OTHER;
+}
+
+static std::string SoundCache_PathKey(std::string svPath)
+{
+	for (char& c : svPath)
+		c = c == '/' ? '\\' : static_cast<char>(tolower(static_cast<unsigned char>(c)));
+	return svPath;
+}
+
+bool SoundCache_IsAddonSound(const std::string& svStem)
+{
+	CModFileCache& cache = ModFileCache();
+	const std::string svAddons = SoundCache_PathKey(Addons_GetDirectory());
+
+	for (const char* const pszExtension : { ".ogg", ".wav" })
+	{
+		const std::string svPath = svStem + pszExtension;
+		uint64 nSize;
+
+		if (VPKMount_GetAddonFileSize(svPath.c_str(), nSize))
+			return true;
+
+		if (!cache.IsStarted() || svAddons.empty())
+			continue;
+
+		// A loose override is the addon's when it lies in an addon directory
+		// (the platform layer resolves in the same scope).
+		char szNormalized[MODFILE_MAX_PATH];
+		const size_t nLength = CModFileCache::NormalizePath(svPath.c_str(), szNormalized, sizeof(szNormalized));
+		char szResolved[MAX_PATH];
+
+		if (!nLength || !cache.Resolve(std::string_view(szNormalized, nLength), szResolved, sizeof(szResolved), ModFileScope_t::OVERRIDES))
+			continue;
+
+		const std::string svResolved = SoundCache_PathKey(szResolved);
+
+		if (svResolved.size() > svAddons.size() && svResolved.compare(0, svAddons.size(), svAddons) == 0
+			&& svResolved[svAddons.size()] == '\\')
+			return true;
+	}
+
+	return false;
 }
 
 std::shared_ptr<SoundCacheEntry_t> SoundCache_Generate(const std::string& svStem, std::string& svError)

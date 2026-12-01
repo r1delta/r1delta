@@ -40,4 +40,11 @@ bool SoundMiles_GetEntityOrigin(int32 nEntity, Vector& origin);
 float SoundMiles_GetMasterVolume();
 float SoundMiles_GetChannelVolume(SoundMilesChannel_t channel);
 
+// A bank event the server sent as a MilesEvent that this client has no
+// enabled bank for: the native sound alias of the same name plays instead
+// (no Titanfall 2 install here, while the server has one).
+void SoundMiles_EmitFallback(SoundId_t soundId, int32 nEntity, const Vector* pOrigin, float flSeek);
+void SoundMiles_StopFallback(SoundId_t soundId, int32 nEntity);
+void SoundMiles_StopFallbackAtPosition(SoundId_t soundId, const Vector& origin);
+
 #endif // GAME_CLIENT_R1_SOUND_INTERNAL_H
