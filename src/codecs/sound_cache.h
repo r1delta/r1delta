@@ -63,6 +63,11 @@ struct SoundCacheEntry_t
 // nothing kept). Null with the reason when no playable source exists.
 std::shared_ptr<SoundCacheEntry_t> SoundCache_Generate(const std::string& svStem, std::string& svError);
 
+// True when an enabled addon ships the sound (path without extension, as
+// above): in its archive, or in its directory under the addons folder. False
+// for the game's own sounds, including the mod directory's loose files.
+bool SoundCache_IsAddonSound(const std::string& svStem);
+
 // The entry whose record is 'pszRecord', for the stream reads that name it.
 std::shared_ptr<const SoundCacheEntry_t> SoundCache_FindStreamEntry(const char* pszRecord);
 

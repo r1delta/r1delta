@@ -34,6 +34,21 @@ struct SoundAliasNameRecord_t
 static_assert(sizeof(SoundAliasNameRecord_t) == SOUND_NAME_RECORD_BYTES);
 static_assert(offsetof(SoundAliasNameRecord_t, m_nAliasIndex) == sizeof(const char*));
 
+// Alias record (512 bytes): number of variations and their indexes into the
+// variation table.
+constexpr size_t SOUNDALIAS_VARIATION_COUNT = 266;   // uint8
+constexpr size_t SOUNDALIAS_VARIATION_INDEXES = 400; // int32 x 16
+
+// Variation record (400 bytes): the interned name of its first wave
+// ("sound/<path without extension>", lowercase), the number of waves, and the
+// pitch range in percent the client rolls from (0 when the alias names none).
+constexpr size_t SOUNDALIAS_VARIATION_RECORD_BYTES = 400;
+constexpr size_t SOUNDALIAS_VARIATION_WAVE_NAME = 0;       // const char*
+constexpr size_t SOUNDALIAS_VARIATION_WAVE_COUNT = 272;    // uint8
+constexpr size_t SOUNDALIAS_VARIATION_PITCH_MIN = 273;     // uint8
+constexpr size_t SOUNDALIAS_VARIATION_PITCH_MAX = 274;     // uint8
+constexpr float SOUNDALIAS_PITCH_UNITY = 100.0f;
+
 // Live count at engine.dll+0x18836F4, shared by file loading and startup.
 int SoundAlias_GetCount(void);
 uint32 SoundAlias_GetScriptCrc(void);
@@ -43,6 +58,10 @@ const uint8* SoundAlias_GetVariationRecords(void);
 
 const uint8* SoundAlias_GetAliasRecords(void);
 const char* SoundAlias_GetAliasName(int nIndex);
+
+// The first wave of an alias's first variation ("sound/<path without
+// extension>", lowercase); null when it has none.
+const char* SoundAlias_GetFirstWave(const SoundAliasRecord_t* pAlias);
 
 void S_LoadGameSoundManifest();
 

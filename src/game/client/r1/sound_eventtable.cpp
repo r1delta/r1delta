@@ -7,6 +7,8 @@
 #include "game/client/r1/sound_internal.h"
 #include "filesystem/addons.h"
 #include "filesystem/titanfall2_install.h"
+#include "engine/audio/sound_audio_file.h"
+#include "codecs/sound_cache.h"
 #include "filesystem/addonlist_state.h"
 #include "filesystem.h"
 #include "tier1/utlbuffer.h"
@@ -351,7 +353,46 @@ const MilesEventInfo_t* MilesAudio_FindEvent(const SoundId_t soundId)
 	return found == catalog->m_Events.end() ? nullptr : &found->second.m_Info;
 }
 
+// Titanfall 2 kept most of Titanfall 1's sound names (its menu music, menu and
+// weapon sounds among them), so an addon's bank would replace the game's own
+// sounds. A name that is a native alias playing one of the game's own files
+// (not an enabled addon's) therefore plays that alias; the bank plays the
+// names an addon brings (its fallback aliases, whose files it ships) and names
+// no alias has. Decided once per name for the loaded alias table.
+static bool MilesAudio_IsGameAlias(const char* const name)
+{
+	static std::mutex s_Mutex;
+	static std::unordered_map<std::string, bool> s_Decisions;
+	static const MilesCatalog_t* s_pDecidedCatalog = nullptr;
+	static int s_nDecidedAliases = -1;
+	static uint32 s_nDecidedCrc = 0;
+
+	std::string key(name);
+	for (char& c : key)
+		c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+
+	std::lock_guard lock(s_Mutex);
+	const MilesCatalog_t* const catalog = s_pCatalog.load(std::memory_order_acquire);
+	if (catalog != s_pDecidedCatalog || SoundAlias_GetCount() != s_nDecidedAliases || SoundAlias_GetScriptCrc() != s_nDecidedCrc)
+	{
+		s_Decisions.clear();
+		s_pDecidedCatalog = catalog;
+		s_nDecidedAliases = SoundAlias_GetCount();
+		s_nDecidedCrc = SoundAlias_GetScriptCrc();
+	}
+	if (const auto found = s_Decisions.find(key); found != s_Decisions.end())
+		return found->second;
+
+	const char* const wave = SoundAlias_GetFirstWave(SoundAlias_Find(name));
+	const bool bGame = wave && !SoundCache_IsAddonSound(wave);
+	s_Decisions.emplace(std::move(key), bGame);
+	return bGame;
+}
+
 const MilesEventInfo_t* MilesAudio_FindEvent(const char* const name)
 {
-	return name && *name ? MilesAudio_FindEvent(SoundId_GenerateIdFromName(name)) : nullptr;
+	if (!name || !*name)
+		return nullptr;
+	const MilesEventInfo_t* const event = MilesAudio_FindEvent(SoundId_GenerateIdFromName(name));
+	return event && !MilesAudio_IsGameAlias(name) ? event : nullptr;
 }

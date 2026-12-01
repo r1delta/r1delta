@@ -14,21 +14,6 @@
 
 #include <unordered_map>
 
-// Alias record (512 bytes, engine/audio/sound_audio_file.cpp): number of variations and
-// their indexes into the variation table.
-constexpr size_t SOUNDALIAS_VARIATION_COUNT = 266;   // uint8
-constexpr size_t SOUNDALIAS_VARIATION_INDEXES = 400; // int32 x 16
-
-// Variation record (400 bytes): the interned name of its first wave
-// ("sound/<path without extension>", lowercase), the number of waves, and the
-// pitch range in percent the client rolls from (0 when the alias names none).
-constexpr size_t SOUNDALIAS_VARIATION_RECORD_BYTES = 400;
-constexpr size_t SOUNDALIAS_VARIATION_WAVE_NAME = 0;       // const char*
-constexpr size_t SOUNDALIAS_VARIATION_WAVE_COUNT = 272;    // uint8
-constexpr size_t SOUNDALIAS_VARIATION_PITCH_MIN = 273;     // uint8
-constexpr size_t SOUNDALIAS_VARIATION_PITCH_MAX = 274;     // uint8
-constexpr float SOUNDALIAS_PITCH_UNITY = 100.0f;
-
 struct AliasPlayTime_t
 {
 	SoundAliasTime_t m_eResult;

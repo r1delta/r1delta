@@ -64,6 +64,20 @@ const char* SoundAlias_GetAliasName(const int nIndex)
 	return reinterpret_cast<const SoundAliasRecord_t*>(SoundAlias_GetAliasRecords())[nIndex].m_pszName;
 }
 
+const char* SoundAlias_GetFirstWave(const SoundAliasRecord_t* const pAlias)
+{
+	const uint8* const pRecord = reinterpret_cast<const uint8*>(pAlias);
+	if (!pRecord || !pRecord[SOUNDALIAS_VARIATION_COUNT])
+		return nullptr;
+	const int nVariation = *reinterpret_cast<const int*>(pRecord + SOUNDALIAS_VARIATION_INDEXES);
+	if (nVariation < 0 || nVariation >= SoundAlias_GetVariationCount())
+		return nullptr;
+	const uint8* const pVariation = SoundAlias_GetVariationRecords() + static_cast<size_t>(nVariation) * SOUNDALIAS_VARIATION_RECORD_BYTES;
+	if (!pVariation[SOUNDALIAS_VARIATION_WAVE_COUNT])
+		return nullptr;
+	return *reinterpret_cast<const char* const*>(pVariation + SOUNDALIAS_VARIATION_WAVE_NAME);
+}
+
 ON_DLL_LOAD("engine.dll", VSoundAliasBindings, [](CModule&)
 {
 	Module_CheckedRVA(g_EngineDll, 0x44CA0, "48 8B C4 57 48 81 EC 50 01 00 00 48 C7 44 24 30 FE FF FF FF 48 89 58 08").GetPtr(v_S_LoadSoundScript);
