@@ -15,6 +15,9 @@
 #include "common/netmessages.h"
 #include "tier1/utlvector.h"
 
+#include <string>
+#include <vector>
+
 class INetChannel;
 
 // Server-side connect gate called from CBaseClient::Connect before map signon.
@@ -27,7 +30,41 @@ bool FastDL_ServerCheckConnect(INetChannel* pNetChannel, const CUtlVector<NET_Se
 void FastDL_ClientPrepareConnect(void);
 
 // Client-side hook called from COM_ExplainDisconnection when S2C_CONNREJECT arrives.
-// Returns true if the reject carried a FastDL directive and a download job was started.
-bool FastDL_ClientOnConnReject(const char* pszRejectReason);
+// Returns true when the reason is the server's report of missing signed addons.
+// Then either a download started for the connect ('bDownloading'; the download
+// dialog takes the place of the disconnect message) or 'svExplanation' tells
+// the player in words which mods the server requires and why they are not
+// downloaded.
+bool FastDL_ClientOnConnReject(const char* pszRejectReason, bool& bDownloading, std::string& svExplanation);
+
+// The download a connect reject started, as its dialog shows it. Main thread.
+enum class FastDlClientPhase_t
+{
+	IDLE,        // nothing to show
+	DOWNLOADING, // download, verification or installation in progress
+	FAILED,      // stopped with an error the player has not acknowledged
+};
+
+struct FastDlClientAddonStatus_t
+{
+	std::string m_svAddonId;
+	std::string m_svStage; // "" (waiting), "manifest", "downloading", "verifying", "extracting", "done"
+	uint64 m_nBytesDone = 0;
+	uint64 m_nTotalBytes = 0; // 0 until the addon's manifest is read
+};
+
+struct FastDlClientStatus_t
+{
+	FastDlClientPhase_t m_Phase = FastDlClientPhase_t::IDLE;
+	std::vector<FastDlClientAddonStatus_t> m_vecAddons;
+	std::string m_svFailedAddonId;
+	std::string m_svError;
+};
+
+FastDlClientStatus_t FastDL_GetClientStatus();
+
+// The player cancelled the download (what delta_fastdl_cancel does) or
+// acknowledged its failure; the dialog's state returns to IDLE.
+void FastDL_ClientCloseDialog();
 
 #endif // ENGINE_FASTDL_H
