@@ -21,6 +21,13 @@
 constexpr size_t DYNAMIC_WEAPONS_STOCK_COUNT = 100;
 extern const char* const g_DynamicWeaponsStockNames[DYNAMIC_WEAPONS_STOCK_COUNT];
 
+// Bits a projectile's weapon ID travels in: the server widens the
+// "m_weaponClassIndex" SendProps of DT_Projectile and DT_TEProjectileTrail
+// from TFO's 7 bits (IDs 0..127) to this (dynamic_weapons_server.cpp), so a
+// registered ID may not exceed DYNAMIC_WEAPONS_MAX_WEAPON_ID.
+constexpr int DYNAMIC_WEAPONS_PROJECTILE_ID_BITS = 16;
+constexpr int DYNAMIC_WEAPONS_MAX_WEAPON_ID = (1 << DYNAMIC_WEAPONS_PROJECTILE_ID_BITS) - 1;
+
 // A tree node holds this row at +0x10.
 struct WeaponRegistryRow_t
 {
@@ -45,7 +52,8 @@ struct WeaponRegistry_t
 // the tree's own comparator, so case and ordering follow the engine.
 int WeaponRegistry_Find(const WeaponRegistry_t& registry, const char* pszName);
 
-// Appends 'pszName' and returns its ID; fatal when it exists or the insert fails.
+// Appends 'pszName' and returns its ID; fatal when it exists, the insert fails
+// or the ID exceeds DYNAMIC_WEAPONS_MAX_WEAPON_ID.
 int WeaponRegistry_Add(const WeaponRegistry_t& registry, const char* pszName);
 
 // Fatal unless the live registry is exactly the empty name plus

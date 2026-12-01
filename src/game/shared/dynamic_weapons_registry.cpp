@@ -136,6 +136,12 @@ int WeaponRegistry_Add(const WeaponRegistry_t& registry, const char* pszName)
 	if (nIndex < 0 || WeaponRegistry_Find(registry, pszName) != nIndex)
 		DynamicWeapons_Fatal("%s weapon registry rejected %s", registry.m_pszSide, pszName);
 
+	if (nIndex > DYNAMIC_WEAPONS_MAX_WEAPON_ID)
+	{
+		DynamicWeapons_Fatal("%s weapon registry gave %s the ID %d; projectiles network IDs up to %d only",
+			registry.m_pszSide, pszName, nIndex, DYNAMIC_WEAPONS_MAX_WEAPON_ID);
+	}
+
 	return nIndex;
 }
 
