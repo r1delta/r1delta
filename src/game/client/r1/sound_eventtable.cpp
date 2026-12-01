@@ -6,6 +6,7 @@
 #include "game/client/r1/sound_eventtable.h"
 #include "game/client/r1/sound_internal.h"
 #include "filesystem/addons.h"
+#include "filesystem/titanfall2_install.h"
 #include "filesystem/addonlist_state.h"
 #include "filesystem.h"
 #include "tier1/utlbuffer.h"
@@ -25,7 +26,31 @@ struct MilesCatalogAddonConfig_t
 	std::vector<MilesBankConfig_t> m_Banks;
 	std::vector<std::string> m_Tags;
 	std::vector<MilesControllerConfig_t> m_Controllers;
+	// A path named the Titanfall 2 install ("$titanfall2/...") and none was found.
+	bool m_bTitanfall2Missing = false;
 };
+
+// "$titanfall2/<path>" in a Miles path names that file of the player's Titanfall 2 install, which is found as the
+// converted maps find it (R2Install_GetRoot: R1DELTA_TITANFALL2_PATH, the registry, uninstall entries, Steam
+// libraries, known folders), so an addon can use Titanfall 2's sound bank without naming a folder of one machine.
+constexpr std::string_view MILES_TITANFALL2_PREFIX = "$titanfall2";
+
+// False when the value names the Titanfall 2 install and no install was found.
+static bool MilesCatalog_ExpandInstall(const std::string& value, std::string& result)
+{
+	const size_t n = MILES_TITANFALL2_PREFIX.size();
+	if (value.size() <= n || _strnicmp(value.c_str(), MILES_TITANFALL2_PREFIX.data(), n) != 0
+		|| (value[n] != '/' && value[n] != '\\'))
+	{
+		result = value;
+		return true;
+	}
+	const std::filesystem::path& root = R2Install_GetRoot();
+	if (root.empty())
+		return false;
+	result = (root / std::filesystem::u8path(value.substr(n + 1))).lexically_normal().string();
+	return true;
+}
 
 static std::atomic<const MilesCatalog_t*> s_pCatalog{nullptr};
 
@@ -64,8 +89,14 @@ static bool MilesCatalog_ParsePairs(const AddonInfo_t& addon,
 	const std::vector<std::pair<std::string, std::string>>& pairs,
 	const bool allowManifest, MilesCatalogAddonConfig_t& config, std::string& error)
 {
-	for (const auto& [key, value] : pairs)
+	for (const auto& [key, rawValue] : pairs)
 	{
+		std::string value;
+		if (!MilesCatalog_ExpandInstall(rawValue, value))
+		{
+			config.m_bTitanfall2Missing = true;
+			continue;
+		}
 		if (_stricmp(key.c_str(), "milesmanifest") == 0)
 		{
 			if (!allowManifest)
@@ -111,6 +142,8 @@ static bool MilesCatalog_ParsePairs(const AddonInfo_t& addon,
 		}
 		else if (_stricmp(key.c_str(), "milespatches") == 0)
 		{
+			if (config.m_bTitanfall2Missing)
+				continue;
 			uint32 count = 0;
 			const auto parsed = std::from_chars(value.data(), value.data() + value.size(), count);
 			if (config.m_Banks.empty() || parsed.ec != std::errc() || parsed.ptr != value.data() + value.size())
@@ -188,6 +221,12 @@ MilesCatalog_t MilesCatalog_Load()
 		{
 			Warning(eDLL_T::AUDIO, "Miles: configuration rejected in addon '%s': %s\n", addon.m_Name.c_str(), error.c_str());
 			return {};
+		}
+		if (config.m_bTitanfall2Missing)
+		{
+			Msg(eDLL_T::AUDIO, "Miles: addon '%s' plays Titanfall 2's sound bank, but no Titanfall 2 install was found; "
+				"its own sound aliases play instead\n", addon.m_Name.c_str());
+			continue;
 		}
 		if (!config.m_Banks.empty() && (config.m_Project.empty() || config.m_Project == "." || config.m_Language.empty()))
 		{
