@@ -258,3 +258,30 @@ ON_DLL_LOAD("server_local.dll", DynamicWeaponServerBindings, [](CModule& module)
 	g_pServerWeaponVTable = module.Offset(0x97AF08).RCast<void* const*>();
 	s_ServerRegistry = { "server", g_pServerWeaponRegistry, v_ServerWeaponRegistry__Insert, v_ServerCrt_strdup };
 });
+
+//-----------------------------------------------------------------------------
+// A projectile networks the weapon ID of the weapon that fired it
+// (CProjectile+0xC14, an int set from CWeaponX::GetWeaponID by the
+// FireWeapon* natives through 0x59F4E0) in the unsigned SendPropInt (0xF3CA0)
+// "m_weaponClassIndex" of DT_Projectile (builder 0x59EDC0) and of the
+// DT_TEProjectileTrail temp entity (builder 0x5A09D0); both pass
+// 'mov dword ptr [rsp+20h],7' as nBits. 7 bits hold the stock IDs (0..100)
+// but not the dynamic ones (101 and up): the client got the ID masked to its
+// low 7 bits (157 -> 29, mp_weapon_arcrifle), assigned that weapon to the
+// projectile (client 0x487C30) and stopped with the fatal "Weapon %s not
+// precached; cannot assign to projectile" when it was not precached, or
+// silently used the wrong weapon's settings when it was. The bit count is
+// part of the transmitted SendTable, so the client's decoder follows the
+// server; the SendTable CRC changes with it. This runs before the module's
+// static initializers build the tables.
+//-----------------------------------------------------------------------------
+ON_DLL_LOAD("server_local.dll", DynamicWeaponProjectileIdBits, [](CModule& module)
+{
+	static_assert(DYNAMIC_WEAPONS_PROJECTILE_ID_BITS > 7 && DYNAMIC_WEAPONS_PROJECTILE_ID_BITS < 32);
+	constexpr uint8 nBits = static_cast<uint8>(DYNAMIC_WEAPONS_PROJECTILE_ID_BITS);
+
+	// DT_Projectile::m_weaponClassIndex (flags: r9d = SPROP_UNSIGNED).
+	Module_CheckedRVA(module, 0x59EF32, "C7 44 24 20 07 00 00 00").Offset(4).Patch({ nBits });
+	// DT_TEProjectileTrail::m_weaponClassIndex (flags: 'mov dword ptr [rsp+28h],1', SPROP_UNSIGNED).
+	Module_CheckedRVA(module, 0x5A0BB2, "C7 44 24 20 07 00 00 00").Offset(4).Patch({ nBits });
+});
