@@ -545,6 +545,18 @@ FastDlInstallResult_t FastDL_FetchAndInstallSignedAddon(const std::string_view s
 	if (!FastDL_VerifyManifestSignature(manifest, vecTrustedKeys, result.m_svError))
 		return result;
 
+	// What the dialog can show before the archive arrives: the size, and the
+	// title of a manifest that has one.
+	if (options.m_ProgressCallback)
+	{
+		FastDlProgress_t prog;
+		prog.m_svAddonId = result.m_svAddonId;
+		prog.m_svStage = "manifest";
+		prog.m_nTotalBytes = manifest.m_nSizeBytes;
+		prog.m_svTitle = manifest.m_svTitle;
+		options.m_ProgressCallback(prog);
+	}
+
 	if (manifest.m_nSizeBytes > options.m_nMaxArchiveBytes)
 	{
 		result.m_svError = "addon archive size (" + std::to_string(manifest.m_nSizeBytes)

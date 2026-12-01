@@ -26,6 +26,8 @@ constexpr size_t FASTDL_SHA256_PIN_HEX_LEN = 16;
 constexpr size_t FASTDL_USERINFO_MAX_LEN = 250;
 constexpr char FASTDL_STATE_DIR_NAME[] = ".fastdl";
 constexpr char FASTDL_REJECT_MARKER_PREFIX[] = "[R1D_FASTDL:";
+// Longest manifest 'title' kept, in bytes.
+constexpr size_t FASTDL_MAX_TITLE_LEN = 64;
 
 struct FastDlManifest_t
 {
@@ -38,6 +40,10 @@ struct FastDlManifest_t
 	std::string m_svDownloadUrl;  // relative path under sv_downloadurl or full http(s) URL
 	std::string m_svKeyId;
 	std::string m_svSignature;    // 128 hex chars (raw P-256 r || s)
+	// Optional "title": the name the download dialog shows instead of the ID.
+	// Not part of the signed payload, so older manifests (without it) and
+	// their signatures stay valid; display only, sanitized, may be empty.
+	std::string m_svTitle;
 };
 
 struct FastDlReceipt_t
@@ -76,6 +82,11 @@ bool FastDL_ResolveUrl(std::string_view svBaseUrl, std::string_view svRelativeOr
 
 // Deterministic canonical payload covered by the ECDSA P-256 signature.
 std::string FastDL_CanonicalManifestPayload(const FastDlManifest_t& manifest);
+
+// A manifest 'title' as the dialog may show it: no control characters, no
+// leading '#' (a localization token), at most FASTDL_MAX_TITLE_LEN bytes cut
+// on a UTF-8 character boundary, trimmed.
+std::string FastDL_SanitizeTitle(std::string_view svTitle);
 
 // Parses and validates all fields of a manifest JSON document (does not verify signature yet).
 bool FastDL_ParseManifestJson(std::string_view svJson, FastDlManifest_t& outManifest, std::string& svError);

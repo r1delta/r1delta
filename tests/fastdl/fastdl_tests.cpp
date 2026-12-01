@@ -292,6 +292,19 @@ static void TestCryptoAndManifest()
 	FastDlManifest_t parsed;
 	Check(FastDL_ParseManifestJson(j.dump(), parsed, svErr), "manifest: valid JSON parses");
 	Check(FastDL_VerifyManifestSignature(parsed, vecTrusted, svErr), "manifest: parsed JSON signature verifies");
+	Check(parsed.m_svTitle.empty(), "manifest: no title, none shown");
+
+	// The optional title is display only: outside the signed payload.
+	j["title"] = "  #Frontier\nDefense 2 ";
+	Check(FastDL_ParseManifestJson(j.dump(), parsed, svErr), "manifest: JSON with a title parses");
+	Check(FastDL_VerifyManifestSignature(parsed, vecTrusted, svErr), "manifest: a title leaves the signature valid");
+	Check(parsed.m_svTitle == "Frontier Defense 2", "manifest: title sanitized (control characters, leading '#', spaces)");
+	j["title"] = 42;
+	Check(FastDL_ParseManifestJson(j.dump(), parsed, svErr) && parsed.m_svTitle.empty(), "manifest: a title that is not a string is ignored");
+	Check(FastDL_SanitizeTitle(std::string(100, 'a')).size() == FASTDL_MAX_TITLE_LEN, "manifest: title length capped");
+	// 63 ASCII bytes then a two-byte character: the cut keeps whole characters.
+	Check(FastDL_SanitizeTitle(std::string(63, 'a') + "\xC3\xA9xyz") == std::string(63, 'a'), "manifest: title cut on a UTF-8 boundary");
+	j.erase("title");
 
 	j["signature"] = "";
 	Check(!FastDL_ParseManifestJson(j.dump(), parsed, svErr), "manifest: empty signature JSON rejected at parse");

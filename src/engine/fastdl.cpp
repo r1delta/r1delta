@@ -63,6 +63,8 @@ struct FastDlJobState_t
 	bool m_bAutoRetry = false;
 	FastDlProgress_t m_Progress;
 	std::vector<FastDlInstallResult_t> m_vecResults;
+	// What the download dialog shows; only a connect's download fills it.
+	FastDlClientStatus_t m_ClientStatus;
 };
 
 static FastDlJobState_t s_Job;
@@ -282,6 +284,17 @@ static bool FastDL_StartDownloadJob(const std::string& svBaseUrl,
 		s_Job.m_bAutoRetry = bAutoRetry;
 		s_Job.m_Progress = FastDlProgress_t{};
 		s_Job.m_vecResults.clear();
+		s_Job.m_ClientStatus = FastDlClientStatus_t{};
+
+		// A console fetch reports in the console; a connect's download shows
+		// the player what holds the connect up.
+		if (bAutoRetry)
+		{
+			s_Job.m_ClientStatus.m_Phase = FastDlClientPhase_t::DOWNLOADING;
+
+			for (const FastDlRequiredAddon_t& req : vecAddons)
+				s_Job.m_ClientStatus.m_vecAddons.push_back({ req.m_svAddonId, {}, 0, 0 });
+		}
 	}
 
 	Msg(eDLL_T::FS, "[FastDL] Starting signed-addon download of %zu addon(s) from %s\n",
@@ -304,6 +317,19 @@ static bool FastDL_StartDownloadJob(const std::string& svBaseUrl,
 			{
 				std::lock_guard<std::mutex> lock(s_Job.m_Mutex);
 				s_Job.m_Progress = prog;
+
+				for (FastDlClientAddonStatus_t& addon : s_Job.m_ClientStatus.m_vecAddons)
+				{
+					if (addon.m_svAddonId != prog.m_svAddonId)
+						continue;
+
+					addon.m_svStage = prog.m_svStage;
+					addon.m_nBytesDone = prog.m_nBytesDownloaded;
+					addon.m_nTotalBytes = prog.m_nTotalBytes;
+
+					if (!prog.m_svTitle.empty())
+						addon.m_svTitle = prog.m_svTitle;
+				}
 			}
 
 			if (prog.m_svStage == "downloading" && prog.m_nTotalBytes > 0)
@@ -348,6 +374,14 @@ static bool FastDL_StartDownloadJob(const std::string& svBaseUrl,
 			}
 
 			const bool bOk = res.m_bSuccess;
+
+			if (!bOk)
+			{
+				std::lock_guard<std::mutex> lock(s_Job.m_Mutex);
+				s_Job.m_ClientStatus.m_svFailedAddonId = res.m_svAddonId.empty() ? req.m_svAddonId : res.m_svAddonId;
+				s_Job.m_ClientStatus.m_svError = res.m_svError;
+			}
+
 			vecResults.push_back(std::move(res));
 			if (!bOk)
 				break;
@@ -387,32 +421,133 @@ void FastDL_ClientPrepareConnect(void)
 }
 
 //-----------------------------------------------------------------------------
+// Purpose: "A, B" of the addon IDs of a required-addon list
+//-----------------------------------------------------------------------------
+static std::string FastDL_JoinAddonIds(const std::vector<FastDlRequiredAddon_t>& vecAddons)
+{
+	std::string svIds;
+
+	for (const FastDlRequiredAddon_t& req : vecAddons)
+	{
+		if (!svIds.empty())
+			svIds += ", ";
+
+		svIds += req.m_svAddonId;
+	}
+
+	return svIds;
+}
+
+//-----------------------------------------------------------------------------
+// Purpose: the addons of the reason a server without sv_downloadurl sends
+//          (FastDL_FormatRejectReason): "Missing required addons: <spec> (...)",
+//          after the engine's "Connection rejected: "
+//-----------------------------------------------------------------------------
+static bool FastDL_ParseNoUrlReject(std::string_view svReason, std::vector<FastDlRequiredAddon_t>& vecAddons)
+{
+	constexpr std::string_view svPrefix = "Missing required addons: ";
+	constexpr std::string_view svSuffix = " (server has no sv_downloadurl configured).";
+
+	// The engine ends the reason with a line break.
+	while (!svReason.empty() && (svReason.back() == '\n' || svReason.back() == '\r' || svReason.back() == ' '))
+		svReason.remove_suffix(1);
+
+	const size_t nStart = svReason.find(svPrefix);
+	if (nStart == std::string_view::npos || !svReason.ends_with(svSuffix))
+		return false;
+
+	const size_t nSpecStart = nStart + svPrefix.size();
+	if (nSpecStart > svReason.size() - svSuffix.size())
+		return false;
+
+	const std::string_view svSpec = svReason.substr(nSpecStart, svReason.size() - svSuffix.size() - nSpecStart);
+	return FastDL_ParseRequiredAddonsSpec(svSpec, vecAddons) && !vecAddons.empty();
+}
+
+//-----------------------------------------------------------------------------
 // Purpose: handles S2C_CONNREJECT directives on the client
 //-----------------------------------------------------------------------------
-bool FastDL_ClientOnConnReject(const char* const pszRejectReason)
+bool FastDL_ClientOnConnReject(const char* const pszRejectReason, bool& bDownloading, std::string& svExplanation)
 {
+	bDownloading = false;
+	svExplanation.clear();
+
 	if (IsDedicated() || !pszRejectReason || !*pszRejectReason)
 		return false;
 
 	const bool bAllowHttp = delta_fastdl_allow_http.GetInt() != 0;
 	FastDlRejectDirective_t directive;
+
 	if (!FastDL_ParseRejectReason(pszRejectReason, bAllowHttp, directive))
-		return false;
+	{
+		std::vector<FastDlRequiredAddon_t> vecAddons;
+		if (!FastDL_ParseNoUrlReject(pszRejectReason, vecAddons))
+			return false;
+
+		svExplanation = "This server requires mods you do not have: " + FastDL_JoinAddonIds(vecAddons)
+			+ ". The server offers no download address (sv_downloadurl), so they cannot be downloaded automatically. Install them, then join again.";
+		return true;
+	}
+
+	const std::string svIds = FastDL_JoinAddonIds(directive.m_vecAddons);
 
 	if (!FastDL_IsClientDownloadAllowed())
 	{
 		Warning(eDLL_T::FS, "[FastDL] Server requires signed addon(s), but FastDL is disabled (delta_fastdl_enabled / cl_allowdownload = 0).\n");
-		return false;
+		svExplanation = "This server requires mods you do not have: " + svIds
+			+ ". Automatic mod download is turned off (delta_fastdl_enabled or cl_allowdownload is 0). Turn it on, or install the mods, then join again.";
+		return true;
 	}
 
 	if (s_nAutoRetryCount >= FASTDL_MAX_AUTO_RETRIES_PER_CONNECT)
 	{
 		Warning(eDLL_T::FS, "[FastDL] Server still reports missing required addons after automatic download; stopping to prevent a reconnect loop.\n");
-		return false;
+		svExplanation = "This server still reports missing mods after they were downloaded: " + svIds
+			+ ". The server may run another version of them. Join again to download them once more.";
+		return true;
+	}
+
+	if (s_Job.m_bRunning.load(std::memory_order_acquire))
+	{
+		svExplanation = "This server requires mods you do not have: " + svIds
+			+ ". Another mod download is still running; wait for it to end, then join again.";
+		return true;
 	}
 
 	++s_nAutoRetryCount;
-	return FastDL_StartDownloadJob(directive.m_svBaseUrl, directive.m_vecAddons, true);
+
+	if (!FastDL_StartDownloadJob(directive.m_svBaseUrl, directive.m_vecAddons, true))
+	{
+		svExplanation = "This server requires mods you do not have: " + svIds
+			+ ". Their download could not start (see the console).";
+		return true;
+	}
+
+	bDownloading = true;
+	return true;
+}
+
+FastDlClientStatus_t FastDL_GetClientStatus()
+{
+	std::lock_guard<std::mutex> lock(s_Job.m_Mutex);
+	return s_Job.m_ClientStatus;
+}
+
+void FastDL_ClientCloseDialog()
+{
+	FastDlClientPhase_t phase;
+	{
+		std::lock_guard<std::mutex> lock(s_Job.m_Mutex);
+		phase = s_Job.m_ClientStatus.m_Phase;
+		s_Job.m_ClientStatus = FastDlClientStatus_t{};
+	}
+
+	// The worker stops at its next check; its result then changes nothing.
+	if (phase == FastDlClientPhase_t::DOWNLOADING && s_Job.m_bRunning.load(std::memory_order_acquire))
+	{
+		s_Job.m_bCancel.store(true, std::memory_order_release);
+		Msg(eDLL_T::FS, "[FastDL] Download cancelled by the player.\n");
+	}
 }
 
 //-----------------------------------------------------------------------------
@@ -428,10 +563,24 @@ static void FastDL_OnHostFrame(double /*flRealTime*/)
 
 	std::vector<FastDlInstallResult_t> vecResults;
 	bool bAutoRetry = false;
+	const bool bCancelled = s_Job.m_bCancel.load(std::memory_order_acquire);
 	{
 		std::lock_guard<std::mutex> lock(s_Job.m_Mutex);
 		vecResults = std::move(s_Job.m_vecResults);
 		bAutoRetry = s_Job.m_bAutoRetry;
+
+		// Success closes the dialog before the retry loads the level; a
+		// failure stays for the player to read; a cancel was the player's.
+		const bool bFailed = !bCancelled && std::any_of(vecResults.begin(), vecResults.end(),
+			[](const FastDlInstallResult_t& res) { return !res.m_bSuccess; });
+
+		if (s_Job.m_ClientStatus.m_Phase == FastDlClientPhase_t::DOWNLOADING)
+		{
+			if (bFailed)
+				s_Job.m_ClientStatus.m_Phase = FastDlClientPhase_t::FAILED;
+			else
+				s_Job.m_ClientStatus = FastDlClientStatus_t{};
+		}
 	}
 
 	if (vecResults.empty())

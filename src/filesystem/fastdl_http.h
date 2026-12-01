@@ -26,6 +26,9 @@ struct FastDlProgress_t
 	std::string m_svStage; // "manifest", "downloading", "verifying", "extracting", "done"
 	uint64 m_nBytesDownloaded = 0;
 	uint64 m_nTotalBytes = 0;
+	// The manifest's display title; empty until the manifest is read, and in
+	// the byte counts of the download.
+	std::string m_svTitle;
 };
 
 using FastDlProgressCallback_t = std::function<void(const FastDlProgress_t&)>;

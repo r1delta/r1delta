@@ -300,7 +300,20 @@ void COM_ExplainDisconnection(bool bPrint, const char* pszFormat, ...)
 			CL_RecoverFromHeldAccount(szReason);
 
 		if (COM_IsConnRejectCaller(pRetAddr))
-			FastDL_ClientOnConnReject(szReason);
+		{
+			bool bDownloading = false;
+			std::string svExplanation;
+
+			if (FastDL_ClientOnConnReject(szReason, bDownloading, svExplanation))
+			{
+				// The download dialog (cl_fastdl_dialog.cpp) shows what holds
+				// the connect up; the raw directive is not for the player.
+				if (bDownloading)
+					return;
+
+				strncpy_s(szReason, svExplanation.c_str(), _TRUNCATE);
+			}
+		}
 	}
 
 	v_COM_ExplainDisconnection(bPrint, "%s", szReason);
