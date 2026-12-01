@@ -247,4 +247,23 @@ std::string MakeRosterToken(const std::vector<std::string>& names)
 	return szToken;
 }
 
+std::vector<std::string> NetworkOrder(const std::vector<std::string>& names, const char* const* stockNames, const size_t stockCount)
+{
+	std::vector<std::string> order;
+	order.reserve(names.size());
+
+	for (const std::string& name : names)
+	{
+		// Roster names are lower case like the stock names, so the comparison is exact.
+		const char* const* const stockEnd = stockNames + stockCount;
+		const bool stock = std::find_if(stockNames, stockEnd, [&name](const char* stockName) { return name == stockName; }) != stockEnd;
+
+		if (!stock)
+			order.push_back(name);
+	}
+
+	std::sort(order.begin(), order.end());
+	return order;
+}
+
 }

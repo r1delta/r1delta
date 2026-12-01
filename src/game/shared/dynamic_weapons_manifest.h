@@ -42,6 +42,16 @@ ParseResult Parse(const std::string& text);
 // delta_weapon_roster userinfo.
 std::string MakeRosterToken(const std::vector<std::string>& names);
 
+// The classes of a roster that travel under a network weapon ID of their own:
+// the sorted names without the ones every TFO module registers natively
+// ('stockNames', which keep their native IDs 1..stockCount). The class at
+// index i travels as ID stockCount + 1 + i.
+// Every process that mounts the same manifest (equal roster tokens) derives
+// the same order, whatever order its registry learnt the classes in; it is
+// also the order R1Delta 5.0.8 registered a startup manifest in, so its
+// registry indices are these IDs.
+std::vector<std::string> NetworkOrder(const std::vector<std::string>& names, const char* const* stockNames, size_t stockCount);
+
 }
 
 #endif // DYNAMIC_WEAPONS_MANIFEST_H

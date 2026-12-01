@@ -145,6 +145,31 @@ int WeaponRegistry_Add(const WeaponRegistry_t& registry, const char* pszName)
 	return nIndex;
 }
 
+int WeaponRegistry_Count(const WeaponRegistry_t& registry)
+{
+	return At<int>(registry.m_pTree, RBTREE_COUNT_OFFSET);
+}
+
+int CWeaponIdMap::Translate(const int nId) const
+{
+	const std::vector<uint16>* const pTable = m_pTable.load(std::memory_order_acquire);
+
+	if (!pTable)
+		return nId;
+
+	return nId >= 0 && static_cast<size_t>(nId) < pTable->size() ? (*pTable)[static_cast<size_t>(nId)] : 0;
+}
+
+void CWeaponIdMap::Publish(std::vector<uint16> table)
+{
+	// Most new games keep the roster; only a change costs a table.
+	if (!m_Published.empty() && *m_Published.back() == table)
+		return;
+
+	m_Published.push_back(std::make_unique<const std::vector<uint16>>(std::move(table)));
+	m_pTable.store(m_Published.back().get(), std::memory_order_release);
+}
+
 void WeaponRegistry_CheckStock(const WeaponRegistry_t& registry)
 {
 	void* const pTree = registry.m_pTree;
@@ -178,6 +203,24 @@ void WeaponRegistry_CheckStock(const WeaponRegistry_t& registry)
 constexpr ptrdiff_t RTTI_COL_TYPE_DESCRIPTOR_OFFSET = 12;
 constexpr ptrdiff_t RTTI_TYPE_DESCRIPTOR_NAME_OFFSET = 16;
 
+bool DynamicWeapons_IsModuleCode(const uintp nModuleBase, const void* pAddress)
+{
+	const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(nModuleBase);
+	const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(nModuleBase + dos->e_lfanew);
+	const uintp value = reinterpret_cast<uintp>(pAddress);
+	if (value < nModuleBase || value - nModuleBase >= nt->OptionalHeader.SizeOfImage)
+		return false;
+	const uintp rva = value - nModuleBase;
+	const IMAGE_SECTION_HEADER* section = IMAGE_FIRST_SECTION(nt);
+	for (int i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++section)
+	{
+		if ((section->Characteristics & IMAGE_SCN_MEM_EXECUTE) && rva >= section->VirtualAddress
+			&& rva - section->VirtualAddress < section->Misc.VirtualSize)
+			return true;
+	}
+	return false;
+}
+
 void DynamicWeapons_CheckVTable(const uintp nModuleBase, void* const* pVTable, const size_t nSlots,
 	const size_t nSubobjectOffset, const char* pszTypeName)
 {
@@ -189,21 +232,7 @@ void DynamicWeapons_CheckVTable(const uintp nModuleBase, void* const* pVTable, c
 		const uintp value = reinterpret_cast<uintp>(address);
 		return value >= nModuleBase && value <= imageEnd && size <= imageEnd - value;
 	};
-	const auto IsCode = [nModuleBase, nt](const void* address)
-	{
-		const uintp value = reinterpret_cast<uintp>(address);
-		if (value < nModuleBase || value - nModuleBase >= nt->OptionalHeader.SizeOfImage)
-			return false;
-		const uintp rva = value - nModuleBase;
-		const IMAGE_SECTION_HEADER* section = IMAGE_FIRST_SECTION(nt);
-		for (int i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++section)
-		{
-			if ((section->Characteristics & IMAGE_SCN_MEM_EXECUTE) && rva >= section->VirtualAddress
-				&& rva - section->VirtualAddress < section->Misc.VirtualSize)
-				return true;
-		}
-		return false;
-	};
+	const auto IsCode = [nModuleBase](const void* address) { return DynamicWeapons_IsModuleCode(nModuleBase, address); };
 	if (!InImage(pVTable - 1, (nSlots + 2) * sizeof(void*)))
 		DynamicWeapons_Fatal("%s vtable exceeds its native image", pszTypeName);
 	const uint8* const pLocator = static_cast<const uint8*>(pVTable[-1]);

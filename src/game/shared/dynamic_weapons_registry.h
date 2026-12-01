@@ -6,15 +6,19 @@
 //
 // Each game module keeps its weapon class names in a CUtlRBTree<char*> filled
 // by static initializers; the index of a name in the tree is the weapon ID the
-// network and the scripts use. The TFO client and server register the same
-// 100 names in the same order (plus the empty name at index 0), so a name
-// appended to both trees in the same order has the same ID on both sides.
+// module and its scripts use. The TFO client and server register the same
+// 100 names in the same order (plus the empty name at index 0), so the stock
+// IDs agree everywhere. Names appended later take the next index, so their
+// IDs depend on what a process registered before; the networked IDs are
+// translated (CWeaponIdMap).
 //
 //=============================================================================//
 #ifndef DYNAMIC_WEAPONS_REGISTRY_H
 #define DYNAMIC_WEAPONS_REGISTRY_H
 
 #include "tier0/platform.h"
+#include <atomic>
+#include <memory>
 #include <vector>
 
 // Weapon names the TFO modules register, in registration order (ID = index + 1).
@@ -56,9 +60,33 @@ int WeaponRegistry_Find(const WeaponRegistry_t& registry, const char* pszName);
 // or the ID exceeds DYNAMIC_WEAPONS_MAX_WEAPON_ID.
 int WeaponRegistry_Add(const WeaponRegistry_t& registry, const char* pszName);
 
+// Number of names in the registry; the IDs are 0 .. count - 1 (nothing is
+// ever removed).
+int WeaponRegistry_Count(const WeaponRegistry_t& registry);
+
 // Fatal unless the live registry is exactly the empty name plus
-// g_DynamicWeaponsStockNames: only then client and server IDs agree.
+// g_DynamicWeaponsStockNames: only then the stock IDs are the network IDs on
+// every side. Checked before a module's first addition.
 void WeaponRegistry_CheckStock(const WeaponRegistry_t& registry);
+
+// Translation of one networked weapon ID field between this module's registry
+// IDs and the network order (DynamicWeapons_NetworkOrder). The network proxies
+// read it on whatever thread encodes or decodes entities while the main thread
+// publishes a new table between games, so a published table is never changed
+// or freed (a few per session).
+class CWeaponIdMap
+{
+public:
+	// The ID 'nId' maps to; 0 (no weapon) outside the table, unchanged before
+	// the first table.
+	int Translate(int nId) const;
+	// Main thread only.
+	void Publish(std::vector<uint16> table);
+
+private:
+	std::atomic<const std::vector<uint16>*> m_pTable{ nullptr };
+	std::vector<std::unique_ptr<const std::vector<uint16>>> m_Published;
+};
 
 // Fatal with a message naming the problem. Never returns.
 [[noreturn]] void DynamicWeapons_Fatal(const char* pszFormat, ...);
@@ -66,6 +94,10 @@ void WeaponRegistry_CheckStock(const WeaponRegistry_t& registry);
 // Native class/factory registries have no removal API. Before the first
 // irreversible insertion, retain the module containing the actual SDK callback.
 void DynamicWeapons_PinRegistrationModule(const void* pCallback);
+
+// True when 'pAddress' lies in an executable section of the module at
+// 'nModuleBase' (a native callback the SDK chains to).
+bool DynamicWeapons_IsModuleCode(uintp nModuleBase, const void* pAddress);
 
 // Checks the exact immutable native template, its complete executable extent
 // and the RTTI subobject displacement before private dynamic-class construction.

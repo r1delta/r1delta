@@ -11,6 +11,7 @@
 #include "game/server/baseentity.h"
 #include "game/shared/dynamic_weapons_registry.h"
 #include "server_class.h"
+#include "dt_send.h"
 
 static char*(*v_ServerCrt_strdup)(const char*);
 static void*(*v_ServerCrt_calloc)(size_t, size_t);
@@ -22,6 +23,13 @@ static ServerClass** g_ppServerClassHead;
 static bool* g_pbServerClassListLocked;
 static SendTable* g_pServerWeaponSendTable;
 static void* const* g_pServerWeaponVTable;
+static SendProp* g_pServerProjectileWeaponIdProp;
+static SendProp* g_pServerProjectileTrailWeaponIdProp;
+// engine.dll: CGameServer::AssignClassIds(IServerGameDLL*) and the two game DLL
+// interfaces SV_InitGameDLL runs it on.
+static void(*v_CGameServer__AssignClassIds)(void* pServerGameDLL);
+static void** g_ppLocalServerGameDLL;
+static void** g_ppMultiServerGameDLL;
 #include "game/shared/dynamic_weapons.h"
 
 #include <memory>
@@ -41,6 +49,15 @@ constexpr char SERVER_NETWORK_PREFIX[] = "C";
 constexpr size_t SERVER_STUB_WEAPON_ID = 0;
 constexpr size_t SERVER_STUB_SERVER_CLASS = 1;
 constexpr size_t SERVER_STUBS_PER_CLASS = 2;
+
+// CGameServer::AssignClassIds stops the game with an Error above this many
+// server classes (engine.dll 0x1508C0: 'cmp ebx, 1FFh').
+constexpr int SERVER_MAX_CLASSES = 0x1FF;
+
+// The networked weapon IDs: name and storage offset of the two SendProps.
+constexpr char SERVER_WEAPON_ID_PROP_NAME[] = "m_weaponClassIndex";
+constexpr int SERVER_PROJECTILE_WEAPON_ID_OFFSET = 0xC14;       // CProjectile
+constexpr int SERVER_PROJECTILE_TRAIL_WEAPON_ID_OFFSET = 0x34;  // CTEProjectileTrail
 
 namespace {
 
@@ -72,18 +89,34 @@ struct ServerWeaponClass_t
 static std::mutex s_ServerMutex;
 static bool s_bServerRegistered = false;
 static bool s_bServerRegistering = false;
+static bool s_bServerTemplatesChecked = false;
+static bool s_bServerProxiesInstalled = false;
 // The native factory/class lists retain these records until process teardown;
 // SDK hook shutdown must not leave those lists pointing into freed storage.
 static auto& s_ServerClasses = *new std::vector<std::unique_ptr<ServerWeaponClass_t>>;
-static CWeaponStubs s_ServerStubs;
+// One stub page per registration batch, executable while the classes exist.
+static auto& s_ServerStubPages = *new std::vector<std::unique_ptr<CWeaponStubs>>;
+static auto& s_ServerIdMap = *new CWeaponIdMap;
 static WeaponRegistry_t s_ServerRegistry;
+static SendVarProxyFn s_pfnServerProjectileWeaponIdProxy;
+static SendVarProxyFn s_pfnServerProjectileTrailWeaponIdProxy;
 
 //-----------------------------------------------------------------------------
 // Purpose: builds a CWeaponX of the class, the way the stock factories do;
-//          returns its IServerNetworkable
+//          returns its IServerNetworkable. A class whose addon is disabled is
+//          not created: its weapon definition may be gone, and the engine
+//          stops the game when it cannot load one (server_local.dll
+//          +0x62D18E "Couldn't load weapon settings file").
 //-----------------------------------------------------------------------------
 IServerNetworkable* CDynamicWeaponFactory::Create(const char* pszClassName)
 {
+	if (!DynamicWeapons_IsServerClassEnabled(m_pClass->m_svName.c_str()))
+	{
+		Warning(eDLL_T::SERVER, "R1Delta dynamic weapons: %s is not in this game's weapon manifest (its addon is disabled); not created\n",
+			m_pClass->m_svName.c_str());
+		return nullptr;
+	}
+
 	void* const pEntity = v_ServerCrt_calloc(1, SERVER_WEAPON_SIZE);
 
 	if (!pEntity)
@@ -138,19 +171,215 @@ static void ServerWeapon_CheckTemplates()
 }
 
 //-----------------------------------------------------------------------------
-// Purpose: the entity factory dictionary, the class list and the weapon
-//          registry must not know the class yet
+// Purpose: the entity factory dictionary and the class list must not know the
+//          class yet; false with the reason when one does
 //-----------------------------------------------------------------------------
-static void ServerWeapon_CheckCollisions(IEntityFactoryDictionary* pDictionary, const ServerWeaponClass_t& weaponClass)
+static bool ServerWeapon_CheckCollisions(IEntityFactoryDictionary* pDictionary, const std::string& svName,
+	const std::string& svNetworkName, std::string& svError)
 {
-	if (pDictionary->FindFactory(weaponClass.m_svName.c_str()))
-		DynamicWeapons_Fatal("the manifest class %s collides with the server entity of that name", weaponClass.m_svName.c_str());
+	if (pDictionary->FindFactory(svName.c_str()))
+	{
+		svError = "the manifest class " + svName + " collides with the server entity of that name";
+		return false;
+	}
 
 	for (const ServerClass* pClass = *g_ppServerClassHead; pClass; pClass = pClass->m_pNext)
 	{
-		if (_stricmp(pClass->m_pNetworkName, weaponClass.m_svNetworkName.c_str()) == 0)
-			DynamicWeapons_Fatal("the manifest class %s collides with the server class %s", weaponClass.m_svName.c_str(), pClass->m_pNetworkName);
+		if (_stricmp(pClass->m_pNetworkName, svNetworkName.c_str()) == 0)
+		{
+			svError = "the manifest class " + svName + " collides with the server class " + pClass->m_pNetworkName;
+			return false;
+		}
 	}
+
+	return true;
+}
+
+static int ServerWeapon_CountClasses()
+{
+	int nClasses = 0;
+
+	for (const ServerClass* pClass = *g_ppServerClassHead; pClass; pClass = pClass->m_pNext)
+		nClasses++;
+
+	return nClasses;
+}
+
+//-----------------------------------------------------------------------------
+// Purpose: registers the classes of 'roster' the module does not have yet;
+//          false with the reason, registering nothing, when one cannot be.
+//          Caller holds s_ServerMutex.
+//-----------------------------------------------------------------------------
+static bool ServerWeapon_RegisterMissing(const DynamicWeaponsRoster_t& roster, size_t& nAdded, std::string& svError)
+{
+	nAdded = 0;
+	IEntityFactoryDictionary* const pDictionary = EntityFactoryDictionary();
+	std::vector<std::string> missing;
+
+	for (const std::string& svName : roster.m_Names)
+	{
+		// A class the module already registers (natively or earlier) keeps its identity and factory.
+		if (WeaponRegistry_Find(s_ServerRegistry, svName.c_str()) != -1)
+			continue;
+
+		if (!ServerWeapon_CheckCollisions(pDictionary, svName, SERVER_NETWORK_PREFIX + svName, svError))
+			return false;
+
+		missing.push_back(svName);
+	}
+
+	if (missing.empty())
+		return true;
+
+	const int nClasses = ServerWeapon_CountClasses() + static_cast<int>(missing.size());
+
+	if (nClasses > SERVER_MAX_CLASSES)
+	{
+		svError = "the weapon manifest needs " + std::to_string(nClasses) + " server classes; the engine holds "
+			+ std::to_string(SERVER_MAX_CLASSES) + " (restart the game to drop the classes of disabled addons)";
+		return false;
+	}
+
+	if (!s_bServerTemplatesChecked)
+	{
+		WeaponRegistry_CheckStock(s_ServerRegistry);
+		ServerWeapon_CheckTemplates();
+		s_bServerTemplatesChecked = true;
+	}
+
+	const size_t nFirst = s_ServerClasses.size();
+
+	for (const std::string& svName : missing)
+	{
+		std::unique_ptr<ServerWeaponClass_t> pClass = std::make_unique<ServerWeaponClass_t>();
+		pClass->m_svName = svName;
+		pClass->m_svNetworkName = SERVER_NETWORK_PREFIX + svName;
+		pClass->m_Factory.m_pClass = pClass.get();
+
+		// Inspect only our SDK-created factory's real Create callback;
+		// never discover a native detour target from a live object's table.
+		void* const* const callbacks = *reinterpret_cast<void* const* const*>(&pClass->m_Factory);
+		DynamicWeapons_PinRegistrationModule(callbacks[0]);
+		pClass->m_nWeaponId = WeaponRegistry_Add(s_ServerRegistry, svName.c_str());
+		s_ServerClasses.push_back(std::move(pClass));
+	}
+
+	CWeaponStubs& stubs = *s_ServerStubPages.emplace_back(std::make_unique<CWeaponStubs>());
+	stubs.Allocate(missing.size() * SERVER_STUBS_PER_CLASS);
+
+	for (size_t i = 0; i < missing.size(); i++)
+	{
+		ServerWeaponClass_t& weaponClass = *s_ServerClasses[nFirst + i];
+		uint8* const pStubs = stubs.Get(i * SERVER_STUBS_PER_CLASS);
+
+		CWeaponStubs::WriteReturnInt(pStubs + SERVER_STUB_WEAPON_ID * WEAPON_STUB_SIZE, weaponClass.m_nWeaponId);
+		CWeaponStubs::WriteReturnPointer(pStubs + SERVER_STUB_SERVER_CLASS * WEAPON_STUB_SIZE, &weaponClass.m_ServerClass);
+	}
+
+	stubs.Seal();
+
+	// The class list is locked once the engine assigned the class IDs; the
+	// constructor refuses a class then ('Class list is locked'). A new game
+	// assigns the IDs again (DynamicWeapons_PrepareServerGame), so the lock
+	// is lifted around the insertion only.
+	const bool bLocked = *g_pbServerClassListLocked;
+	*g_pbServerClassListLocked = false;
+
+	for (size_t i = 0; i < missing.size(); i++)
+	{
+		ServerWeaponClass_t& weaponClass = *s_ServerClasses[nFirst + i];
+		uint8* const pStubs = stubs.Get(i * SERVER_STUBS_PER_CLASS);
+
+		weaponClass.m_VTable.assign(g_pServerWeaponVTable - 1, g_pServerWeaponVTable + SERVER_WEAPON_VTABLE_SLOTS);
+		weaponClass.m_VTable[1 + SERVER_WEAPON_SERVERCLASS_SLOT] = pStubs + SERVER_STUB_SERVER_CLASS * WEAPON_STUB_SIZE;
+		weaponClass.m_VTable[1 + SERVER_WEAPON_ID_SLOT] = pStubs + SERVER_STUB_WEAPON_ID * WEAPON_STUB_SIZE;
+
+		// What the static initializers of a stock class do: link the ServerClass
+		// into the list and install the entity factory.
+		new (&weaponClass.m_ServerClass) ServerClass(weaponClass.m_svNetworkName.c_str(), g_pServerWeaponSendTable);
+		pDictionary->InstallFactory(&weaponClass.m_Factory, weaponClass.m_svName.c_str());
+
+		Msg(eDLL_T::SERVER, "R1Delta dynamic weapons: server class %s, weapon ID %d\n", weaponClass.m_svName.c_str(), weaponClass.m_nWeaponId);
+	}
+
+	*g_pbServerClassListLocked = bLocked;
+	nAdded = missing.size();
+	return true;
+}
+
+//-----------------------------------------------------------------------------
+// Purpose: the two weapon ID SendProps send the network order's IDs
+//          (DynamicWeapons_NetworkOrder) instead of this registry's
+//-----------------------------------------------------------------------------
+static void ServerWeapon_ProjectileWeaponIdProxy(const SendProp* pProp, const void* pStructBase, const void* pData, DVariant* pOut, int iElement, int objectID)
+{
+	const int nNetworkId = s_ServerIdMap.Translate(*static_cast<const int*>(pData));
+	s_pfnServerProjectileWeaponIdProxy(pProp, pStructBase, &nNetworkId, pOut, iElement, objectID);
+}
+
+static void ServerWeapon_ProjectileTrailWeaponIdProxy(const SendProp* pProp, const void* pStructBase, const void* pData, DVariant* pOut, int iElement, int objectID)
+{
+	const int nNetworkId = s_ServerIdMap.Translate(*static_cast<const int*>(pData));
+	s_pfnServerProjectileTrailWeaponIdProxy(pProp, pStructBase, &nNetworkId, pOut, iElement, objectID);
+}
+
+static SendVarProxyFn ServerWeapon_SwapProxy(SendProp* pProp, const int nOffset, const SendVarProxyFn pfnProxy, const char* pszTable)
+{
+	if (pProp->m_Type != DPT_Int || !pProp->m_pVarName || strcmp(pProp->m_pVarName, SERVER_WEAPON_ID_PROP_NAME) != 0
+		|| pProp->m_Offset != nOffset || pProp->m_nBits != DYNAMIC_WEAPONS_PROJECTILE_ID_BITS
+		|| !DynamicWeapons_IsModuleCode(g_ServerDll.GetModuleBase(), reinterpret_cast<const void*>(pProp->m_ProxyFn)))
+	{
+		DynamicWeapons_Fatal("%s.%s is not the SendProp the SDK expects", pszTable, SERVER_WEAPON_ID_PROP_NAME);
+	}
+
+	const SendVarProxyFn pfnOriginal = pProp->m_ProxyFn;
+	pProp->m_ProxyFn = pfnProxy;
+	return pfnOriginal;
+}
+
+//-----------------------------------------------------------------------------
+// Purpose: once a dynamic class exists. The engine reads the proxy of each
+//          SendProp when it encodes (and when it pairs a listen server's
+//          props with the local client's, engine.dll 0x1E6200, which sends a
+//          prop with its own proxies through them), so the swap holds for
+//          every later game.
+//-----------------------------------------------------------------------------
+static void ServerWeapon_InstallProxies()
+{
+	if (s_bServerProxiesInstalled)
+		return;
+
+	s_pfnServerProjectileWeaponIdProxy = ServerWeapon_SwapProxy(g_pServerProjectileWeaponIdProp, SERVER_PROJECTILE_WEAPON_ID_OFFSET,
+		&ServerWeapon_ProjectileWeaponIdProxy, "DT_Projectile");
+	s_pfnServerProjectileTrailWeaponIdProxy = ServerWeapon_SwapProxy(g_pServerProjectileTrailWeaponIdProp, SERVER_PROJECTILE_TRAIL_WEAPON_ID_OFFSET,
+		&ServerWeapon_ProjectileTrailWeaponIdProxy, "DT_TEProjectileTrail");
+	s_bServerProxiesInstalled = true;
+}
+
+//-----------------------------------------------------------------------------
+// Purpose: maps every registry ID to the ID it travels as under 'roster':
+//          the stock IDs to themselves, a class of the roster to its place in
+//          the network order, a class outside it to 0. Caller holds
+//          s_ServerMutex.
+//-----------------------------------------------------------------------------
+static void ServerWeapon_PublishIdMap(const DynamicWeaponsRoster_t& roster)
+{
+	std::vector<uint16> table(static_cast<size_t>(WeaponRegistry_Count(s_ServerRegistry)), 0);
+
+	for (size_t i = 0; i <= DYNAMIC_WEAPONS_STOCK_COUNT && i < table.size(); i++)
+		table[i] = static_cast<uint16>(i);
+
+	const std::vector<std::string> order = DynamicWeapons_NetworkOrder(roster.m_Names);
+
+	for (size_t i = 0; i < order.size(); i++)
+	{
+		const int nId = WeaponRegistry_Find(s_ServerRegistry, order[i].c_str());
+
+		if (nId >= 0 && static_cast<size_t>(nId) < table.size())
+			table[static_cast<size_t>(nId)] = static_cast<uint16>(DYNAMIC_WEAPONS_STOCK_COUNT + 1 + i);
+	}
+
+	s_ServerIdMap.Publish(std::move(table));
 }
 
 //-----------------------------------------------------------------------------
@@ -175,73 +404,89 @@ void DynamicWeapons_RegisterServer(const bool bDeferrable)
 		DynamicWeapons_Fatal("the server class list is already locked; the weapon manifest was read too late");
 
 	s_bServerRegistering = true;
-	const std::vector<std::string>& roster = DynamicWeapons_ReadRoster("server");
+	const DynamicWeaponsRoster_t roster = DynamicWeapons_ReadStartupRoster("server");
+	size_t nAdded = 0;
+	std::string svError;
 
-	if (!roster.empty())
+	if (!ServerWeapon_RegisterMissing(roster, nAdded, svError))
+		DynamicWeapons_Fatal("%s", svError.c_str());
+
+	if (!s_ServerClasses.empty())
 	{
-		WeaponRegistry_CheckStock(s_ServerRegistry);
-		ServerWeapon_CheckTemplates();
+		ServerWeapon_InstallProxies();
+		ServerWeapon_PublishIdMap(roster);
+	}
 
-		IEntityFactoryDictionary* const pDictionary = EntityFactoryDictionary();
+	DynamicWeapons_SetServerRoster(roster);
+	s_bServerRegistered = true;
+	s_bServerRegistering = false;
+}
 
-		for (const std::string& svName : roster)
+bool DynamicWeapons_PrepareServerGame(const bool bServerDead)
+{
+	size_t nAdded = 0;
+	{
+		std::lock_guard<std::mutex> lock(s_ServerMutex);
+
+		// server_local.dll publishes its classes before any game; nothing to follow before that.
+		if (!s_bServerRegistered)
+			return true;
+
+		DynamicWeaponsRoster_t roster;
+		std::string svError;
+
+		if (!DynamicWeapons_ReadRoster(roster, svError))
 		{
-			// A class the engine already registers keeps its native identity and factory.
-			if (WeaponRegistry_Find(s_ServerRegistry, svName.c_str()) != -1)
-				continue;
+			Warning(eDLL_T::SERVER, "R1Delta dynamic weapons: %s; the map is not loaded\n", svError.c_str());
+			return false;
+		}
 
-			std::unique_ptr<ServerWeaponClass_t> pClass = std::make_unique<ServerWeaponClass_t>();
-			pClass->m_svName = svName;
-			pClass->m_svNetworkName = SERVER_NETWORK_PREFIX + svName;
-			pClass->m_Factory.m_pClass = pClass.get();
+		// Server classes take IDs the engine assigns between games only.
+		bool bMissing = false;
 
-			ServerWeapon_CheckCollisions(pDictionary, *pClass);
-			// Inspect only our SDK-created factory's real Create callback;
-			// never discover a native detour target from a live object's table.
-			void* const* const callbacks = *reinterpret_cast<void* const* const*>(&pClass->m_Factory);
-			DynamicWeapons_PinRegistrationModule(callbacks[0]);
-			pClass->m_nWeaponId = WeaponRegistry_Add(s_ServerRegistry, svName.c_str());
-			s_ServerClasses.push_back(std::move(pClass));
+		for (const std::string& svName : roster.m_Names)
+			bMissing |= WeaponRegistry_Find(s_ServerRegistry, svName.c_str()) == -1;
+
+		if (bMissing && !bServerDead)
+		{
+			Warning(eDLL_T::SERVER, "R1Delta dynamic weapons: the enabled addons add weapon classes while a game runs; "
+				"disconnect, then load the map again\n");
+			return false;
+		}
+
+		if (!ServerWeapon_RegisterMissing(roster, nAdded, svError))
+		{
+			Warning(eDLL_T::SERVER, "R1Delta dynamic weapons: %s; the map is not loaded\n", svError.c_str());
+			return false;
 		}
 
 		if (!s_ServerClasses.empty())
 		{
-			s_ServerStubs.Allocate(s_ServerClasses.size() * SERVER_STUBS_PER_CLASS);
-
-			for (size_t i = 0; i < s_ServerClasses.size(); i++)
-			{
-				ServerWeaponClass_t& weaponClass = *s_ServerClasses[i];
-				uint8* const pStubs = s_ServerStubs.Get(i * SERVER_STUBS_PER_CLASS);
-
-				CWeaponStubs::WriteReturnInt(pStubs + SERVER_STUB_WEAPON_ID * WEAPON_STUB_SIZE, weaponClass.m_nWeaponId);
-				CWeaponStubs::WriteReturnPointer(pStubs + SERVER_STUB_SERVER_CLASS * WEAPON_STUB_SIZE, &weaponClass.m_ServerClass);
-			}
-
-			s_ServerStubs.Seal();
-
-			for (size_t i = 0; i < s_ServerClasses.size(); i++)
-			{
-				ServerWeaponClass_t& weaponClass = *s_ServerClasses[i];
-				uint8* const pStubs = s_ServerStubs.Get(i * SERVER_STUBS_PER_CLASS);
-
-				weaponClass.m_VTable.assign(g_pServerWeaponVTable - 1, g_pServerWeaponVTable + SERVER_WEAPON_VTABLE_SLOTS);
-				weaponClass.m_VTable[1 + SERVER_WEAPON_SERVERCLASS_SLOT] = pStubs + SERVER_STUB_SERVER_CLASS * WEAPON_STUB_SIZE;
-				weaponClass.m_VTable[1 + SERVER_WEAPON_ID_SLOT] = pStubs + SERVER_STUB_WEAPON_ID * WEAPON_STUB_SIZE;
-
-				// What the static initializers of a stock class do: link the ServerClass
-				// into the list and install the entity factory.
-				new (&weaponClass.m_ServerClass) ServerClass(weaponClass.m_svNetworkName.c_str(), g_pServerWeaponSendTable);
-				pDictionary->InstallFactory(&weaponClass.m_Factory, weaponClass.m_svName.c_str());
-
-				Msg(eDLL_T::SERVER, "R1Delta dynamic weapons: server class %s, weapon ID %d\n", weaponClass.m_svName.c_str(), weaponClass.m_nWeaponId);
-			}
+			ServerWeapon_InstallProxies();
+			ServerWeapon_PublishIdMap(roster);
 		}
 
-		DynamicWeapons_NoteRegistered(false, &s_ServerRegistry);
+		DynamicWeapons_SetServerRoster(roster);
+
+		if (roster.m_bPresent)
+			Msg(eDLL_T::SERVER, "R1Delta dynamic weapons: this game's weapon roster: %zu classes (%s)\n", roster.m_Names.size(), roster.m_Token.c_str());
 	}
 
-	s_bServerRegistered = true;
-	s_bServerRegistering = false;
+	// What SV_InitGameDLL (engine.dll 0x150960) does once: number the classes
+	// again, now with the new ones (the list is sorted by name, so later IDs
+	// shift); CGameServer::SpawnServer copies the count and its bit width
+	// into the new game (0x153695). It calls LockServerClasses, whose hook
+	// takes s_ServerMutex, so it runs after the lock is released.
+	if (nAdded)
+	{
+		if (*g_ppLocalServerGameDLL)
+			v_CGameServer__AssignClassIds(*g_ppLocalServerGameDLL);
+
+		if (*g_ppMultiServerGameDLL)
+			v_CGameServer__AssignClassIds(*g_ppMultiServerGameDLL);
+	}
+
+	return true;
 }
 
 ON_DLL_LOAD("server_local.dll", DynamicWeaponServerBindings, [](CModule& module)
@@ -256,7 +501,21 @@ ON_DLL_LOAD("server_local.dll", DynamicWeaponServerBindings, [](CModule& module)
 	g_pbServerClassListLocked = module.Offset(0xC3113E).RCast<bool*>();
 	g_pServerWeaponSendTable = module.Offset(0xE0A670).RCast<SendTable*>();
 	g_pServerWeaponVTable = module.Offset(0x97AF08).RCast<void* const*>();
+	// The SendProps the DT_Projectile (0x59EDC0) and DT_TEProjectileTrail
+	// (0x5A09D0) builders construct m_weaponClassIndex in: 'lea rcx, prop'
+	// before their SendPropInt calls.
+	g_pServerProjectileWeaponIdProp = Module_CheckedRVA(module, 0x59EF1A, "48 8D 0D 8F DB 90 00").ResolveRelativeAddress(3, 7).RCast<SendProp*>();
+	g_pServerProjectileTrailWeaponIdProp = Module_CheckedRVA(module, 0x5A0BAB, "48 8D 0D 56 C4 90 00").ResolveRelativeAddress(3, 7).RCast<SendProp*>();
 	s_ServerRegistry = { "server", g_pServerWeaponRegistry, v_ServerWeaponRegistry__Insert, v_ServerCrt_strdup };
+});
+
+ON_DLL_LOAD("engine.dll", DynamicWeaponServerEngineBindings, [](CModule& module)
+{
+	// CGameServer::AssignClassIds: calls LockServerClasses (+0x60) and GetAllServerClasses (+0x50) of its argument.
+	Module_CheckedRVA(module, 0x1508C0, "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 48 8B 01 48 8B F9 FF 50 60").GetPtr(v_CGameServer__AssignClassIds);
+	// SV_InitGameDLL: 'mov rcx, localServerGameDLL' and 'mov rdx, multiServerGameDLL' before its AssignClassIds calls.
+	g_ppLocalServerGameDLL = Module_CheckedRVA(module, 0x150AC3, "48 8B 0D 76 A8 1A 02").ResolveRelativeAddress(3, 7).RCast<void**>();
+	g_ppMultiServerGameDLL = Module_CheckedRVA(module, 0x150AE2, "48 8B 15 3F A7 1A 02").ResolveRelativeAddress(3, 7).RCast<void**>();
 });
 
 //-----------------------------------------------------------------------------

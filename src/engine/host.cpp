@@ -33,6 +33,9 @@
 #include "game/shared/dlc_ownership.h"
 #include "game/shared/titan_insignia.h"
 #include "game/shared/movement/movement_runtime.h"
+#include "engine/baseserver.h"
+#include "game/server/dynamic_weapons_server.h"
+#include "game/shared/dynamic_weapons.h"
 static CMemory g_pHostFrameTimeFloor;
 static CMemory g_pHostFrameTimeUnscaledFloor;
 // The signon NET_SetConVar native caller is the only extensible userinfo list.
@@ -405,6 +408,15 @@ DECLARE_HOOK(Host_NewGame, "engine.dll + 0x1841A0 : 48 8B C4 41 56 48 81 EC F0 0
 
 	if (pszMapName && pszMapName[0] && !Dlc_CheckLocalMapLoad(pszMapName))
 		return false;
+
+	// The weapon manifest follows the enabled addons: the server registers the
+	// classes a changed manifest adds and takes it as this game's roster; a
+	// listen server's own client does the same before it connects.
+	if (!DynamicWeapons_PrepareServerGame(g_pServer->GetState() == ss_dead))
+		return false;
+
+	if (!IsDedicated())
+		DynamicWeapons_PublishRosterToken();
 
 	LevelLoad_End(false, "superseded");
 

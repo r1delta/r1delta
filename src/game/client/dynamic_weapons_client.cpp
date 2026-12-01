@@ -12,6 +12,7 @@
 #include "game/shared/dynamic_weapons_registry.h"
 #include "game/client/c_baseentity.h"
 #include "client_class.h"
+#include "dt_recv.h"
 
 // Private native placement-construction bindings. These do not expose a
 // second C_WeaponX interface or mutate any native class table.
@@ -26,6 +27,8 @@ static void* g_pClientWeaponRegistry;
 static ClientClass** g_ppClientClassHead;
 static RecvTable* g_pClientWeaponRecvTable;
 static void* const* g_pClientWeaponVTables[5];
+static RecvProp* g_pClientProjectileWeaponIdProp;
+static RecvProp* g_pClientProjectileTrailWeaponIdProp;
 
 #include <memory>
 #include <mutex>
@@ -52,6 +55,13 @@ constexpr size_t CLIENT_STUB_CREATE_NETWORKED = 2;
 constexpr size_t CLIENT_STUB_CREATE_PREDICTED = 3;
 constexpr size_t CLIENT_STUBS_PER_CLASS = 4;
 
+// The networked weapon IDs: name and storage offset of the two RecvProps
+// (C_Projectile+0x2494 is what client 0x487C30 resolves to a weapon; the
+// temp entity's +0x3C is what its handler 0x4898A0 resolves).
+constexpr char CLIENT_WEAPON_ID_PROP_NAME[] = "m_weaponClassIndex";
+constexpr int CLIENT_PROJECTILE_WEAPON_ID_OFFSET = 0x2494;
+constexpr int CLIENT_PROJECTILE_TRAIL_WEAPON_ID_OFFSET = 0x3C;
+
 namespace {
 
 struct ClientWeaponClass_t
@@ -72,11 +82,17 @@ struct ClientWeaponClass_t
 
 static std::mutex s_ClientMutex;
 static bool s_bClientRegistered = false;
+static bool s_bClientTemplatesChecked = false;
+static bool s_bClientProxiesInstalled = false;
 // Native registries retain these records until process teardown, including
 // after SDK hook shutdown. Never free their tables from a static destructor.
 static auto& s_ClientClasses = *new std::vector<std::unique_ptr<ClientWeaponClass_t>>;
-static CWeaponStubs s_ClientStubs;
+// One stub page per registration batch, executable while the classes exist.
+static auto& s_ClientStubPages = *new std::vector<std::unique_ptr<CWeaponStubs>>;
+static auto& s_ClientIdMap = *new CWeaponIdMap;
 static WeaponRegistry_t s_ClientRegistry;
+static RecvVarProxyFn s_pfnClientProjectileWeaponIdProxy;
+static RecvVarProxyFn s_pfnClientProjectileTrailWeaponIdProxy;
 
 //-----------------------------------------------------------------------------
 // Purpose: builds a C_WeaponX of a dynamic class
@@ -126,19 +142,30 @@ void* ClientWeaponClass_t::CreatePredicted(const ClientWeaponClass_t* pClass)
 }
 
 //-----------------------------------------------------------------------------
-// Purpose: the weapon registry, the class list and the prediction class map
-//          must not know the class yet
+// Purpose: the class list and the prediction class map must not know the
+//          class yet; false with the reason when one does
 //-----------------------------------------------------------------------------
-static void ClientWeapon_CheckCollisions(void* pClassMap, const ClientWeaponClass_t& weaponClass)
+static bool ClientWeapon_CheckCollisions(void* pClassMap, const std::string& svName, std::string& svError)
 {
-	if (v_ClassMap__Find(pClassMap, weaponClass.m_svPredictionName.c_str()))
-		DynamicWeapons_Fatal("the manifest class %s collides with the predicted class %s", weaponClass.m_svName.c_str(), weaponClass.m_svPredictionName.c_str());
+	const std::string svPredictionName = CLIENT_PREDICTION_PREFIX + svName;
+	const std::string svNetworkName = CLIENT_NETWORK_PREFIX + svName;
+
+	if (v_ClassMap__Find(pClassMap, svPredictionName.c_str()))
+	{
+		svError = "the manifest class " + svName + " collides with the predicted class " + svPredictionName;
+		return false;
+	}
 
 	for (const ClientClass* pClass = *g_ppClientClassHead; pClass; pClass = pClass->m_pNext)
 	{
-		if (_stricmp(pClass->m_pNetworkName, weaponClass.m_svNetworkName.c_str()) == 0)
-			DynamicWeapons_Fatal("the manifest class %s collides with the client class %s", weaponClass.m_svName.c_str(), pClass->m_pNetworkName);
+		if (_stricmp(pClass->m_pNetworkName, svNetworkName.c_str()) == 0)
+		{
+			svError = "the manifest class " + svName + " collides with the client class " + pClass->m_pNetworkName;
+			return false;
+		}
 	}
+
+	return true;
 }
 
 //-----------------------------------------------------------------------------
@@ -175,86 +202,218 @@ static void ClientWeapon_CheckTemplates()
 }
 
 //-----------------------------------------------------------------------------
+// Purpose: registers the classes of 'roster' the module does not have yet;
+//          false with the reason, registering nothing, when one cannot be.
+//          The engine looks the client classes up by name when a server's
+//          class list arrives (every connect), so a class added between
+//          connections is found. Caller holds s_ClientMutex.
+//-----------------------------------------------------------------------------
+static bool ClientWeapon_RegisterMissing(const DynamicWeaponsRoster_t& roster, std::string& svError)
+{
+	void* const pClassMap = v_ClassMap__Get();
+	std::vector<std::string> missing;
+
+	for (const std::string& svName : roster.m_Names)
+	{
+		// A class the module already registers (natively or earlier) keeps its identity.
+		if (WeaponRegistry_Find(s_ClientRegistry, svName.c_str()) != -1)
+			continue;
+
+		if (!ClientWeapon_CheckCollisions(pClassMap, svName, svError))
+			return false;
+
+		missing.push_back(svName);
+	}
+
+	if (missing.empty())
+		return true;
+
+	if (!s_bClientTemplatesChecked)
+	{
+		WeaponRegistry_CheckStock(s_ClientRegistry);
+		ClientWeapon_CheckTemplates();
+		s_bClientTemplatesChecked = true;
+	}
+
+	const size_t nFirst = s_ClientClasses.size();
+
+	for (const std::string& svName : missing)
+	{
+		std::unique_ptr<ClientWeaponClass_t> pClass = std::make_unique<ClientWeaponClass_t>();
+		pClass->m_svName = svName;
+		pClass->m_svNetworkName = CLIENT_NETWORK_PREFIX + svName;
+		pClass->m_svPredictionName = CLIENT_PREDICTION_PREFIX + svName;
+
+		DynamicWeapons_PinRegistrationModule(reinterpret_cast<const void*>(&ClientWeaponClass_t::CreateNetworked));
+		pClass->m_nWeaponId = WeaponRegistry_Add(s_ClientRegistry, svName.c_str());
+		s_ClientClasses.push_back(std::move(pClass));
+	}
+
+	CWeaponStubs& stubs = *s_ClientStubPages.emplace_back(std::make_unique<CWeaponStubs>());
+	stubs.Allocate(missing.size() * CLIENT_STUBS_PER_CLASS);
+
+	for (size_t i = 0; i < missing.size(); i++)
+	{
+		ClientWeaponClass_t& weaponClass = *s_ClientClasses[nFirst + i];
+		uint8* const pStubs = stubs.Get(i * CLIENT_STUBS_PER_CLASS);
+
+		CWeaponStubs::WriteReturnInt(pStubs + CLIENT_STUB_WEAPON_ID * WEAPON_STUB_SIZE, weaponClass.m_nWeaponId);
+		CWeaponStubs::WriteReturnPointer(pStubs + CLIENT_STUB_CLIENT_CLASS * WEAPON_STUB_SIZE, &weaponClass.m_ClientClass);
+		CWeaponStubs::WriteTailCallR8(pStubs + CLIENT_STUB_CREATE_NETWORKED * WEAPON_STUB_SIZE, &weaponClass, reinterpret_cast<const void*>(&ClientWeaponClass_t::CreateNetworked));
+		CWeaponStubs::WriteTailCallRcx(pStubs + CLIENT_STUB_CREATE_PREDICTED * WEAPON_STUB_SIZE, &weaponClass, reinterpret_cast<const void*>(&ClientWeaponClass_t::CreatePredicted));
+	}
+
+	stubs.Seal();
+
+	for (size_t i = 0; i < missing.size(); i++)
+	{
+		ClientWeaponClass_t& weaponClass = *s_ClientClasses[nFirst + i];
+		uint8* const pStubs = stubs.Get(i * CLIENT_STUBS_PER_CLASS);
+
+		ClientWeapon_BuildVTables(weaponClass, pStubs + CLIENT_STUB_WEAPON_ID * WEAPON_STUB_SIZE, pStubs + CLIENT_STUB_CLIENT_CLASS * WEAPON_STUB_SIZE);
+
+		// What the static initializers of a stock class do: link the ClientClass
+		// into the list, then add the prediction class.
+		ClientClass& clientClass = weaponClass.m_ClientClass;
+		clientClass.m_pCreateFn = reinterpret_cast<CreateClientClassFn>(pStubs + CLIENT_STUB_CREATE_NETWORKED * WEAPON_STUB_SIZE);
+		clientClass.m_pNetworkName = weaponClass.m_svNetworkName.c_str();
+		clientClass.m_pRecvTable = g_pClientWeaponRecvTable;
+		clientClass.m_pMapClassname = weaponClass.m_svName.c_str();
+		clientClass.m_pNext = *g_ppClientClassHead;
+		*g_ppClientClassHead = &clientClass;
+
+		v_ClassMap__Add(pClassMap, weaponClass.m_svName.c_str(), weaponClass.m_svPredictionName.c_str(),
+			static_cast<int>(CLIENT_WEAPON_SIZE), pStubs + CLIENT_STUB_CREATE_PREDICTED * WEAPON_STUB_SIZE);
+
+		Msg(eDLL_T::CLIENT, "R1Delta dynamic weapons: client class %s, weapon ID %d\n", weaponClass.m_svName.c_str(), weaponClass.m_nWeaponId);
+	}
+
+	return true;
+}
+
+//-----------------------------------------------------------------------------
+// Purpose: the two weapon ID RecvProps store this registry's ID of the
+//          network order's ID they receive (DynamicWeapons_NetworkOrder)
+//-----------------------------------------------------------------------------
+static void ClientWeapon_ProjectileWeaponIdProxy(const CRecvProxyData* pData, void* pStruct, void* pOut)
+{
+	CRecvProxyData data = *pData;
+	data.m_Value.m_Int = s_ClientIdMap.Translate(pData->m_Value.m_Int);
+	s_pfnClientProjectileWeaponIdProxy(&data, pStruct, pOut);
+}
+
+static void ClientWeapon_ProjectileTrailWeaponIdProxy(const CRecvProxyData* pData, void* pStruct, void* pOut)
+{
+	CRecvProxyData data = *pData;
+	data.m_Value.m_Int = s_ClientIdMap.Translate(pData->m_Value.m_Int);
+	s_pfnClientProjectileTrailWeaponIdProxy(&data, pStruct, pOut);
+}
+
+static RecvVarProxyFn ClientWeapon_SwapProxy(RecvProp* pProp, const int nOffset, const RecvVarProxyFn pfnProxy, const char* pszTable)
+{
+	if (pProp->m_RecvType != DPT_Int || !pProp->m_pVarName || strcmp(pProp->m_pVarName, CLIENT_WEAPON_ID_PROP_NAME) != 0
+		|| pProp->m_Offset != nOffset
+		|| !DynamicWeapons_IsModuleCode(g_ClientDll.GetModuleBase(), reinterpret_cast<const void*>(pProp->m_ProxyFn)))
+	{
+		DynamicWeapons_Fatal("%s.%s (client) is not the RecvProp the SDK expects", pszTable, CLIENT_WEAPON_ID_PROP_NAME);
+	}
+
+	const RecvVarProxyFn pfnOriginal = pProp->m_ProxyFn;
+	pProp->m_ProxyFn = pfnProxy;
+	return pfnOriginal;
+}
+
+//-----------------------------------------------------------------------------
+// Purpose: once a dynamic class exists. The decoders the engine builds at
+//          each connect call the proxy of each RecvProp (a listen server's
+//          local transfer too, engine.dll 0x1E6200), so the swap holds for
+//          every later connection.
+//-----------------------------------------------------------------------------
+static void ClientWeapon_InstallProxies()
+{
+	if (s_bClientProxiesInstalled)
+		return;
+
+	s_pfnClientProjectileWeaponIdProxy = ClientWeapon_SwapProxy(g_pClientProjectileWeaponIdProp, CLIENT_PROJECTILE_WEAPON_ID_OFFSET,
+		&ClientWeapon_ProjectileWeaponIdProxy, "DT_Projectile");
+	s_pfnClientProjectileTrailWeaponIdProxy = ClientWeapon_SwapProxy(g_pClientProjectileTrailWeaponIdProp, CLIENT_PROJECTILE_TRAIL_WEAPON_ID_OFFSET,
+		&ClientWeapon_ProjectileTrailWeaponIdProxy, "DT_TEProjectileTrail");
+	s_bClientProxiesInstalled = true;
+}
+
+//-----------------------------------------------------------------------------
+// Purpose: maps every network ID of 'roster' to this registry's ID: the stock
+//          IDs to themselves, the network order to the registered classes.
+//          Caller holds s_ClientMutex.
+//-----------------------------------------------------------------------------
+static void ClientWeapon_PublishIdMap(const DynamicWeaponsRoster_t& roster)
+{
+	const std::vector<std::string> order = DynamicWeapons_NetworkOrder(roster.m_Names);
+	std::vector<uint16> table(DYNAMIC_WEAPONS_STOCK_COUNT + 1 + order.size(), 0);
+
+	for (size_t i = 0; i <= DYNAMIC_WEAPONS_STOCK_COUNT; i++)
+		table[i] = static_cast<uint16>(i);
+
+	for (size_t i = 0; i < order.size(); i++)
+	{
+		const int nId = WeaponRegistry_Find(s_ClientRegistry, order[i].c_str());
+		table[DYNAMIC_WEAPONS_STOCK_COUNT + 1 + i] = static_cast<uint16>(nId > 0 ? nId : 0);
+	}
+
+	s_ClientIdMap.Publish(std::move(table));
+}
+
+//-----------------------------------------------------------------------------
+// Purpose: DynamicWeapons_PublishRosterToken's client half: registers what
+//          'roster' adds and adopts its network order. Before the client
+//          publishes its classes at startup, DynamicWeapons_RegisterClient
+//          does both.
+//-----------------------------------------------------------------------------
+static bool ClientWeapon_Prepare(const DynamicWeaponsRoster_t& roster, std::string& svError)
+{
+	std::lock_guard<std::mutex> lock(s_ClientMutex);
+
+	if (!s_bClientRegistered)
+		return true;
+
+	if (!ClientWeapon_RegisterMissing(roster, svError))
+		return false;
+
+	if (!s_ClientClasses.empty())
+	{
+		ClientWeapon_InstallProxies();
+		ClientWeapon_PublishIdMap(roster);
+	}
+
+	return true;
+}
+
+//-----------------------------------------------------------------------------
 // Purpose: registers the manifest classes the module does not have
 //-----------------------------------------------------------------------------
 void DynamicWeapons_RegisterClient()
 {
-	std::lock_guard<std::mutex> lock(s_ClientMutex);
-
-	if (s_bClientRegistered)
-		return;
-
-	const std::vector<std::string>& roster = DynamicWeapons_ReadRoster("client");
-
-	if (!roster.empty())
 	{
-		WeaponRegistry_CheckStock(s_ClientRegistry);
-		ClientWeapon_CheckTemplates();
+		std::lock_guard<std::mutex> lock(s_ClientMutex);
 
-		void* const pClassMap = v_ClassMap__Get();
+		if (s_bClientRegistered)
+			return;
 
-		for (const std::string& svName : roster)
-		{
-			// A class the engine already registers keeps its native identity.
-			if (WeaponRegistry_Find(s_ClientRegistry, svName.c_str()) != -1)
-				continue;
+		const DynamicWeaponsRoster_t roster = DynamicWeapons_ReadStartupRoster("client");
+		std::string svError;
 
-			std::unique_ptr<ClientWeaponClass_t> pClass = std::make_unique<ClientWeaponClass_t>();
-			pClass->m_svName = svName;
-			pClass->m_svNetworkName = CLIENT_NETWORK_PREFIX + svName;
-			pClass->m_svPredictionName = CLIENT_PREDICTION_PREFIX + svName;
-
-			ClientWeapon_CheckCollisions(pClassMap, *pClass);
-			DynamicWeapons_PinRegistrationModule(reinterpret_cast<const void*>(&ClientWeaponClass_t::CreateNetworked));
-			pClass->m_nWeaponId = WeaponRegistry_Add(s_ClientRegistry, svName.c_str());
-			s_ClientClasses.push_back(std::move(pClass));
-		}
+		if (!ClientWeapon_RegisterMissing(roster, svError))
+			DynamicWeapons_Fatal("%s", svError.c_str());
 
 		if (!s_ClientClasses.empty())
 		{
-			s_ClientStubs.Allocate(s_ClientClasses.size() * CLIENT_STUBS_PER_CLASS);
-
-			for (size_t i = 0; i < s_ClientClasses.size(); i++)
-			{
-				ClientWeaponClass_t& weaponClass = *s_ClientClasses[i];
-				uint8* const pStubs = s_ClientStubs.Get(i * CLIENT_STUBS_PER_CLASS);
-
-				CWeaponStubs::WriteReturnInt(pStubs + CLIENT_STUB_WEAPON_ID * WEAPON_STUB_SIZE, weaponClass.m_nWeaponId);
-				CWeaponStubs::WriteReturnPointer(pStubs + CLIENT_STUB_CLIENT_CLASS * WEAPON_STUB_SIZE, &weaponClass.m_ClientClass);
-				CWeaponStubs::WriteTailCallR8(pStubs + CLIENT_STUB_CREATE_NETWORKED * WEAPON_STUB_SIZE, &weaponClass, reinterpret_cast<const void*>(&ClientWeaponClass_t::CreateNetworked));
-				CWeaponStubs::WriteTailCallRcx(pStubs + CLIENT_STUB_CREATE_PREDICTED * WEAPON_STUB_SIZE, &weaponClass, reinterpret_cast<const void*>(&ClientWeaponClass_t::CreatePredicted));
-			}
-
-			s_ClientStubs.Seal();
-
-			for (size_t i = 0; i < s_ClientClasses.size(); i++)
-			{
-				ClientWeaponClass_t& weaponClass = *s_ClientClasses[i];
-				uint8* const pStubs = s_ClientStubs.Get(i * CLIENT_STUBS_PER_CLASS);
-
-				ClientWeapon_BuildVTables(weaponClass, pStubs + CLIENT_STUB_WEAPON_ID * WEAPON_STUB_SIZE, pStubs + CLIENT_STUB_CLIENT_CLASS * WEAPON_STUB_SIZE);
-
-				// What the static initializers of a stock class do: link the ClientClass
-				// into the list, then add the prediction class.
-				ClientClass& clientClass = weaponClass.m_ClientClass;
-				clientClass.m_pCreateFn = reinterpret_cast<CreateClientClassFn>(pStubs + CLIENT_STUB_CREATE_NETWORKED * WEAPON_STUB_SIZE);
-				clientClass.m_pNetworkName = weaponClass.m_svNetworkName.c_str();
-				clientClass.m_pRecvTable = g_pClientWeaponRecvTable;
-				clientClass.m_pMapClassname = weaponClass.m_svName.c_str();
-				clientClass.m_pNext = *g_ppClientClassHead;
-				*g_ppClientClassHead = &clientClass;
-
-				v_ClassMap__Add(pClassMap, weaponClass.m_svName.c_str(), weaponClass.m_svPredictionName.c_str(),
-					static_cast<int>(CLIENT_WEAPON_SIZE), pStubs + CLIENT_STUB_CREATE_PREDICTED * WEAPON_STUB_SIZE);
-
-				Msg(eDLL_T::CLIENT, "R1Delta dynamic weapons: client class %s, weapon ID %d\n", weaponClass.m_svName.c_str(), weaponClass.m_nWeaponId);
-			}
+			ClientWeapon_InstallProxies();
+			ClientWeapon_PublishIdMap(roster);
 		}
 
-		DynamicWeapons_NoteRegistered(true, &s_ClientRegistry);
+		s_bClientRegistered = true;
 	}
 
-	s_bClientRegistered = true;
 	DynamicWeapons_PublishRosterToken();
 }
 
@@ -275,6 +434,12 @@ ON_DLL_LOAD_CLIENT("client.dll", DynamicWeaponClientBindings, [](CModule& module
 	g_pClientWeaponVTables[2] = module.Offset(0x975948).RCast<void* const*>();
 	g_pClientWeaponVTables[3] = module.Offset(0x94EEF0).RCast<void* const*>();
 	g_pClientWeaponVTables[4] = module.Offset(0x990F20).RCast<void* const*>();
+	// The RecvProps the DT_Projectile (0x4872A0) and DT_TEProjectileTrail
+	// (0x489490) table initializers fill in place: the store of the prop
+	// name, the RecvProp's first field.
+	g_pClientProjectileWeaponIdProp = Module_CheckedRVA(module, 0x48739F, "48 89 05 5A 26 40 01").ResolveRelativeAddress(3, 7).RCast<RecvProp*>();
+	g_pClientProjectileTrailWeaponIdProp = Module_CheckedRVA(module, 0x489788, "48 89 05 C1 FF 3F 01").ResolveRelativeAddress(3, 7).RCast<RecvProp*>();
 	s_ClientRegistry = { "client", g_pClientWeaponRegistry, v_ClientWeaponRegistry__Insert, v_ClientCrt_strdup };
+	DynamicWeapons_SetClientPrepare(&ClientWeapon_Prepare);
 	Host_AddInitCallback(&DynamicWeapons_PublishRosterToken);
 });
