@@ -85,10 +85,35 @@ struct ParsedHttpUrl_t
 	INTERNET_PORT m_nPort = 0;
 };
 
+//-----------------------------------------------------------------------------
+// Purpose: a URL fetched (the manifest's or archive's, or a redirect target):
+//          an absolute http(s) URL like a base URL, but it
+//          may carry a query string. Download hosts such as GitHub release
+//          assets and S3/R2/Azure pre-signed URLs redirect to signed URLs
+//          ('...?sig=...'). The base URL check refuses '?', ';' and brackets
+//          only because a base URL is framed into the connect-reject
+//          directive; a redirect target never is.
+//-----------------------------------------------------------------------------
+static bool FastDL_IsValidRedirectUrl(const std::string_view svUrl, const bool bAllowHttp)
+{
+	const size_t nQuery = svUrl.find('?');
+	const std::string_view svBase = nQuery == std::string_view::npos ? svUrl : svUrl.substr(0, nQuery);
+	if (!FastDL_IsValidBaseUrl(svBase, bAllowHttp))
+		return false;
+
+	for (const char c : svUrl)
+	{
+		if (static_cast<unsigned char>(c) <= 0x20 || c == 0x7F)
+			return false;
+	}
+
+	return svUrl.size() <= 4096;
+}
+
 static bool FastDL_CrackHttpUrl(const std::string_view svUrl, const bool bAllowHttp,
 	ParsedHttpUrl_t& outUrl, std::string& svError)
 {
-	if (!FastDL_IsValidBaseUrl(svUrl, bAllowHttp))
+	if (!FastDL_IsValidRedirectUrl(svUrl, bAllowHttp))
 	{
 		svError = "URL is invalid or uses a disallowed scheme";
 		return false;
@@ -252,7 +277,7 @@ static bool FastDL_HttpGetStream(const std::string_view svInitialUrl, const uint
 				svLocWide.pop_back();
 
 			const std::string svNext = FastDL_WideToUtf8(svLocWide);
-			if (!FastDL_IsValidBaseUrl(svNext, options.m_bAllowHttp))
+			if (!FastDL_IsValidRedirectUrl(svNext, options.m_bAllowHttp))
 			{
 				svError = "HTTP redirect target is disallowed";
 				return false;
