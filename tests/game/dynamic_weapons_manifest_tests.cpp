@@ -129,6 +129,30 @@ void TestRosterToken()
 		"shipped five weapon roster token");
 }
 
+void TestNetworkOrder()
+{
+	// A few of the names both TFO modules register natively.
+	const char* const stock[] = { "mp_titanweapon_minigun", "mp_titanweapon_charge_cannon", "mp_weapon_sr_valkyrie",
+		"mp_weapon_twinb_shotgun", "mp_titanweapon_mortar" };
+	const size_t stockCount = sizeof(stock) / sizeof(stock[0]);
+
+	const ParseResult shipped = Parse(
+		"weaponscripts\n{\n\t\"file\"\t\"mp_weapon_sr_valkyrie\"\n\t\"file\"\t\"mp_weapon_twinb_shotgun\"\n"
+		"\t\"file\"\t\"mp_titanweapon_minigun\"\n\t\"file\"\t\"mp_titanweapon_charge_cannon\"\n"
+		"\t\"file\"\t\"mp_weapon_throwing_knife\"\n}\n");
+	Check(shipped.ok && NetworkOrder(shipped.names, stock, stockCount) == std::vector<std::string>{ "mp_weapon_throwing_knife" },
+		"stock classes keep their native IDs; the others are numbered");
+
+	// The order depends on the set only, not on the entry order or on which
+	// classes a process registered earlier: two mounts of one manifest agree.
+	const ParseResult a = Parse("w { file mp_weapon_softball file mp_titanweapon_mortar file mp_weapon_bow file mp_weapon_pdw }");
+	const ParseResult b = Parse("w { file mp_weapon_pdw file mp_weapon_bow file mp_weapon_softball file mp_titanweapon_mortar }");
+	const std::vector<std::string> expected = { "mp_weapon_bow", "mp_weapon_pdw", "mp_weapon_softball" };
+	Check(a.ok && b.ok && NetworkOrder(a.names, stock, stockCount) == expected && NetworkOrder(b.names, stock, stockCount) == expected,
+		"network order is the sorted non-stock names");
+	Check(NetworkOrder({}, stock, stockCount).empty(), "no manifest, no network IDs");
+}
+
 }
 
 int DynamicWeapons_RunManifestTests()
@@ -143,6 +167,7 @@ int DynamicWeapons_RunManifestTests()
 	TestEntryNormalization();
 	TestMalformed();
 	TestRosterToken();
+	TestNetworkOrder();
 
 	if (failures) {
 		std::cerr << failures << " dynamic weapon manifest test(s) failed\n";

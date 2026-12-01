@@ -1,6 +1,6 @@
 //=============================================================================//
 //
-// Purpose: weapon manifest, roster token and the roster connect gate (see
+// Purpose: weapon manifest, roster tokens and the roster connect gate (see
 //          dynamic_weapons.h)
 //
 //=============================================================================//
@@ -11,10 +11,13 @@
 #include "game/shared/dynamic_weapons.h"
 #include "game/shared/dynamic_weapons_manifest.h"
 
+#include <algorithm>
 #include <mutex>
 
 constexpr char WEAPON_MANIFEST_PATH[] = "scripts/weapon_manifest.txt";
 constexpr char WEAPON_ROSTER_NONE[] = "none";
+// A client whose manifest cannot be used publishes this; no server matches it.
+constexpr char WEAPON_ROSTER_INVALID[] = "invalid";
 constexpr int64 WEAPON_MANIFEST_MAX_SIZE = 1024 * 1024;
 
 // Where a weapon class definition may be, as the engine's own loader looks.
@@ -26,21 +29,9 @@ static ConVar delta_weapon_roster("delta_weapon_roster", WEAPON_ROSTER_NONE, FCV
 static ConVar delta_weapon_roster_check("delta_weapon_roster_check", "1", FCVAR_GAMEDLL | FCVAR_RELEASE,
 	"Server: refuse clients whose weapon roster differs from this server's (0 = accept; class IDs then desync, for debugging only).");
 
-namespace {
-
-struct Roster_t
-{
-	bool m_bRead = false;
-	bool m_bPresent = false;
-	std::vector<std::string> m_Names;
-	std::string m_Token = WEAPON_ROSTER_NONE;
-};
-
-}
-
 static std::mutex s_RosterMutex;
-static Roster_t s_Roster;
-static const WeaponRegistry_t* s_pRegistered[2] = {}; // [0] client, [1] server
+static DynamicWeaponsRoster_t s_ServerRoster;
+static DynamicWeaponsClientPrepareFn_t s_pfnClientPrepare = nullptr;
 
 bool DynamicWeapons_FileSystemReady()
 {
@@ -86,87 +77,116 @@ static bool DynamicWeapons_DefinitionExists(const std::string& svName)
 	return false;
 }
 
-const std::vector<std::string>& DynamicWeapons_ReadRoster(const char* pszSide)
+bool DynamicWeapons_ReadRoster(DynamicWeaponsRoster_t& roster, std::string& svError)
 {
-	std::lock_guard<std::mutex> lock(s_RosterMutex);
+	roster = DynamicWeaponsRoster_t();
+
+	if (!g_pFullFileSystem)
+	{
+		svError = "the game filesystem is not available";
+		return false;
+	}
+
+	if (!g_pFullFileSystem->FileExists(WEAPON_MANIFEST_PATH, "GAME"))
+		return true;
+
+	std::string svText;
+
+	if (!DynamicWeapons_ReadGameFile(WEAPON_MANIFEST_PATH, svText))
+	{
+		svError = std::string(WEAPON_MANIFEST_PATH) + " exists but cannot be read";
+		return false;
+	}
+
+	DynamicWeaponsManifest::ParseResult parsed = DynamicWeaponsManifest::Parse(svText);
+
+	if (!parsed.ok)
+	{
+		svError = std::string(WEAPON_MANIFEST_PATH) + " rejected: " + parsed.error;
+		return false;
+	}
+
+	for (const std::string& svName : parsed.names)
+	{
+		if (!DynamicWeapons_DefinitionExists(svName))
+		{
+			svError = std::string(WEAPON_MANIFEST_PATH) + " names " + svName + ", which has no scripts/weapons/" + svName + ".txt";
+			return false;
+		}
+	}
+
+	roster.m_bPresent = true;
+	roster.m_Names = std::move(parsed.names);
+	roster.m_Token = DynamicWeaponsManifest::MakeRosterToken(roster.m_Names);
+	return true;
+}
+
+DynamicWeaponsRoster_t DynamicWeapons_ReadStartupRoster(const char* pszSide)
+{
+	DynamicWeaponsRoster_t roster;
+	std::string svError;
 
 	if (!g_pFullFileSystem)
 		DynamicWeapons_Fatal("the game filesystem is not available when the %s publishes its classes", pszSide);
 
-	const bool bPresent = g_pFullFileSystem->FileExists(WEAPON_MANIFEST_PATH, "GAME");
-	std::vector<std::string> names;
+	if (!DynamicWeapons_ReadRoster(roster, svError))
+		DynamicWeapons_Fatal("%s", svError.c_str());
 
-	if (bPresent)
-	{
-		std::string svText;
-
-		if (!DynamicWeapons_ReadGameFile(WEAPON_MANIFEST_PATH, svText))
-			DynamicWeapons_Fatal("%s exists but cannot be read", WEAPON_MANIFEST_PATH);
-
-		const DynamicWeaponsManifest::ParseResult parsed = DynamicWeaponsManifest::Parse(svText);
-
-		if (!parsed.ok)
-			DynamicWeapons_Fatal("%s rejected: %s", WEAPON_MANIFEST_PATH, parsed.error.c_str());
-
-		names = parsed.names;
-
-		for (const std::string& svName : names)
-		{
-			if (!DynamicWeapons_DefinitionExists(svName))
-				DynamicWeapons_Fatal("%s names %s, which has no scripts/weapons/%s.txt", WEAPON_MANIFEST_PATH, svName.c_str(), svName.c_str());
-		}
-	}
-
-	if (s_Roster.m_bRead)
-	{
-		if (bPresent != s_Roster.m_bPresent || names != s_Roster.m_Names)
-			DynamicWeapons_Fatal("the weapon manifest changed between the client's and the server's class publication; finish the GAME mounts first and restart");
-
-		return s_Roster.m_Names;
-	}
-
-	s_Roster.m_bRead = true;
-	s_Roster.m_bPresent = bPresent;
-	s_Roster.m_Names = std::move(names);
-	s_Roster.m_Token = bPresent ? DynamicWeaponsManifest::MakeRosterToken(s_Roster.m_Names) : WEAPON_ROSTER_NONE;
-
-	if (bPresent)
-		Msg(eDLL_T::COMMON, "R1Delta dynamic weapons: %s read %s: %zu classes (%s)\n", pszSide, WEAPON_MANIFEST_PATH, s_Roster.m_Names.size(), s_Roster.m_Token.c_str());
+	if (roster.m_bPresent)
+		Msg(eDLL_T::COMMON, "R1Delta dynamic weapons: %s read %s: %zu classes (%s)\n", pszSide, WEAPON_MANIFEST_PATH, roster.m_Names.size(), roster.m_Token.c_str());
 	else
-		Msg(eDLL_T::COMMON, "R1Delta dynamic weapons: no %s; the stock weapon classes only\n", WEAPON_MANIFEST_PATH);
+		Msg(eDLL_T::COMMON, "R1Delta dynamic weapons: %s found no %s; the stock weapon classes only\n", pszSide, WEAPON_MANIFEST_PATH);
 
-	return s_Roster.m_Names;
+	return roster;
 }
 
-std::string DynamicWeapons_RosterToken()
+std::vector<std::string> DynamicWeapons_NetworkOrder(const std::vector<std::string>& names)
+{
+	return DynamicWeaponsManifest::NetworkOrder(names, g_DynamicWeaponsStockNames, DYNAMIC_WEAPONS_STOCK_COUNT);
+}
+
+void DynamicWeapons_SetServerRoster(const DynamicWeaponsRoster_t& roster)
 {
 	std::lock_guard<std::mutex> lock(s_RosterMutex);
-	return s_Roster.m_Token;
+	s_ServerRoster = roster;
+}
+
+bool DynamicWeapons_IsServerClassEnabled(const char* pszName)
+{
+	std::lock_guard<std::mutex> lock(s_RosterMutex);
+	return std::binary_search(s_ServerRoster.m_Names.begin(), s_ServerRoster.m_Names.end(), pszName,
+		[](const auto& left, const auto& right) { return std::string_view(left) < std::string_view(right); });
+}
+
+void DynamicWeapons_SetClientPrepare(const DynamicWeaponsClientPrepareFn_t pfnPrepare)
+{
+	s_pfnClientPrepare = pfnPrepare;
 }
 
 void DynamicWeapons_PublishRosterToken()
 {
-	if (!ConVar_IsRegistered())
+	if (!ConVar_IsRegistered() || !g_pFullFileSystem)
 		return;
 
-	const std::string svToken = DynamicWeapons_RosterToken();
+	DynamicWeaponsRoster_t roster;
+	std::string svError;
+	std::string svToken;
+
+	if (!DynamicWeapons_ReadRoster(roster, svError) || (s_pfnClientPrepare && !s_pfnClientPrepare(roster, svError)))
+	{
+		// Servers refuse this token, so the client never joins a game with classes it lacks.
+		Warning(eDLL_T::CLIENT, "R1Delta dynamic weapons: %s; servers that register custom weapons will refuse this client\n", svError.c_str());
+		svToken = WEAPON_ROSTER_INVALID;
+	}
+	else
+	{
+		svToken = roster.m_Token;
+	}
 
 	if (svToken != delta_weapon_roster.GetString())
-		delta_weapon_roster.SetValue(svToken.c_str());
-}
-
-void DynamicWeapons_NoteRegistered(const bool bClient, const WeaponRegistry_t* pRegistry)
-{
-	std::lock_guard<std::mutex> lock(s_RosterMutex);
-	s_pRegistered[bClient ? 0 : 1] = pRegistry;
-
-	if (!s_pRegistered[0] || !s_pRegistered[1])
-		return;
-
-	for (const std::string& svName : s_Roster.m_Names)
 	{
-		if (WeaponRegistry_Find(*s_pRegistered[0], svName.c_str()) != WeaponRegistry_Find(*s_pRegistered[1], svName.c_str()))
-			DynamicWeapons_Fatal("client and server weapon IDs differ for %s", svName.c_str());
+		Msg(eDLL_T::CLIENT, "R1Delta dynamic weapons: client roster %s\n", svToken.c_str());
+		delta_weapon_roster.SetValue(svToken.c_str());
 	}
 }
 
@@ -175,7 +195,12 @@ bool DynamicWeapons_CheckConnect(const char* pszClientToken, char* pszReject, co
 	if (!delta_weapon_roster_check.GetBool())
 		return true;
 
-	const std::string svServer = DynamicWeapons_RosterToken();
+	std::string svServer;
+	{
+		std::lock_guard<std::mutex> lock(s_RosterMutex);
+		svServer = s_ServerRoster.m_Token;
+	}
+
 	const std::string svClient = pszClientToken && *pszClientToken ? pszClientToken : WEAPON_ROSTER_NONE;
 
 	if (svClient == svServer)
@@ -184,6 +209,9 @@ bool DynamicWeapons_CheckConnect(const char* pszClientToken, char* pszReject, co
 	// "<count>:<hash>" carries the number of classes; "none" has none.
 	const auto Count = [](const std::string& svToken)
 	{
+		if (svToken == WEAPON_ROSTER_INVALID)
+			return std::string("unusable");
+
 		const size_t nColon = svToken.find(':');
 		return nColon == std::string::npos ? std::string("no") : svToken.substr(0, nColon);
 	};
