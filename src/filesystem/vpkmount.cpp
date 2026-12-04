@@ -11,6 +11,7 @@ typedef vector<std::shared_ptr<const CPackedStore>> VPKStoreList_t;
 
 static std::filesystem::path s_BaseDir;
 static EPackedStoreTargets s_BaseTarget = EPackedStoreTargets::STORE_TARGET_CLIENT;
+static string s_BaseLanguage;
 static bool s_bBaseSet = false;
 
 static std::once_flag s_BaseOnce;
@@ -21,12 +22,15 @@ static std::mutex s_AddonMutex;
 static std::atomic<std::shared_ptr<const VPKStoreList_t>> s_pAddonStores;
 
 //-----------------------------------------------------------------------------
-// Purpose: sets the directory and target of the base archives
+// Purpose: sets the directory, target and language of the base archives
 //-----------------------------------------------------------------------------
-void VPKMount_SetBase(const std::filesystem::path& vpkDir, EPackedStoreTargets target)
+void VPKMount_SetBase(const std::filesystem::path& vpkDir, EPackedStoreTargets target, const char* pszLanguage)
 {
 	s_BaseDir = vpkDir;
 	s_BaseTarget = target;
+	s_BaseLanguage = pszLanguage;
+	for (char& c : s_BaseLanguage)
+		c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
 	s_bBaseSet = true;
 }
 
@@ -39,7 +43,7 @@ static void VPKMount_BuildBase()
 		return;
 
 	VPKIndexStats_t stats;
-	s_pBaseStore = CPackedStore::CreateFromDirectory(s_BaseDir, s_BaseTarget, &stats);
+	s_pBaseStore = CPackedStore::CreateFromDirectory(s_BaseDir, s_BaseTarget, s_BaseLanguage, &stats);
 
 	if (!s_pBaseStore)
 	{
@@ -81,7 +85,8 @@ void VPKMount_BeginLevelLoad(const char* pszLevel, size_t nThreads, size_t nBudg
 	}
 
 	if (!vecStores.empty())
-		VPKPrefetch_Begin(vecStores, VPKCache_GetRootKey(s_BaseDir), pszLevel, nThreads, nBudgetBytes, bVerify);
+		VPKPrefetch_Begin(vecStores, VPKCache_GetRootKey(s_BaseDir) + "|" + s_BaseLanguage,
+			pszLevel, nThreads, nBudgetBytes, bVerify);
 }
 
 bool VPKMount_EndLevelLoad(bool bStore, VPKPrefetchStats_t& stats)

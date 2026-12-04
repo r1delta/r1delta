@@ -13,9 +13,9 @@
 #include "vpklib/packedstore.h"
 #include "vpklib/packedstore_prefetch.h"
 
-// Sets where the base archives are and which target is read. The index is
-// built by the first use of the base store.
-void VPKMount_SetBase(const std::filesystem::path& vpkDir, EPackedStoreTargets target);
+// Sets the base directory, target and startup language. The index is built
+// by the first use of the base store.
+void VPKMount_SetBase(const std::filesystem::path& vpkDir, EPackedStoreTargets target, const char* pszLanguage);
 
 // The base store; builds its index on first use, on the calling thread, while
 // other callers wait. Null when no base was set or its directory is missing.

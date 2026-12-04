@@ -404,15 +404,15 @@ static void TestIndexCache(const std::filesystem::path& root)
 	const std::filesystem::path vpk = root / "vpk";
 
 	VPKIndexStats_t stats;
-	const std::shared_ptr<const CPackedStore> pReloaded = CPackedStore::CreateFromDirectory(vpk, EPackedStoreTargets::STORE_TARGET_SERVER, &stats);
+	const std::shared_ptr<const CPackedStore> pReloaded = CPackedStore::CreateFromDirectory(vpk, EPackedStoreTargets::STORE_TARGET_SERVER, "english", &stats);
 	Check(pReloaded && stats.m_bFromCache, "second index build is served from the cache");
 	Check(pReloaded && ReadAllText(pReloaded, "scripts/unit/hello.txt") == "pre-line1\nline2\n", "cached index reads");
 
 	std::vector<VPKArchiveStamp_t> vecArchives(1);
 	Check(VPKCache_GetArchiveStamp(vpk / "englishserver_unit.bsp.pak000_dir.vpk", vecArchives[0]), "cache archive metadata");
 
-	const std::string svRootKey = VPKCache_GetRootKey(vpk);
-	const std::filesystem::path cachePath = VPKCache_GetPath(svRootKey);
+	const std::string svRootKey = VPKCache_GetRootKey(vpk) + "|server|english";
+	const std::filesystem::path cachePath = stats.m_CachePath;
 	Check(std::filesystem::is_regular_file(cachePath), "index cache created");
 
 	VPKEntryMap_t loaded;
@@ -501,7 +501,7 @@ static void TestLoadFlagVisibility(const std::filesystem::path& root)
 	WriteBytes(vpk / "client_mp_delta_common.bsp.pak000_000.vpk", vecPack);
 
 	const std::shared_ptr<const CPackedStore> pStore =
-		CPackedStore::CreateFromDirectory(vpk, EPackedStoreTargets::STORE_TARGET_CLIENT);
+		CPackedStore::CreateFromDirectory(vpk, EPackedStoreTargets::STORE_TARGET_CLIENT, "english");
 	Check(pStore != nullptr, "load flag store builds");
 	if (!pStore)
 		return;
@@ -553,7 +553,7 @@ static void TestMultiStorePrefetch(const std::filesystem::path& root)
 	WriteBytes(dir / "client_mp_delta_common.bsp.pak000_000.vpk", vecPack);
 
 	const std::shared_ptr<const CPackedStore> pBase =
-		CPackedStore::CreateFromDirectory(dir, EPackedStoreTargets::STORE_TARGET_CLIENT);
+		CPackedStore::CreateFromDirectory(dir, EPackedStoreTargets::STORE_TARGET_CLIENT, "english");
 	const std::shared_ptr<const CPackedStore> pAddon =
 		CPackedStore::CreateFromArchive(addonDir / "kc_addon_dir.vpk", dir);
 	Check(pBase && pAddon, "multi-store prefetch fixture builds");
@@ -610,7 +610,7 @@ static void TestServerFallbackToClient(const std::filesystem::path& root)
 		setupServerPack(dir);
 
 		const std::shared_ptr<const CPackedStore> pServer =
-			CPackedStore::CreateFromDirectory(dir, EPackedStoreTargets::STORE_TARGET_SERVER);
+			CPackedStore::CreateFromDirectory(dir, EPackedStoreTargets::STORE_TARGET_SERVER, "english");
 		Check(pServer != nullptr && ReadAllText(pServer, "scripts/unit/whoami.txt") == "client-fallback", pszLabel);
 	};
 
@@ -628,6 +628,83 @@ static void TestServerFallbackToClient(const std::filesystem::path& root)
 		});
 }
 
+static void TestLanguageSelection(const std::filesystem::path& root)
+{
+	const std::filesystem::path dir = root / "vpk_languages";
+	std::filesystem::create_directories(dir);
+	const auto text = [](const std::string& svText) { return std::vector<uint8>(svText.begin(), svText.end()); };
+
+	const auto writeSet = [&](const char* pszTarget)
+	{
+		const std::string svTarget(pszTarget);
+		std::vector<uint8> vecPack;
+		WriteArchive(dir / ("english" + svTarget + "_mp_common.bsp.pak000_dir.vpk"),
+			{
+				{ "ogg", "sound/dialogue", "shared", {}, text(svTarget + "-english"), true },
+				{ "ogg", "sound/dialogue", "fallback", {}, text(svTarget + "-fallback"), true },
+				{ "ogg", "sound/dialogue", "map", {}, text("english-common"), false },
+			}, vecPack);
+		WriteArchive(dir / ("russian" + svTarget + "_mp_common.bsp.pak000_dir.vpk"),
+			{
+				{ "ogg", "sound/dialogue", "shared", {}, text(svTarget + "-russian"), true },
+				{ "ogg", "sound/dialogue", "only_russian", {}, text("russian-only"), false },
+			}, vecPack);
+		WriteArchive(dir / ("russian" + svTarget + "_mp_zzz.bsp.pak000_dir.vpk"),
+			{ { "ogg", "sound/dialogue", "map", {}, text("russian-map"), false } }, vecPack);
+		WriteArchive(dir / ("french" + svTarget + "_mp_common.bsp.pak000_dir.vpk"),
+			{
+				{ "ogg", "sound/dialogue", "shared", {}, text("wrong-french"), false },
+				{ "ogg", "sound/dialogue", "only_french", {}, text("wrong-french"), false },
+			}, vecPack);
+		WriteArchive(dir / (svTarget + "_mp_common.bsp.pak000_dir.vpk"),
+			{
+				{ "ogg", "sound/dialogue", "shared", {}, text("neutral-shadow"), false },
+				{ "ogg", "sound/dialogue", "neutral", {}, text("neutral-only"), false },
+			}, vecPack);
+		WriteBytes(dir / (svTarget + "_mp_delta_common.bsp.pak000_000.vpk"), vecPack);
+	};
+	writeSet("client");
+	writeSet("server");
+
+	for (const EPackedStoreTargets target : { EPackedStoreTargets::STORE_TARGET_CLIENT, EPackedStoreTargets::STORE_TARGET_SERVER })
+	{
+		const std::string svTarget = target == EPackedStoreTargets::STORE_TARGET_CLIENT ? "client" : "server";
+		VPKIndexStats_t russianStats;
+		const auto pRussian = CPackedStore::CreateFromDirectory(dir, target, "russian", &russianStats);
+		const auto pEnglish = CPackedStore::CreateFromDirectory(dir, target, "english");
+		const auto pUnavailable = CPackedStore::CreateFromDirectory(dir, target, "german");
+		if (!pRussian || !pEnglish || !pUnavailable)
+		{
+			Check(false, "language fixture stores build");
+			continue;
+		}
+
+		Check(ReadAllText(pRussian, "sound/dialogue/shared.ogg") == svTarget + "-russian",
+			"selected language wins the same audio path without crossing client/server targets");
+		Check(ReadAllText(pRussian, "sound/dialogue/fallback.ogg") == svTarget + "-fallback",
+			"missing localized audio falls back to English");
+		Check(ReadAllText(pRussian, "sound/dialogue/map.ogg") == "russian-map",
+			"selected-language map entry wins an English common entry");
+		Check(ReadAllText(pRussian, "sound/dialogue/neutral.ogg") == "neutral-only",
+			"unprefixed content remains available");
+		Check(ReadAllText(pRussian, "sound/dialogue/only_russian.ogg") == "russian-only",
+			"localized-only content is available in the selected language");
+		Check(!pRussian->HasFile("sound/dialogue/only_french.ogg"), "unrelated language cannot fill a missing audio path");
+		Check(ReadAllText(pEnglish, "sound/dialogue/shared.ogg") == svTarget + "-english",
+			"English remains selected on a subsequent launch");
+		Check(!pEnglish->HasFile("sound/dialogue/only_russian.ogg"), "English cannot leak localized-only content");
+		Check(ReadAllText(pUnavailable, "sound/dialogue/shared.ogg") == svTarget + "-english"
+			&& !pUnavailable->HasFile("sound/dialogue/only_french.ogg"),
+			"an unavailable language falls back to English rather than another installed language");
+
+		VPKIndexStats_t reloadedStats;
+		const auto pReloaded = CPackedStore::CreateFromDirectory(dir, target, "RUSSIAN", &reloadedStats);
+		Check(pReloaded && reloadedStats.m_bFromCache
+			&& ReadAllText(pReloaded, "sound/dialogue/shared.ogg") == svTarget + "-russian",
+			"case-insensitive language cache preserves localized bytes after another language was loaded");
+	}
+}
+
 void PackedStore_RunTests()
 {
 	const std::filesystem::path root = std::filesystem::temp_directory_path()
@@ -643,9 +720,9 @@ void PackedStore_RunTests()
 	{
 		VPKIndexStats_t stats;
 		const std::shared_ptr<const CPackedStore> pServer =
-			CPackedStore::CreateFromDirectory(root / "vpk", EPackedStoreTargets::STORE_TARGET_SERVER, &stats);
+			CPackedStore::CreateFromDirectory(root / "vpk", EPackedStoreTargets::STORE_TARGET_SERVER, "english", &stats);
 		const std::shared_ptr<const CPackedStore> pClient =
-			CPackedStore::CreateFromDirectory(root / "vpk", EPackedStoreTargets::STORE_TARGET_CLIENT);
+			CPackedStore::CreateFromDirectory(root / "vpk", EPackedStoreTargets::STORE_TARGET_CLIENT, "english");
 
 		Check(pServer && pClient, "stores build");
 		if (pServer && pClient)
@@ -665,6 +742,7 @@ void PackedStore_RunTests()
 			TestArchiveIndexSeparator(root);
 			TestMultiStorePrefetch(root);
 			TestServerFallbackToClient(root);
+			TestLanguageSelection(root);
 		}
 	}
 	catch (...)
