@@ -163,13 +163,13 @@ public:
 	CPackedStore(const CPackedStore&) = delete;
 	CPackedStore& operator=(const CPackedStore&) = delete;
 
-	// Indexes the directory files of one target in 'vpkDir'. Earlier archives
-	// win on duplicate paths; the order is: names starting with 'english',
-	// then names containing 'server_', then names containing '_common.', then
-	// by name. The parsed index is stored in and reloaded from the on-disk
-	// index cache. Null when 'vpkDir' cannot be listed.
+	// Indexes one target's unprefixed, selected-language and English directory
+	// files in 'vpkDir'. Earlier archives win duplicate paths: selected language,
+	// English fallback, unprefixed; then server, common and filename order.
+	// Language names are case-insensitive. The on-disk index cache is separate
+	// for each target and language. Null when 'vpkDir' cannot be listed.
 	static std::shared_ptr<CPackedStore> CreateFromDirectory(const std::filesystem::path& vpkDir,
-		EPackedStoreTargets target, VPKIndexStats_t* pStats = nullptr);
+		EPackedStoreTargets target, std::string_view svLanguage, VPKIndexStats_t* pStats = nullptr);
 
 	// Indexes a single directory file. 'deltaPackDir' is where the delta pack
 	// is looked up for entries that reference it; empty means the directory of

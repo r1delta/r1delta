@@ -359,6 +359,17 @@ DECLARE_HOOK(FileSystem_PackedFileSetExists, "filesystem_stdio.dll + 0xCED0 : 48
 	return false;
 });
 
+// The first Init runs before engine.dll is loaded. Match engine+0x27E860's
+// startup input and OS default; the engine retains validation of -language.
+static const char* FileSystem_GetStartupLanguage()
+{
+	const char* const pszLanguage = CommandLine()->ParmValue("-language", nullptr);
+	if (pszLanguage)
+		return pszLanguage;
+
+	return PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_KOREAN ? "korean" : "english";
+}
+
 //-----------------------------------------------------------------------------
 // Purpose: sets up the content sources when the game initializes its
 //          filesystem
@@ -383,7 +394,8 @@ int CFileSystem_Stdio::Init(CFileSystem_Stdio* thisp)
 		ModFileCache().Start(modDir);
 		s_svDxSupportPath = VPK_PathToString(std::filesystem::path(Launcher_GetContentDir()) / FILESYSTEM_DXSUPPORT_INSTALL_PATH);
 		VPKMount_SetBase(std::filesystem::path(Launcher_GetContentDir()) / FILESYSTEM_VPK_DIR,
-			IsDedicated() ? EPackedStoreTargets::STORE_TARGET_SERVER : EPackedStoreTargets::STORE_TARGET_CLIENT);
+			IsDedicated() ? EPackedStoreTargets::STORE_TARGET_SERVER : EPackedStoreTargets::STORE_TARGET_CLIENT,
+			FileSystem_GetStartupLanguage());
 
 		// The index is built while the game goes on initializing; the first
 		// lookup waits for it.

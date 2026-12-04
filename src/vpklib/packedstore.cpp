@@ -534,20 +534,54 @@ void CPackedStore::ParseArchiveBatch(const size_t nBegin, const size_t nEnd)
 }
 
 //-----------------------------------------------------------------------------
+// Purpose: selected language, English fallback, then unprefixed archives;
+//          excludes directory trees of unrelated languages
+//-----------------------------------------------------------------------------
+static int VPK_LanguagePriority(const string& svName, const std::string_view svLanguage)
+{
+	size_t nMarker = svName.find("client_");
+	if (nMarker == string::npos)
+		nMarker = svName.find(VPK_SERVER_MARKER);
+
+	if (nMarker == string::npos || nMarker == 0)
+		return 2;
+
+	for (size_t i = 0; i < nMarker; ++i)
+	{
+		if (!isalpha(static_cast<unsigned char>(svName[i])))
+			return 2;
+	}
+
+	const std::string_view svPrefix(svName.data(), nMarker);
+	if (svPrefix == svLanguage)
+		return 0;
+	if (svPrefix == VPK_ENGLISH_PREFIX)
+		return 1;
+	return -1;
+}
+
+//-----------------------------------------------------------------------------
 // Purpose: indexes the directory files of one target in a 'vpk' directory
 //-----------------------------------------------------------------------------
 std::shared_ptr<CPackedStore> CPackedStore::CreateFromDirectory(const std::filesystem::path& vpkDir,
-	EPackedStoreTargets target, VPKIndexStats_t* pStats)
+	EPackedStoreTargets target, std::string_view svLanguageName, VPKIndexStats_t* pStats)
 {
 	const ULONGLONG nStartTick = GetTickCount64();
+	string svLanguage(svLanguageName);
+	VPK_LowerInPlace(svLanguage);
 
 	std::error_code error;
 	std::filesystem::directory_iterator item(vpkDir, error);
 	if (error)
 		return nullptr;
 
-	// File name in lowercase, for selection and ordering, with its path.
-	vector<pair<string, std::filesystem::path>> vecDirFiles;
+	struct ArchiveCandidate_t
+	{
+		string m_Name;
+		std::filesystem::path m_Path;
+		int m_nLanguagePriority;
+	};
+	vector<ArchiveCandidate_t> vecDirFiles;
 
 	for (const std::filesystem::directory_iterator end; !error && item != end; item.increment(error))
 	{
@@ -556,8 +590,12 @@ std::shared_ptr<CPackedStore> CPackedStore::CreateFromDirectory(const std::files
 			continue;
 
 		string svName = VPK_LowerFileName(item->path());
-		if (VPK_EndsWith(svName, VPK_DIR_FILE_SUFFIX))
-			vecDirFiles.emplace_back(std::move(svName), item->path());
+		if (!VPK_EndsWith(svName, VPK_DIR_FILE_SUFFIX))
+			continue;
+
+		const int nPriority = VPK_LanguagePriority(svName, svLanguage);
+		if (nPriority >= 0)
+			vecDirFiles.push_back({ std::move(svName), item->path(), nPriority });
 	}
 
 	if (error)
@@ -567,9 +605,9 @@ std::shared_ptr<CPackedStore> CPackedStore::CreateFromDirectory(const std::files
 
 	const bool bClient = target == EPackedStoreTargets::STORE_TARGET_CLIENT;
 	const bool bHasServerFiles = std::any_of(vecDirFiles.begin(), vecDirFiles.end(),
-		[&isServer](const auto& file) { return isServer(file.first); });
+		[&isServer](const auto& file) { return isServer(file.m_Name); });
 	const bool bHasClientFiles = std::any_of(vecDirFiles.begin(), vecDirFiles.end(),
-		[&isServer](const auto& file) { return !isServer(file.first); });
+		[&isServer](const auto& file) { return !isServer(file.m_Name); });
 
 	bool bUseClient = bClient;
 	if (!bClient)
@@ -604,18 +642,16 @@ std::shared_ptr<CPackedStore> CPackedStore::CreateFromDirectory(const std::files
 	if (bUseClient || bHasServerFiles)
 	{
 		vecDirFiles.erase(std::remove_if(vecDirFiles.begin(), vecDirFiles.end(),
-			[&isServer, bUseClient](const auto& file) { return isServer(file.first) == bUseClient; }), vecDirFiles.end());
+			[&isServer, bUseClient](const auto& file) { return isServer(file.m_Name) == bUseClient; }), vecDirFiles.end());
 	}
 
 	std::sort(vecDirFiles.begin(), vecDirFiles.end(), [&isServer](const auto& left, const auto& right)
 	{
-		const string& l = left.first;
-		const string& r = right.first;
+		const string& l = left.m_Name;
+		const string& r = right.m_Name;
 
-		const bool bLeftEnglish = l.rfind(VPK_ENGLISH_PREFIX, 0) == 0;
-		const bool bRightEnglish = r.rfind(VPK_ENGLISH_PREFIX, 0) == 0;
-		if (bLeftEnglish != bRightEnglish)
-			return bLeftEnglish;
+		if (left.m_nLanguagePriority != right.m_nLanguagePriority)
+			return left.m_nLanguagePriority < right.m_nLanguagePriority;
 
 		// A server install may keep client archives beside the server ones.
 		// The server set goes first as a whole, so a client common entry
@@ -641,15 +677,15 @@ std::shared_ptr<CPackedStore> CPackedStore::CreateFromDirectory(const std::files
 	for (const auto& file : vecDirFiles)
 	{
 		VPKArchiveStamp_t stamp;
-		if (!VPKCache_GetArchiveStamp(file.second, stamp))
+		if (!VPKCache_GetArchiveStamp(file.m_Path, stamp))
 			continue;
 
 		nIndexedBytes += stamp.m_nSize;
 		pStore->m_Archives.push_back(std::move(stamp));
 	}
 
-	// The client and server targets of one directory are separate indexes.
-	const string svRootKey = VPKCache_GetRootKey(vpkDir) + (bUseClient ? "|client" : "");
+	// Changing language must not reuse the previous language's winning entries.
+	const string svRootKey = VPKCache_GetRootKey(vpkDir) + (bUseClient ? "|client|" : "|server|") + svLanguage;
 	const std::filesystem::path cachePath = VPKCache_GetPath(svRootKey);
 
 	const bool bFromCache = VPKCache_Load(cachePath, svRootKey, pStore->m_Archives, pStore->m_Entries);
