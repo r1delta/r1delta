@@ -37,6 +37,20 @@ static const char* const s_ConfigSettableCheats[] =
 	"model_defaultFadeDistScale",
 };
 
+// The server's rules for when an NPC Titan raises its Vortex Shield or puts
+// down its Particle Wall ship as cheats (flags 0x4000 in server_local.dll), so
+// a server could only tune them with sv_cheats on, and they went back to their
+// defaults when it was turned off. They steer the server's own AI and nothing
+// else: a game mode's scripts (ServerCommand) or a server config may set them.
+static const char* const s_ServerSettableCheats[] =
+{
+	"npc_titan_vortex_use_damage_min",
+	"npc_titan_vortex_use_damage_max",
+	"npc_titan_vortex_min_time",
+	"npc_titan_block_projectile_chance",
+	"npc_titan_always_block_projectile_health",
+};
+
 // 'cl_cmdrate' ships with a maximum of 100 (engine.dll 0x1615C6); R1Delta
 // sets 9999 (cfg/autoexec_delta.cfg, docs/FEATURES.md NET-23), so the client
 // sends one command packet per frame.
@@ -95,6 +109,18 @@ void ConVar_AdjustShipped(ConCommandBase* const pCommandBase)
 		ConVar* const pConVar = static_cast<ConVar*>(pCommandBase);
 		pConVar->SetDefault("0");
 		pConVar->SetValue(0);
+	}
+
+	if (!pCommandBase->IsCommand())
+	{
+		for (const char* const pszCheat : s_ServerSettableCheats)
+		{
+			if (!strcmp(pszName, pszCheat))
+			{
+				pCommandBase->RemoveFlags(FCVAR_CHEAT);
+				break;
+			}
+		}
 	}
 
 	if (!IsDedicated() && !pCommandBase->IsCommand())
