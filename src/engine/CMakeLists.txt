@@ -163,6 +163,7 @@ add_sources( SOURCE_GROUP "Common"
     "${ENGINE_SOURCE_DIR}/common/netmessages.cpp"
     "${ENGINE_SOURCE_DIR}/common/netmessages.h"
     "${ENGINE_SOURCE_DIR}/common/protocol.h"
+    "${ENGINE_SOURCE_DIR}/common/startup_language.cpp"
     "${ENGINE_SOURCE_DIR}/common/wpatch.cpp"
     "${ENGINE_SOURCE_DIR}/common/wpatch.h"
 )
