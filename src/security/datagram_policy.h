@@ -160,7 +160,9 @@ const char* Sec_NetFramingVerdictName(ENetFramingVerdict eVerdict);
 // 256 senders (least recently used evicted), drops a sender's state after 2 s
 // without a fragment, checks every header field (Sec_ParseSplitHeader), keeps
 // one sequence per sender and completes only when every packet number of that
-// sequence arrived. Engine-free (unit tests).
+// sequence arrived. A packet number that arrives again with other bytes is
+// another packet under the same sequence (a reconnected client's) and starts
+// the reassembly over. Engine-free (unit tests).
 //
 
 // Senders tracked at once (Source's SPLIT_PACKET_TRACKING_MAX).
