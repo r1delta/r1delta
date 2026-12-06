@@ -179,6 +179,39 @@ static void NetFraming_TestReassembly()
 	reassembler.Add(sender, shape0.data(), shape0.size(), 20.0, out.data(), out.size(), nOut);
 	Check(reassembler.Add(sender, shape1.data(), shape1.size(), 20.0, out.data(), out.size(), nOut) == ESplitResult::REJECTED, "reassembly: changed count within a sequence refused");
 
+	// A client that reconnects sends its first split packet with the sequence
+	// and shape of the one it was sending before: the old connection's
+	// fragments must not complete a packet with the new connection's.
+	std::vector<uint8> before(3 * nSize - 40), after(3 * nSize - 40);
+	for (size_t i = 0; i < before.size(); i++)
+	{
+		before[i] = static_cast<uint8>(i * 7);
+		after[i] = static_cast<uint8>(i * 11 + 1);
+	}
+	const size_t nTail = before.size() - 2 * nSize;
+	std::vector<uint8> before0 = Split(2, 0, 3, nSize, before.data(), nSize);
+	std::vector<uint8> before1 = Split(2, 1, 3, nSize, before.data() + nSize, nSize);
+	std::vector<uint8> after0 = Split(2, 0, 3, nSize, after.data(), nSize);
+	std::vector<uint8> after1 = Split(2, 1, 3, nSize, after.data() + nSize, nSize);
+	std::vector<uint8> after2 = Split(2, 2, 3, nSize, after.data() + 2 * nSize, nTail);
+	reassembler.Add(sender, before0.data(), before0.size(), 25.0, out.data(), out.size(), nOut);
+	reassembler.Add(sender, before1.data(), before1.size(), 25.0, out.data(), out.size(), nOut);
+	reassembler.Add(sender, after0.data(), after0.size(), 25.3, out.data(), out.size(), nOut);
+	reassembler.Add(sender, after1.data(), after1.size(), 25.3, out.data(), out.size(), nOut);
+	Check(reassembler.Add(sender, after2.data(), after2.size(), 25.6, out.data(), out.size(), nOut) == ESplitResult::COMPLETE
+		&& nOut == after.size() && memcmp(out.data(), after.data(), after.size()) == 0, "reassembly: reused sequence delivers the second packet only");
+
+	// The same when the fragment that differs is a shorter last one.
+	std::vector<uint8> before2 = Split(3, 2, 3, nSize, before.data() + 2 * nSize, nTail);
+	std::vector<uint8> short0 = Split(3, 0, 3, nSize, after.data(), nSize);
+	std::vector<uint8> short1 = Split(3, 1, 3, nSize, after.data() + nSize, nSize);
+	std::vector<uint8> short2 = Split(3, 2, 3, nSize, before.data() + 2 * nSize, nTail - 1);
+	reassembler.Add(sender, before2.data(), before2.size(), 26.0, out.data(), out.size(), nOut);
+	reassembler.Add(sender, short2.data(), short2.size(), 26.1, out.data(), out.size(), nOut);
+	reassembler.Add(sender, short0.data(), short0.size(), 26.1, out.data(), out.size(), nOut);
+	Check(reassembler.Add(sender, short1.data(), short1.size(), 26.1, out.data(), out.size(), nOut) == ESplitResult::COMPLETE
+		&& nOut == after.size() - 1, "reassembly: reused sequence with a shorter last fragment takes its size");
+
 	// 128 fragments of 1188 bytes: the largest legitimate packet.
 	std::vector<uint8> big(128 * 1188 - 5);
 	for (size_t i = 0; i < big.size(); i++)

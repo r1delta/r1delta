@@ -325,11 +325,46 @@ ESplitResult CSecSplitReassembler::Add(const SplitSender_t& sender, const uint8*
 	Entry_t& entry = FindOrCreate(sender, flNow);
 
 	const bool bStale = flNow - entry.m_flLastTime > SPLIT_STALE_SECONDS;
-	const bool bNewSequence = entry.m_nPacketCount == 0 || entry.m_nSequence != header.m_nSequence || bStale;
+	bool bNewPacket = entry.m_nPacketCount == 0 || entry.m_nSequence != header.m_nSequence || bStale;
 
 	entry.m_flLastTime = flNow;
 
-	if (bNewSequence)
+	const size_t nNumber = static_cast<size_t>(header.m_nPacketNumber);
+	const size_t nPayloadSize = static_cast<size_t>(header.m_nPayloadSize);
+	const uint8* const pPayload = pData + NET_SPLIT_HEADER_SIZE;
+
+	if (!bNewPacket)
+	{
+		if (entry.m_nPacketCount != header.m_nPacketCount || entry.m_nSplitSize != header.m_nSplitSize)
+		{
+			// Same sequence, different shape: no sender does that.
+			entry.m_nPacketCount = 0;
+			entry.m_Buffer.clear();
+			return ESplitResult::REJECTED;
+		}
+
+		if (entry.m_Received.test(nNumber))
+		{
+			const size_t nStoredOffset = nNumber * static_cast<size_t>(entry.m_nSplitSize);
+			const size_t nStoredSize = header.m_nPacketNumber == entry.m_nPacketCount - 1
+				? entry.m_nTotalSize - nStoredOffset : static_cast<size_t>(entry.m_nSplitSize);
+
+			if (nStoredSize == nPayloadSize && memcmp(entry.m_Buffer.data() + nStoredOffset, pPayload, nPayloadSize) == 0)
+				return ESplitResult::INCOMPLETE; // duplicate
+
+			// Other bytes under a number this sequence already has: the
+			// sender began another packet with the same sequence. A client
+			// that reconnects does: the signon reply it was sending on the
+			// old connection and the first one on the new connection are
+			// both sequence 2 and the same shape. Completing one packet
+			// from both hands the new connection the old one's packet
+			// header, and with it a sequence number that makes the channel
+			// drop everything the client sends afterwards.
+			bNewPacket = true;
+		}
+	}
+
+	if (bNewPacket)
 	{
 		entry.m_nSequence = header.m_nSequence;
 		entry.m_nPacketCount = header.m_nPacketCount;
@@ -339,25 +374,15 @@ ESplitResult CSecSplitReassembler::Add(const SplitSender_t& sender, const uint8*
 		entry.m_Received.reset();
 		entry.m_Buffer.assign(static_cast<size_t>(header.m_nPacketCount) * static_cast<size_t>(header.m_nSplitSize), 0);
 	}
-	else if (entry.m_nPacketCount != header.m_nPacketCount || entry.m_nSplitSize != header.m_nSplitSize)
-	{
-		// Same sequence, different shape: no sender does that.
-		entry.m_nPacketCount = 0;
-		entry.m_Buffer.clear();
-		return ESplitResult::REJECTED;
-	}
 
-	if (entry.m_Received.test(static_cast<size_t>(header.m_nPacketNumber)))
-		return ESplitResult::INCOMPLETE; // duplicate
+	const size_t nOffset = nNumber * static_cast<size_t>(entry.m_nSplitSize);
+	memcpy(entry.m_Buffer.data() + nOffset, pPayload, nPayloadSize);
 
-	const size_t nOffset = static_cast<size_t>(header.m_nPacketNumber) * static_cast<size_t>(entry.m_nSplitSize);
-	memcpy(entry.m_Buffer.data() + nOffset, pData + NET_SPLIT_HEADER_SIZE, static_cast<size_t>(header.m_nPayloadSize));
-
-	entry.m_Received.set(static_cast<size_t>(header.m_nPacketNumber));
+	entry.m_Received.set(nNumber);
 	entry.m_nReceived++;
 
 	if (header.m_nPacketNumber == entry.m_nPacketCount - 1)
-		entry.m_nTotalSize = nOffset + static_cast<size_t>(header.m_nPayloadSize);
+		entry.m_nTotalSize = nOffset + nPayloadSize;
 
 	if (entry.m_nReceived < entry.m_nPacketCount)
 		return ESplitResult::INCOMPLETE;
