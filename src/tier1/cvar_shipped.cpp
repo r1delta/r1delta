@@ -65,6 +65,20 @@ static void SvPortalPlayers_Changed(IConVar* pIConVar, const char* /*pOldValue*/
 }
 
 //-----------------------------------------------------------------------------
+// Purpose: change callback of 'physics_pp_broadphase': the engine's command
+//          buffer sets it to 1 when the main loop starts, after registration
+//          (no plain cfg names it; likely the encrypted CPU level config), so
+//          the serial path is kept here
+//-----------------------------------------------------------------------------
+static void PhysicsPPBroadphase_Changed(IConVar* pIConVar, const char* /*pOldValue*/, float /*flOldValue*/, ChangeUserData_t /*pUserData*/)
+{
+	ConVar* const pConVar = static_cast<ConVar*>(pIConVar);
+
+	if (pConVar->GetInt() != 0)
+		pConVar->SetValue(0);
+}
+
+//-----------------------------------------------------------------------------
 // Purpose: true for the commands the SDK itself registers, which keep the
 //          flags they were declared with
 //-----------------------------------------------------------------------------
@@ -119,7 +133,7 @@ void ConVar_AdjustShipped(ConCommandBase* const pCommandBase)
 	// has its own lock, so two workers can rewrite the same pair's indexes at
 	// once; a later remove then stops the game with "vphysics error. cannot
 	// find elem on IVP_U_FVector". The serial path runs the same updates on
-	// one thread.
+	// one thread; ConVar_AdjustShippedRegistered keeps it selected.
 	if (!pCommandBase->IsCommand() && !strcmp(pszName, "physics_pp_broadphase"))
 	{
 		ConVar* const pConVar = static_cast<ConVar*>(pCommandBase);
@@ -195,5 +209,13 @@ void ConVar_AdjustShippedRegistered(ConCommandBase* const pCommandBase)
 		{
 			pConVar->InstallChangeCallback(&SvPortalPlayers_Changed, nullptr, false);
 		}
+	}
+
+	if (pszName && !strcmp(pszName, "physics_pp_broadphase"))
+	{
+		ConVar* const pConVar = static_cast<ConVar*>(pCommandBase);
+
+		if (!pConVar->HasChangeCallback(&PhysicsPPBroadphase_Changed, nullptr))
+			pConVar->InstallChangeCallback(&PhysicsPPBroadphase_Changed, nullptr, false);
 	}
 }
