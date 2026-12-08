@@ -27,6 +27,7 @@
 #include "geforce/gpu_latency.h"
 #include "geforce/reflex.h"
 #include "tier0/icommandline.h"
+#include "tier0/threadtools.h"
 #include "engine/audio/sound_main_client.h"
 #include "codecs/sound_device.h"
 #include "engine/host_transition_trace.h"
@@ -610,12 +611,18 @@ static void(*v_Snd_Restart_f)(void);
 //-----------------------------------------------------------------------------
 // Purpose: the engine's 'sound_reboot' (stop all sounds, release and
 //          recreate XAudio2 on the current default device, reload the sound
-//          cache and the sound scripts), also after a failed start
+//          cache and the sound scripts), also after a failed start. It runs
+//          S_Shutdown, S_Init and S_LoadSoundCache; the sound mutex is held
+//          across them because the stream buffer S_Shutdown frees stays the
+//          stream worker's target until S_LoadSoundCache allocates the next.
 //-----------------------------------------------------------------------------
 void Snd_Restart_f(void)
 {
 	SoundDevice_ResetUnavailable();
+
+	CThreadMutex::Lock(g_pSoundMutex);
 	v_Snd_Restart_f();
+	CThreadMutex::Unlock(g_pSoundMutex);
 
 	if (*g_pbSoundUnavailable && !CommandLine()->FindParm("-nosound"))
 		Warning(eDLL_T::AUDIO, "R1Delta audio: the output device could not be opened; sound stays off until the default playback device changes or sound_reboot runs again\n");

@@ -4,6 +4,7 @@
 //
 //=============================================================================//
 #include "core/stdafx.h"
+#include "tier0/threadtools.h"
 #include "tier1/cmd.h"
 #include "tier1/convar.h"
 #include "engine/host.h"
@@ -29,13 +30,18 @@ constexpr uint64 SOUND_PROBE_MIDDLE_WINDOWS = 3;
 // Purpose: S_Shutdown stops every sound and waits for their stream reads
 //          (engine.dll+0x480E0), so no record built from the previous files
 //          is in use when they are dropped; S_Init and S_LoadSoundCache then
-//          bring the sound system and the sound scripts back
+//          bring the sound system and the sound scripts back. S_Shutdown
+//          frees the stream buffer and only S_LoadSoundCache allocates the
+//          next one: the sound mutex is held from one to the other so the
+//          stream worker cannot start a read into the freed buffer.
 //-----------------------------------------------------------------------------
 static void Sound_Rebuild(const bool bRescanLooseFiles)
 {
 	// After a failed start S_Shutdown would skip the drain and the stream
 	// buffer free, and S_Init would leave the sound system off.
 	SoundDevice_ResetUnavailable();
+
+	CThreadMutex::Lock(g_pSoundMutex);
 	S_Shutdown();
 	SoundCache_Discard();
 
@@ -56,6 +62,7 @@ static void Sound_Rebuild(const bool bRescanLooseFiles)
 
 	S_Init();
 	v_S_LoadSoundCache();
+	CThreadMutex::Unlock(g_pSoundMutex);
 }
 
 static void Sound_Rebuild_f(const CCommand& /*args*/)

@@ -63,6 +63,7 @@ ON_DLL_LOAD("engine.dll", VSoundCacheBindings, [](CModule&)
 	g_pnSoundPrefetchFrames = g_EngineDll.Offset(0x6B8CC0).RCast<const int*>();
 	g_ppXAudio2 = g_EngineDll.Offset(0x1ED4A70).RCast<void**>();
 	g_pbSoundUnavailable = g_EngineDll.Offset(0x1ED4C81).RCast<bool*>();
+	g_pSoundMutex = g_EngineDll.Offset(0x232F5F0).RCast<CThreadMutex*>();
 	LogFunAdr("S_Shutdown", v_S_Shutdown);
 	LogFunAdr("S_LoadSoundCache", v_S_LoadSoundCache);
 	LogVarAdr("g_pnSoundCacheMode", g_pnSoundCacheMode);
@@ -71,6 +72,7 @@ ON_DLL_LOAD("engine.dll", VSoundCacheBindings, [](CModule&)
 	LogVarAdr("g_pnSoundPrefetchFrames", g_pnSoundPrefetchFrames);
 	LogVarAdr("g_ppXAudio2", g_ppXAudio2);
 	LogVarAdr("g_pbSoundUnavailable", g_pbSoundUnavailable);
+	LogVarAdr("g_pSoundMutex", g_pSoundMutex);
 });
 static __m128(*v_S_GetMasterVolume)();
 
