@@ -7,6 +7,7 @@
 #include "core/init.h"
 #include "tier1/convar.h"
 #include "tier1/cvar.h"
+#include "filesystem/addons.h"
 #include "vscript/vscript.h"
 #include "game/server/chat.h"
 #include "game/server/usermessages.h"
@@ -152,6 +153,28 @@ static SQInteger ServerScript_IsDedicated(HSQUIRRELVM v)
 }
 
 //-----------------------------------------------------------------------------
+// Purpose: returns how many addons are enabled in the server's addon list
+// Output : 0 when none is enabled, or when the list cannot be read
+//-----------------------------------------------------------------------------
+static SQInteger ServerScript_GetEnabledAddonCount(HSQUIRRELVM v)
+{
+	std::vector<AddonInfo_t> vecAddons;
+	SQInteger nEnabled = 0;
+
+	if (Addons_GetList(vecAddons))
+	{
+		for (const AddonInfo_t& addon : vecAddons)
+		{
+			if (addon.m_bEnabled)
+				nEnabled++;
+		}
+	}
+
+	sq_pushinteger(v, nEnabled);
+	return 1;
+}
+
+//-----------------------------------------------------------------------------
 // Purpose: registers the connection natives in the server VM
 //-----------------------------------------------------------------------------
 static void PlayerNetInfo_RegisterServerFunctions(CSquirrelVM* const s)
@@ -159,6 +182,7 @@ static void PlayerNetInfo_RegisterServerFunctions(CSquirrelVM* const s)
 	DEFINE_SERVER_SCRIPTFUNC_NAMED(s, GetPlayerIP, "Returns the address of a player's connection", "string", "entity player", ".I", 2);
 	DEFINE_SERVER_SCRIPTFUNC_NAMED(s, GetPlayerUserId, "Returns the engine user id of a player", "int", "entity player", ".I", 2);
 	DEFINE_SERVER_SCRIPTFUNC_NAMED(s, IsDedicated, "Returns whether this is a dedicated server", "bool", "", "..ss", 0);
+	DEFINE_SERVER_SCRIPTFUNC_NAMED(s, GetEnabledAddonCount, "Returns the number of enabled addons of the server", "int", "", ".", 1);
 }
 
 ON_DLL_LOAD("server_local.dll", VPlayerNetInfo, [](CModule&)
