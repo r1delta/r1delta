@@ -38,6 +38,7 @@ static ConVar delta_play_killsounds("delta_play_killsounds", "1", FCVAR_CLIENTDL
 static ConVar delta_hud_show_xpsplash("delta_hud_show_xpsplash", "1", FCVAR_CLIENTDLL | FCVAR_ARCHIVE_PLAYERPROFILE, "Show XP splash.");
 static ConVar delta_hud_xpsplash_stack("delta_hud_xpsplash_stack", "1", FCVAR_CLIENTDLL | FCVAR_ARCHIVE_PLAYERPROFILE, "Stack XP splash lines of the same type.");
 static ConVar delta_old_reticles("delta_old_reticles", "0", FCVAR_CLIENTDLL | FCVAR_ARCHIVE_PLAYERPROFILE, "Do vanilla reticle behavior, so that theyre kinda broken above 90 fov.");
+static ConVar delta_server_browser_style("delta_server_browser_style", "1", FCVAR_CLIENTDLL | FCVAR_ARCHIVE_PLAYERPROFILE, "Server browser style. 0: Classic list. 1: Tile grid with a preview of the selected server.");
 
 //-----------------------------------------------------------------------------
 // Purpose: body of the commands below; client scripts attach their behavior
