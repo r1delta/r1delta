@@ -69,6 +69,7 @@ int main()
 		s_nFailures += Movement_RunTests();
 		TitanInsignia_RunTests();
 		PhysicsCollisionScale_RunTests();
+		PhysicsMindist_RunTests();
 		PointContentsCache_RunTests();
 		VoicePtt_RunTests();
 		s_nFailures += VehicleSoundState_RunTests();
