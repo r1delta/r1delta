@@ -144,6 +144,44 @@ const char* Sec_CheckPlaylistOverrides(CSecBitReader& reader)
 }
 
 //-----------------------------------------------------------------------------
+// Purpose: skips a 32-bit byte count and its bytes; false when the count lies
+//          outside 0..nMaxBytes
+//-----------------------------------------------------------------------------
+static bool Sec_SkipSignonStateBlock(CSecBitReader& reader, const int32 nMaxBytes)
+{
+	const int32 nBytes = static_cast<int32>(reader.ReadUBits(SEC_SIGNONSTATE_FIELD_BITS));
+	if (nBytes < 0 || nBytes > nMaxBytes)
+		return false;
+
+	reader.SkipBits(static_cast<size_t>(nBytes) * SEC_BITS_PER_BYTE);
+	return true;
+}
+
+//-----------------------------------------------------------------------------
+// Purpose: pre-reads a NET_SignonState payload
+//-----------------------------------------------------------------------------
+const char* Sec_CheckSignonState(CSecBitReader& reader)
+{
+	reader.SkipBits(SEC_SIGNONSTATE_STATE_BITS + 2 * SEC_SIGNONSTATE_FIELD_BITS);
+
+	if (!Sec_SkipSignonStateBlock(reader, SEC_SIGNONSTATE_MAX_ID_BYTES))
+		return "player id block outside 0..1280 bytes";
+
+	if (!Sec_SkipSignonStateBlock(reader, SEC_SIGNONSTATE_MAX_NAME_BYTES))
+		return "map name of more than 32 characters";
+
+	if (!Sec_SkipSignonStateBlock(reader, SEC_SIGNONSTATE_MAX_NAME_BYTES))
+		return "game mode name of more than 32 characters";
+
+	reader.SkipBits(SEC_SIGNONSTATE_FLAG_BITS);
+	reader.SkipString();
+	reader.SkipBits(SEC_SIGNONSTATE_FIELD_BITS);
+	reader.SkipString();
+	reader.SkipBits(SEC_SIGNONSTATE_FIELD_BITS);
+	return nullptr;
+}
+
+//-----------------------------------------------------------------------------
 // The client.dll game tables and the entry counts the stock server creates
 // them with (server_local.dll+0x1469D0). The client indexes fixed arrays by
 // entry index for some of them (MinimapMaterials: 256 entries).

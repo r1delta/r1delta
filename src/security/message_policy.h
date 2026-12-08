@@ -110,6 +110,30 @@ const char* Sec_CheckPlaylistSizes(int32 nCompressedSize, int32 nUncompressedSiz
 const char* Sec_CheckPlaylistOverrides(CSecBitReader& reader);
 
 //
+// Purpose: NET_SignonState pre-read (engine.dll+0x211110 reads it, both
+//          directions): 8-bit state, 32-bit spawn count, 32-bit player
+//          count, 32-bit byte count of the player id block and the bytes,
+//          the map and the game mode name (each a 32-bit byte count and the
+//          bytes), an 8-bit flag, the playlist type string, the 32-bit
+//          playlist version, the playlist name string and the 32-bit sound
+//          script checksum. The stock reader stops the game with a fatal
+//          Error for a name of more than 32 bytes and resizes its buffers to
+//          a negative count.
+//
+// Engine free: tests/security compiles this file.
+//
+constexpr int SEC_SIGNONSTATE_STATE_BITS = 8;
+constexpr int SEC_SIGNONSTATE_FIELD_BITS = 32;
+constexpr int SEC_SIGNONSTATE_FLAG_BITS = 8;
+constexpr int32 SEC_SIGNONSTATE_MAX_ID_BYTES = 0x500;
+constexpr int32 SEC_SIGNONSTATE_MAX_NAME_BYTES = 32;
+
+// Reads a NET_SignonState payload to its end as the engine does; nullptr when
+// the engine reads it without a fatal Error, else the reason. A payload
+// cut short is left to the engine, which drops it.
+const char* Sec_CheckSignonState(CSecBitReader& reader);
+
+//
 // Purpose: Decision functions of the string table message guards
 //          (networkstringtable.cpp): SVC_CreateStringTable fields and sizes,
 //          and a pre-read of a string table update before the engine's

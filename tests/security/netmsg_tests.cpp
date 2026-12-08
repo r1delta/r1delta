@@ -2,8 +2,9 @@
 //
 // Purpose: Tests of the net message guards' decision functions: the bit
 //          reader, SVC_CreateStringTable checks, the string table update
-//          pre-read, SVC_Playlists sizes, SVC_PlaylistOverrides and the
-//          delta decoding helpers (engine/*_bounds.cpp).
+//          pre-read, SVC_Playlists sizes, SVC_PlaylistOverrides, the
+//          NET_SignonState pre-read and the delta decoding helpers
+//          (engine/*_bounds.cpp).
 //
 //===========================================================================//
 #include "tier0/platform.h"
@@ -341,6 +342,88 @@ static void NetMsg_TestPlaylists()
 }
 
 //-----------------------------------------------------------------------------
+// Purpose: writes a NET_SignonState payload as the engine's writer does
+//-----------------------------------------------------------------------------
+static void NetMsg_WriteSignonState(CTestBitWriter& writer, const uint32 nIdBytes, const char* const pszMap,
+	const uint32 nMapBytes, const char* const pszMode, const uint32 nModeBytes)
+{
+	writer.Bits(6, SEC_SIGNONSTATE_STATE_BITS).Bits(3, SEC_SIGNONSTATE_FIELD_BITS).Bits(12, SEC_SIGNONSTATE_FIELD_BITS);
+	writer.Bits(nIdBytes, SEC_SIGNONSTATE_FIELD_BITS);
+	for (uint32 i = 0; i < nIdBytes; i++)
+		writer.Bits(i, SEC_BITS_PER_BYTE);
+	writer.Bits(nMapBytes, SEC_SIGNONSTATE_FIELD_BITS);
+	for (uint32 i = 0; i < nMapBytes; i++)
+		writer.Bits(static_cast<uint8>(pszMap[i % strlen(pszMap)]), SEC_BITS_PER_BYTE);
+	writer.Bits(nModeBytes, SEC_SIGNONSTATE_FIELD_BITS);
+	for (uint32 i = 0; i < nModeBytes; i++)
+		writer.Bits(static_cast<uint8>(pszMode[i % strlen(pszMode)]), SEC_BITS_PER_BYTE);
+	writer.Bits(0, SEC_SIGNONSTATE_FLAG_BITS).String("default").Bits(7, SEC_SIGNONSTATE_FIELD_BITS);
+	writer.String("campaign_carousel").Bits(0x1234, SEC_SIGNONSTATE_FIELD_BITS);
+}
+
+//-----------------------------------------------------------------------------
+// Purpose: NET_SignonState pre-read: names the stock reader stops the game on
+//          are refused, a valid payload is read to its end
+//-----------------------------------------------------------------------------
+static void NetMsg_TestSignonState()
+{
+	constexpr uint32 TRAILER_BITS = 31;
+
+	CTestBitWriter good;
+	NetMsg_WriteSignonState(good, 8, "mp_lobby", 8, "campaign_carousel", 17);
+	const size_t nPayloadBits = good.NumBits();
+	good.Bits(0x7FFFFFFF, TRAILER_BITS);
+	{
+		CSecBitReader reader = good.Reader();
+		Check(Sec_CheckSignonState(reader) == nullptr, "signonstate: server payload accepted");
+		Check(reader.GetNumBitsRead() == nPayloadBits, "signonstate: read ends at the end of the payload");
+	}
+
+	CTestBitWriter limits;
+	NetMsg_WriteSignonState(limits, SEC_SIGNONSTATE_MAX_ID_BYTES, "m", SEC_SIGNONSTATE_MAX_NAME_BYTES, "g", SEC_SIGNONSTATE_MAX_NAME_BYTES);
+	{
+		CSecBitReader reader = limits.Reader();
+		Check(Sec_CheckSignonState(reader) == nullptr && !reader.IsOverflowed(), "signonstate: 1280-byte id block and 32-character names accepted");
+	}
+
+	CTestBitWriter client;
+	NetMsg_WriteSignonState(client, 0, "", 0, "", 0);
+	{
+		CSecBitReader reader = client.Reader();
+		Check(Sec_CheckSignonState(reader) == nullptr, "signonstate: client payload without names accepted");
+	}
+
+	CTestBitWriter longMode;
+	NetMsg_WriteSignonState(longMode, 0, "mp_lobby", 8, "a_custom_game_mode_name_over_32_chars", 37);
+	{
+		CSecBitReader reader = longMode.Reader();
+		Check(Sec_CheckSignonState(reader) != nullptr, "signonstate: 37-character game mode refused");
+	}
+
+	CTestBitWriter longMap;
+	NetMsg_WriteSignonState(longMap, 0, "mp_a_converted_map_name_of_33_ch", 33, "tdm", 3);
+	{
+		CSecBitReader reader = longMap.Reader();
+		Check(Sec_CheckSignonState(reader) != nullptr, "signonstate: 33-character map refused");
+	}
+
+	CTestBitWriter negative;
+	negative.Bits(6, SEC_SIGNONSTATE_STATE_BITS).Bits(3, SEC_SIGNONSTATE_FIELD_BITS).Bits(12, SEC_SIGNONSTATE_FIELD_BITS)
+		.Bits(0, SEC_SIGNONSTATE_FIELD_BITS).Bits(0, SEC_SIGNONSTATE_FIELD_BITS).Bits(0xFFFFFFF0, SEC_SIGNONSTATE_FIELD_BITS);
+	{
+		CSecBitReader reader = negative.Reader();
+		Check(Sec_CheckSignonState(reader) != nullptr, "signonstate: negative game mode length refused");
+	}
+
+	CTestBitWriter truncated;
+	truncated.Bits(6, SEC_SIGNONSTATE_STATE_BITS).Bits(3, SEC_SIGNONSTATE_FIELD_BITS);
+	{
+		CSecBitReader reader = truncated.Reader();
+		Check(Sec_CheckSignonState(reader) == nullptr && reader.IsOverflowed(), "signonstate: truncated payload left to the engine");
+	}
+}
+
+//-----------------------------------------------------------------------------
 // Purpose: delta decoding helpers (row 11)
 //-----------------------------------------------------------------------------
 static void NetMsg_TestDelta()
@@ -359,5 +442,6 @@ void NetMsg_RunTests()
 	NetMsg_TestCreateStringTable();
 	NetMsg_TestStringTableUpdate();
 	NetMsg_TestPlaylists();
+	NetMsg_TestSignonState();
 	NetMsg_TestDelta();
 }
