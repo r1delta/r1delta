@@ -318,6 +318,70 @@ DECLARE_HOOK(VSecCmdKeyValues_CLC_CmdKeyValues__Process, "engine.dll + 0x205A00 
 
 DECLARE_HOOK(VSecCmdKeyValues_SVC_Menu__ReadFromBuffer, "engine.dll + 0x223010 : 48 89 54 24 10 48 89 4C 24 08 48 81 EC 08 01 00 00 48 C7 84 24 90 00 00", &SVC_Menu__ReadFromBuffer, static_cast<decltype(SVC_Menu__ReadFromBuffer)>(&SVC_Menu::ReadFromBuffer));
 
+static constexpr const char* SEC_GUARD_SIGNONSTATE = "signonstate_reader";
+
+static bool (*NET_SignonState__ReadFromBuffer)(NET_SignonState*, bf_read*);
+static bool (*NET_SignonState__Process)(NET_SignonState*);
+
+// The NET_SignonState whose reader just skipped it, and why; its Process
+// (next on the same thread) disconnects the sender.
+static thread_local const NET_SignonState* g_pRefusedSignonState = nullptr;
+static thread_local const char* g_pszRefusedSignonStateReason = nullptr;
+
+//-----------------------------------------------------------------------------
+// Purpose: NET_SignonState reader. A payload the stock reader would stop the
+//          game on (a map or game mode name above 32 characters, a negative
+//          block size) is skipped and refused in Process instead.
+// Output : the stock reader's result, true for a skipped payload, false when
+//          the payload runs past the message
+//-----------------------------------------------------------------------------
+bool NET_SignonState::ReadFromBuffer(NET_SignonState* const pMessage, bf_read* pBuffer)
+{
+	g_pRefusedSignonState = nullptr;
+
+	if (Sec_GuardDisabled(SEC_GUARD_SIGNONSTATE))
+		return NET_SignonState__ReadFromBuffer(pMessage, pBuffer);
+
+	CSecBitReader reader(*pBuffer);
+	const char* const pszReason = Sec_CheckSignonState(reader);
+	if (!pszReason)
+		return NET_SignonState__ReadFromBuffer(pMessage, pBuffer);
+
+	Sec_Refused(SEC_GUARD_SIGNONSTATE, "signon state refused: %s", pszReason);
+
+	if (reader.IsOverflowed() || !pBuffer->Seek(static_cast<int64>(reader.GetNumBitsRead())) || pBuffer->IsOverflowed())
+	{
+		pBuffer->SetOverflowFlag();
+		return false;
+	}
+
+	g_pRefusedSignonState = pMessage;
+	g_pszRefusedSignonStateReason = pszReason;
+	return true;
+}
+
+//-----------------------------------------------------------------------------
+// Purpose: a refused NET_SignonState: the peer is disconnected
+//-----------------------------------------------------------------------------
+bool NET_SignonState::Process(NET_SignonState* const pMessage)
+{
+	if (g_pRefusedSignonState != pMessage)
+		return NET_SignonState__Process(pMessage);
+
+	g_pRefusedSignonState = nullptr;
+
+	char szDisconnect[128];
+	snprintf(szDisconnect, sizeof(szDisconnect), "malformed signon state (%s)", g_pszRefusedSignonStateReason);
+	if (CNetChan* const pChannel = pMessage->GetNetChannel())
+		pChannel->AbortMessageProcessing(szDisconnect);
+	return false;
+}
+
+///////////////////////////////////////////////////////////////////////////////
+DECLARE_HOOK(VSecSignonState_NET_SignonState__ReadFromBuffer, "engine.dll + 0x211110 : 48 89 54 24 10 48 89 4C 24 08 48 81 EC 98 01 00 00 C7 44 24 38 08 00 00 00", &NET_SignonState__ReadFromBuffer, static_cast<decltype(NET_SignonState__ReadFromBuffer)>(&NET_SignonState::ReadFromBuffer));
+
+DECLARE_HOOK(VSecSignonState_NET_SignonState__Process, "engine.dll + 0x05BB20 : 48 8B D1 48 8B 49 18 48 8B 01 48 FF 60 18", &NET_SignonState__Process, static_cast<decltype(NET_SignonState__Process)>(&NET_SignonState::Process));
+
 static constexpr const char* SEC_GUARD_PLAYLISTS_READER = "playlists_reader";
 // SVC_Playlists header: compressed flag, compressed size, uncompressed size.
 constexpr int PLAYLISTS_FLAG_BITS = 1;

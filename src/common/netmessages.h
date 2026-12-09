@@ -181,6 +181,10 @@ class NET_SignonState : public CNetMessage
 	NET_SignonState( int state, int spawncount ) { m_nSignonState = state; m_nSpawnCount = spawncount; };
 
 public:
+	static bool ReadFromBuffer(NET_SignonState *pMessage, bf_read *pBuffer);
+	static bool Process(NET_SignonState *pMessage);
+
+public:
 	int			m_nSignonState;			// See SIGNONSTATE_ defines
 	int			m_nSpawnCount;			// server spawn count (session number)
 };

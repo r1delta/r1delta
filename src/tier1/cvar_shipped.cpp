@@ -65,6 +65,20 @@ static void SvPortalPlayers_Changed(IConVar* pIConVar, const char* /*pOldValue*/
 }
 
 //-----------------------------------------------------------------------------
+// Purpose: change callback of 'physics_pp_broadphase': the engine's command
+//          buffer sets it to 1 when the main loop starts, after registration
+//          (no plain cfg names it; likely the encrypted CPU level config), so
+//          the serial path is kept here
+//-----------------------------------------------------------------------------
+static void PhysicsPPBroadphase_Changed(IConVar* pIConVar, const char* /*pOldValue*/, float /*flOldValue*/, ChangeUserData_t /*pUserData*/)
+{
+	ConVar* const pConVar = static_cast<ConVar*>(pIConVar);
+
+	if (pConVar->GetInt() != 0)
+		pConVar->SetValue(0);
+}
+
+//-----------------------------------------------------------------------------
 // Purpose: true for the commands the SDK itself registers, which keep the
 //          flags they were declared with
 //-----------------------------------------------------------------------------
@@ -105,6 +119,22 @@ void ConVar_AdjustShipped(ConCommandBase* const pCommandBase)
 	// server force SMB/UNC file opens (IP + NTLM leak). Default upload/download off.
 	if (!pCommandBase->IsCommand() &&
 		(!strcmp(pszName, "cl_allowupload") || !strcmp(pszName, "sv_allowupload") || !strcmp(pszName, "sv_allowdownload")))
+	{
+		ConVar* const pConVar = static_cast<ConVar*>(pCommandBase);
+		pConVar->SetDefault("0");
+		pConVar->SetValue(0);
+	}
+
+	// vphysics.dll's parallel broadphase (physics_pp_broadphase 1, the shipped
+	// default; +0xBA410 hands each simulation island to a worker, +0xBA180)
+	// updates the object pairs of objects in different islands from several
+	// threads. A pair keeps its slot in both objects' pair lists in two 16-bit
+	// indexes it picks by value (+0x9DA40 add, +0x9D950 remove), and each list
+	// has its own lock, so two workers can rewrite the same pair's indexes at
+	// once; a later remove then stops the game with "vphysics error. cannot
+	// find elem on IVP_U_FVector". The serial path runs the same updates on
+	// one thread; ConVar_AdjustShippedRegistered keeps it selected.
+	if (!pCommandBase->IsCommand() && !strcmp(pszName, "physics_pp_broadphase"))
 	{
 		ConVar* const pConVar = static_cast<ConVar*>(pCommandBase);
 		pConVar->SetDefault("0");
@@ -179,5 +209,13 @@ void ConVar_AdjustShippedRegistered(ConCommandBase* const pCommandBase)
 		{
 			pConVar->InstallChangeCallback(&SvPortalPlayers_Changed, nullptr, false);
 		}
+	}
+
+	if (pszName && !strcmp(pszName, "physics_pp_broadphase"))
+	{
+		ConVar* const pConVar = static_cast<ConVar*>(pCommandBase);
+
+		if (!pConVar->HasChangeCallback(&PhysicsPPBroadphase_Changed, nullptr))
+			pConVar->InstallChangeCallback(&PhysicsPPBroadphase_Changed, nullptr, false);
 	}
 }

@@ -84,6 +84,103 @@ int64 CMaterialSystem::OnLevelShutdown(CMaterialSystem* thisptr)
 // Source OnLevelShutdown: primary material-system slot 89.
 DECLARE_HOOK(VGraphicsFlightRecorder_CMaterialSystem__CallLevelShutdownCallbacks_Hook, "materialsystem_dx11.dll + 0x99870 : 48 89 74 24 10 57 48 83 EC 20 48 63 B9 68 09 00 00 48 8B F1", &CMaterialSystem__OnLevelShutdown, static_cast<int64 (*)(CMaterialSystem*)>(&CMaterialSystem::OnLevelShutdown), [] { return !IsDedicated(); });
 
+// RegisterModelMaterials (+0x9D290) keeps a copy of each model instance's
+// material list in a std::map<uint64, { IMaterial**, int }> at
+// CMaterialSystem+0x18; UnregisterModelMaterials (+0x9D2E0) frees it. The
+// lists hold no references: a material deleted while its list is still
+// registered stays in it. RecomputeAllStateSnapshots (+0x9CFE0) walks the
+// lists with a dynamic_cast to IMaterialInternal, which throws
+// std::__non_rtti_object ("Access violation - no RTTI data!") on a deleted
+// one and stops the game. R1Delta's shader packs reload the materials at
+// level boundaries (ReloadMaterials, whose restore callbacks recompute the
+// snapshots), right where such lists are left behind.
+constexpr ptrdiff_t MATERIALSYSTEM_MODEL_MATERIALS_OFFSET = 0x18;
+
+struct ModelMaterialsNode_t
+{
+	ModelMaterialsNode_t* m_pLeft;
+	ModelMaterialsNode_t* m_pParent;
+	ModelMaterialsNode_t* m_pRight;
+	char m_nColor;
+	bool m_bIsNil;
+	uint64 m_nModelKey;
+	IMaterial** m_ppMaterials;
+	int m_nCount;
+};
+static_assert(offsetof(ModelMaterialsNode_t, m_bIsNil) == 0x19);
+static_assert(offsetof(ModelMaterialsNode_t, m_nModelKey) == 0x20);
+static_assert(offsetof(ModelMaterialsNode_t, m_ppMaterials) == 0x28);
+static_assert(offsetof(ModelMaterialsNode_t, m_nCount) == 0x30);
+
+//-----------------------------------------------------------------------------
+// Purpose: clears the registered model material entries that are no longer
+//          materials of the material dictionary; the snapshot pass skips
+//          null entries
+// Output : number of entries cleared
+//-----------------------------------------------------------------------------
+static int MaterialSystem_ClearDeletedModelMaterials(CMaterialSystem* const thisptr)
+{
+	const IMaterialSystem* const pMaterials = thisptr;
+	std::vector<const IMaterial*> liveMaterials;
+	for (MaterialHandle_t h = pMaterials->FirstMaterial(); h != pMaterials->InvalidMaterial(); h = pMaterials->NextMaterial(h))
+		liveMaterials.push_back(pMaterials->GetMaterial(h));
+	std::sort(liveMaterials.begin(), liveMaterials.end());
+
+	const ModelMaterialsNode_t* const pHead = *reinterpret_cast<ModelMaterialsNode_t* const*>(
+		reinterpret_cast<const uint8*>(thisptr) + MATERIALSYSTEM_MODEL_MATERIALS_OFFSET);
+
+	int nCleared = 0;
+	// In-order walk of the tree (the head is the nil sentinel; its left is the first node).
+	for (const ModelMaterialsNode_t* pNode = pHead->m_pLeft; pNode != pHead;)
+	{
+		for (int i = 0; i < pNode->m_nCount; i++)
+		{
+			IMaterial*& pMaterial = pNode->m_ppMaterials[i];
+			if (pMaterial && !std::binary_search(liveMaterials.begin(), liveMaterials.end(), pMaterial))
+			{
+				pMaterial = nullptr;
+				nCleared++;
+			}
+		}
+
+		if (!pNode->m_pRight->m_bIsNil)
+		{
+			pNode = pNode->m_pRight;
+			while (!pNode->m_pLeft->m_bIsNil)
+				pNode = pNode->m_pLeft;
+		}
+		else
+		{
+			const ModelMaterialsNode_t* pParent = pNode->m_pParent;
+			while (!pParent->m_bIsNil && pNode == pParent->m_pRight)
+			{
+				pNode = pParent;
+				pParent = pNode->m_pParent;
+			}
+			pNode = pParent;
+		}
+	}
+
+	return nCleared;
+}
+
+DECLARE_HOOK(CMaterialSystem_RecomputeAllStateSnapshots, "materialsystem_dx11.dll + 0x9CFE0 : 40 55 56 57 41 56 41 57 48 83 EC 40 48 C7 44 24 30 FE FF FF FF",
+	[](auto& hook, CMaterialSystem* thisptr) -> void
+{
+	// Taken by the native pass too, after it queues its render thread work;
+	// released before it so that work never waits on this thread.
+	IMaterialSystem* const pMaterials = thisptr;
+	_RTL_CRITICAL_SECTION* const pReloadMutex = *pMaterials->GetMaterialReloadMutex();
+	EnterCriticalSection(pReloadMutex);
+	const int nCleared = MaterialSystem_ClearDeletedModelMaterials(thisptr);
+	LeaveCriticalSection(pReloadMutex);
+
+	if (nCleared > 0)
+		Warning(eDLL_T::MS, "RecomputeAllStateSnapshots: skipped %d deleted materials of registered model material lists\n", nCleared);
+
+	hook.Original(thisptr);
+}, [] { return !IsDedicated(); });
+
 // The ring is 32 MiB allocated by +0xBE9C0 (base and size at +0x1CCBC0).
 // Allocations (+0xBF040, +0xBF090, +0xBF0D0) advance a 32-bit write counter
 // (+0x3A28F0) and wrap with the mask 0x1FFFFFF; nothing stops the writer from
