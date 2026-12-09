@@ -6,6 +6,7 @@
 #include "core/stdafx.h"
 #include "core/init.h"
 #include "tier1/convar.h"
+#include "engine/host.h"
 #include "game/server/util_server.h"
 #include "game/shared/parity_common.h"
 #include "game/shared/script_sync_parity.h"
@@ -308,10 +309,19 @@ void ScriptSyncParity_PublishServer(const ScriptSyncText_t& text)
 	s_bServerPublished = true;
 }
 
+//-----------------------------------------------------------------------------
+// Purpose: the client VM's lists, from its ScriptSyncPublish native. The
+//          verdict waits for ScriptSync_Frame: its disconnect shuts this VM
+//          down, and the VM crashes returning from the native.
+//-----------------------------------------------------------------------------
 void ScriptSyncParity_PublishClient(const ScriptSyncText_t& text)
 {
 	s_SyncClient.m_Local = ScriptSync_SplitLists(text);
 	s_SyncClient.m_bLocalReady = true;
+}
+
+static void ScriptSync_Frame(double /*flRealTime*/)
+{
 	ScriptSync_TryVerdict();
 }
 
@@ -369,6 +379,7 @@ void ScriptSyncParity_RegisterClient()
 		"Server reply in the R1Delta script-sync parity check", FCVAR_SERVER_CAN_EXECUTE);
 	new ConCommand(SCRIPTSYNC_RETAIL_MISMATCH_COMMAND, ScriptSync_RetailMismatch_f,
 		"client.dll remote-function checksum mismatch (replaces retail's retry)", FCVAR_CLIENTCMD_CAN_EXECUTE);
+	Host_AddFrameCallback(&ScriptSync_Frame);
 }
 
 ON_DLL_LOAD("client.dll", VScriptSyncParity, [](CModule&)

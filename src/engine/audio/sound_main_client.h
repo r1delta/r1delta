@@ -341,6 +341,12 @@ inline void(*v_S_Shutdown)(void);
 // reads the cache file and reloads scripts/game_sounds_manifest.txt.
 inline void(*v_S_LoadSoundCache)(void);
 
+class CThreadMutex;
+// The sound system's mutex. S_Init, S_Shutdown, voice playback and the stream
+// worker (engine.dll+0x4EF50, which starts the stream reads into the stream
+// buffer) hold it; S_LoadSoundCache does not.
+inline CThreadMutex* g_pSoundMutex;
+
 
 inline const int* g_pnSoundCacheMode;
 inline const char* const* g_ppszSoundCacheFile;  // "sound/ogg.acache"

@@ -14,7 +14,8 @@
 //    marker), the server sends it its lists ('r1d_scriptsync begin|names|end').
 // 3. Client: once both sides are known it compares them, names what differs
 //    and, when the server enforces it ('delta_scriptsync_check 1'),
-//    disconnects with the names in the reason.
+//    disconnects with the names in the reason. When the client VM's lists
+//    complete the pair, this waits for the next host frame, outside the VM.
 //
 //=============================================================================//
 #ifndef SCRIPT_SYNC_PARITY_H
@@ -35,7 +36,7 @@ using ScriptSyncText_t = std::array<const char*, SCRIPTSYNC_CATEGORY_COUNT>;
 constexpr char SCRIPTSYNC_COMMAND[] = "r1d_scriptsync";
 constexpr char SCRIPTSYNC_RETAIL_MISMATCH_COMMAND[] = "r1drm";
 
-// Client: registers r1d_scriptsync and r1drm.
+// Client: registers r1d_scriptsync, r1drm and the verdict's frame callback.
 void ScriptSyncParity_RegisterClient();
 // Client: a new signon started (its NET_SetConVar is being written).
 void ScriptSyncParity_ClientSignon();
