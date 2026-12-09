@@ -5,6 +5,7 @@
 //=============================================================================//
 #include "core/stdafx.h"
 #include "vscript/vscript.h"
+#include "game/client/c_baseplayer.h"
 #include "game/client/damagenumbers.h"
 #include "game/client/vscript_ui.h"
 #include "game/shared/ffa_targeting.h"
@@ -81,11 +82,6 @@ static void FfaTargeting_RegisterClientFunctions(CSquirrelVM* const s)
 }
 
 constexpr const char* CLIENT_PLAYER_SCRIPT_CLASS = "C_BasePlayer";
-
-// C_BasePlayer fields behind the RecvProps of DT_BasePlayer (RecvTable setup
-// at client.dll 0x101200) that carry them.
-constexpr ptrdiff_t CLIENT_PLAYER_RANK_OFFSET = 0x2EC4;            // "m_iBonusProgress"
-constexpr ptrdiff_t CLIENT_PLAYER_BURN_CARD_INDEX_OFFSET = 0x2D24; // "m_ladderSurfaceProps"
 
 static SQInteger Client_ReadPlayerInt(HSQUIRRELVM v, const ptrdiff_t nOffset)
 {
