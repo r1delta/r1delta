@@ -187,6 +187,7 @@ void CBasePlayer::SetGeneration(int nGen)
 
 void CBasePlayer::SetIsPlayingRanked(bool bRanked)
 {
+	UTIL_NetworkStateChanged(this);
 	PlayerField<bool>(this, PLAYER_RANKED_OFFSET) = bRanked;
 }
 

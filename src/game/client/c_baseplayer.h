@@ -167,6 +167,13 @@ protected:
 	~C_BasePlayer() override;
 };
 
+// C_BasePlayer fields behind the RecvProps of DT_BasePlayer (RecvTable setup
+// at client.dll 0x101200) that carry them.
+constexpr ptrdiff_t CLIENT_PLAYER_RANK_OFFSET = 0x2EC4;            // "m_iBonusProgress", the rank SetRank sets
+constexpr ptrdiff_t CLIENT_PLAYER_BURN_CARD_INDEX_OFFSET = 0x2D24; // "m_ladderSurfaceProps"
+constexpr ptrdiff_t CLIENT_PLAYER_GENERATION_OFFSET = 0x3654;      // "m_generation", int
+constexpr ptrdiff_t CLIENT_PLAYER_PLAYING_RANKED_OFFSET = 0x365C;  // "m_isPlayingRanked", bool
+
 
 //-----------------------------------------------------------------------------
 // Inline methods
