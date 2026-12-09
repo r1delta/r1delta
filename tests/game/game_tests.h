@@ -9,6 +9,7 @@ int DynamicWeapons_RunManifestTests(); // returns its own failure count
 int Movement_RunTests(); // Check() counts its failures
 void TitanInsignia_RunTests(); // Check() counts its failures
 void PhysicsCollisionScale_RunTests(); // Check() counts its failures
+void PhysicsMindist_RunTests(); // Check() counts its failures
 void PointContentsCache_RunTests(); // Check() counts its failures
 void VoicePtt_RunTests(); // Check() counts its failures
 int VehicleSoundState_RunTests(); // returns its own failure count
