@@ -43,6 +43,8 @@ ConVar r1d_border_oob_time("r1d_border_oob_time", "5.0", FCVAR_REPLICATED,
 	"Seconds before a player outside the world border is killed by TF1's native out-of-bounds timer (0 = disabled).");
 ConVar r1d_border_color("r1d_border_color", "0 200 255", FCVAR_REPLICATED,
 	"Base RGB color of the holographic world border grid (0-255 each; shifts amber/red on close proximity).");
+ConVar r1d_border_material("r1d_border_material", "r1d/worldborder_grid", FCVAR_REPLICATED,
+	"Material of the holographic world border wall (vertex color and alpha, one tile every 192 units); a client without it draws r1d/worldborder_grid.");
 
 ConVar r1d_border_shrink_seq("r1d_border_shrink_seq", "0", FCVAR_NONE,
 	"Internal sequence counter bumped by fnf_ring_shrink to trigger or cancel live ring shrink in sv_r1delta_worldborder.nut.");

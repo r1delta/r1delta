@@ -32,7 +32,8 @@ constexpr ptrdiff_t WB_VIEWSETUP_PROJ_MATRIX_OFFSET = 0x80;
 constexpr uint64 WB_VERTEX_FORMAT = 0x20405ULL;
 constexpr uint32 WB_VERTEX_STRIDE = 0x18u;
 
-static constexpr const char WB_MATERIAL_NAME[] = "r1d/worldborder_grid";
+// Drawn when r1d_border_material names a material this client does not have.
+static constexpr const char WB_DEFAULT_MATERIAL_NAME[] = "r1d/worldborder_grid";
 
 // World units per single grid texture repeat.
 constexpr float WB_GRID_TILE_UNITS = 192.0f;
@@ -61,6 +62,8 @@ namespace
 
 static IMaterialInternal* s_pBorderMaterial = nullptr;
 static bool s_bBorderMaterialAttempted = false;
+// The r1d_border_material value s_pBorderMaterial was resolved for.
+static char s_szBorderMaterialName[128] = "";
 static std::vector<BorderVertex_t> s_vecVerts;
 
 // Diagnostic counters for r1d_border_status.
@@ -107,10 +110,49 @@ static bool WorldBorder_CameraPosFromViewMatrix(const float* const m, float& out
 }
 
 //-----------------------------------------------------------------------------
-// Purpose: resolves and finishes materials/r1d/worldborder_grid.vmt on main thread
+// Purpose: finds a wall material by name; null when missing or the error material
+//-----------------------------------------------------------------------------
+static IMaterialInternal* WorldBorder_FindMaterial(IMaterialSystem* const pMaterials, const char* const pszName)
+{
+	IMaterialInternal* const pMat = static_cast<IMaterialInternal*>(pMaterials->FindMaterial(
+		pszName, nullptr, WB_FIND_MATERIAL_CONTEXT, false, nullptr));
+
+	if (!pMat)
+	{
+		Warning(eDLL_T::CLIENT, "WorldBorder: FindMaterial('%s') returned null\n", pszName);
+		return nullptr;
+	}
+
+	const char* const pszActual = pMat->GetName();
+	strncpy_s(s_szLastMatName, pszActual ? pszActual : "<null>", _TRUNCATE);
+	s_bLastMatError = pMat->IsErrorMaterial();
+
+	if (s_bLastMatError)
+	{
+		Warning(eDLL_T::CLIENT, "WorldBorder: material '%s' resolved to error material ('%s')\n",
+			pszName, s_szLastMatName);
+		return nullptr;
+	}
+
+	return pMat;
+}
+
+//-----------------------------------------------------------------------------
+// Purpose: resolves and finishes the r1d_border_material wall material on main thread
 //-----------------------------------------------------------------------------
 static IMaterialInternal* WorldBorder_GetMaterial(IMaterialSystem* const pMaterials)
 {
+	const char* const pszWanted = r1d_border_material.GetString();
+	if (strcmp(pszWanted, s_szBorderMaterialName) != 0)
+	{
+		if (s_pBorderMaterial)
+			s_pBorderMaterial->ArtificialRelease();
+
+		s_pBorderMaterial = nullptr;
+		s_bBorderMaterialAttempted = false;
+		strncpy_s(s_szBorderMaterialName, pszWanted, _TRUNCATE);
+	}
+
 	if (s_pBorderMaterial)
 	{
 		if (s_pBorderMaterial->IsPrecached())
@@ -124,25 +166,12 @@ static IMaterialInternal* WorldBorder_GetMaterial(IMaterialSystem* const pMateri
 		return nullptr;
 
 	s_bBorderMaterialAttempted = true;
-	IMaterialInternal* const pMat = static_cast<IMaterialInternal*>(pMaterials->FindMaterial(
-		WB_MATERIAL_NAME, nullptr, WB_FIND_MATERIAL_CONTEXT, false, nullptr));
+	IMaterialInternal* pMat = WorldBorder_FindMaterial(pMaterials, s_szBorderMaterialName);
+	if (!pMat && strcmp(s_szBorderMaterialName, WB_DEFAULT_MATERIAL_NAME) != 0)
+		pMat = WorldBorder_FindMaterial(pMaterials, WB_DEFAULT_MATERIAL_NAME);
 
 	if (!pMat)
-	{
-		Warning(eDLL_T::CLIENT, "WorldBorder: FindMaterial('%s') returned null\n", WB_MATERIAL_NAME);
 		return nullptr;
-	}
-
-	const char* const pszActual = pMat->GetName();
-	strncpy_s(s_szLastMatName, pszActual ? pszActual : "<null>", _TRUNCATE);
-	s_bLastMatError = pMat->IsErrorMaterial();
-
-	if (s_bLastMatError)
-	{
-		Warning(eDLL_T::CLIENT, "WorldBorder: material '%s' resolved to error material ('%s')\n",
-			WB_MATERIAL_NAME, s_szLastMatName);
-		return nullptr;
-	}
 
 	pMat->ArtificialAddRef();
 	pMat->Precache();
@@ -499,4 +528,5 @@ ON_DLL_UNLOAD_CLIENT("client.dll", WorldBorderRenderCleanup, [](CModule&)
 {
 	s_pBorderMaterial = nullptr;
 	s_bBorderMaterialAttempted = false;
+	s_szBorderMaterialName[0] = '\0';
 });

@@ -30,6 +30,7 @@ extern ConVar r1d_border_vis_dist;
 extern ConVar r1d_border_pushback;
 extern ConVar r1d_border_oob_time;
 extern ConVar r1d_border_color;
+extern ConVar r1d_border_material;
 
 // Server-side ring shrink request convars (consumed by sv_r1delta_worldborder.nut).
 extern ConVar r1d_border_shrink_seq;
