@@ -10,6 +10,7 @@
 #include "game/client/viewrender.h"
 #include "materialsystem/imaterialsystem.h"
 #include "materialsystem/imaterialinternal.h"
+#include "materialsystem/worldborder_glow.h"
 #include "game/shared/worldborder.h"
 #include "tier1/cmd.h"
 
@@ -32,7 +33,8 @@ constexpr ptrdiff_t WB_VIEWSETUP_PROJ_MATRIX_OFFSET = 0x80;
 constexpr uint64 WB_VERTEX_FORMAT = 0x20405ULL;
 constexpr uint32 WB_VERTEX_STRIDE = 0x18u;
 
-static constexpr const char WB_MATERIAL_NAME[] = "r1d/worldborder_grid";
+// Drawn when r1d_border_material names a material this client does not have.
+static constexpr const char WB_DEFAULT_MATERIAL_NAME[] = "r1d/worldborder_grid";
 
 // World units per single grid texture repeat.
 constexpr float WB_GRID_TILE_UNITS = 192.0f;
@@ -44,6 +46,14 @@ constexpr int WB_RING_SEGMENTS = 96;
 constexpr float WB_WARN_PROXIMITY = 700.0f;
 // Maximum vertices per single dynamic mesh batch (600 * 24 = 14.4 KiB, well under dynamic VB ring size).
 constexpr size_t WB_MAX_VERTS_PER_BATCH = 600;
+// A ring that moves or resizes by more than this in one step is a new ring: it is drawn where it is at once.
+constexpr float WB_RING_SMOOTH_MAX_STEP = 2000.0f;
+// Seconds a step of a moving ring takes: between changes of its convars this long apart. Changes closer together
+// are one step (its convars need not arrive in one frame); after a longer pause the ring moves at the shortest.
+constexpr double WB_RING_SMOOTH_MIN_STEP_TIME = 0.03;
+constexpr double WB_RING_SMOOTH_MAX_STEP_TIME = 0.5;
+// The drawn ring takes this much longer than a step took, so that it is still moving when the next step is late.
+constexpr double WB_RING_SMOOTH_SLACK = 1.25;
 
 
 namespace
@@ -56,11 +66,34 @@ namespace
 		float u, v;
 	};
 	static_assert(sizeof(BorderVertex_t) == WB_VERTEX_STRIDE, "BorderVertex_t stride");
+	static_assert(sizeof(BorderVertex_t) == WORLDBORDER_GLOW_VERTEX_STRIDE, "the glow pass draws the wall's vertices");
 
 }
 
+static ConVar r1d_border_glow("r1d_border_glow", "1", FCVAR_CLIENTDLL | FCVAR_ARCHIVE_PLAYERPROFILE,
+	"1 = the world border wall glows where it meets the ground and other geometry, on servers that set r1d_border_glow_width; 0 = never.");
+
+// The ring as it is drawn (center X, center Y, radius): on its way from where it was drawn when the convars last
+// changed to where they put it.
+struct WorldBorderRingMotion_t
+{
+	bool m_bValid = false;
+	float m_From[3] = {};
+	float m_To[3] = {};
+	double m_flStartTime = 0.0;
+	double m_flStepTime = 0.0;
+};
+
+static WorldBorderRingMotion_t s_RingMotion;
+// For r1d_border_status: the ring as last drawn, the steps of its convars and the views it was drawn in a new place.
+static float s_RingShown[3] = {};
+static std::atomic<uint64> s_nRingSteps{ 0 };
+static std::atomic<uint64> s_nRingMovedViews{ 0 };
+
 static IMaterialInternal* s_pBorderMaterial = nullptr;
 static bool s_bBorderMaterialAttempted = false;
+// The r1d_border_material value s_pBorderMaterial was resolved for.
+static char s_szBorderMaterialName[128] = "";
 static std::vector<BorderVertex_t> s_vecVerts;
 
 // Diagnostic counters for r1d_border_status.
@@ -107,10 +140,49 @@ static bool WorldBorder_CameraPosFromViewMatrix(const float* const m, float& out
 }
 
 //-----------------------------------------------------------------------------
-// Purpose: resolves and finishes materials/r1d/worldborder_grid.vmt on main thread
+// Purpose: finds a wall material by name; null when missing or the error material
+//-----------------------------------------------------------------------------
+static IMaterialInternal* WorldBorder_FindMaterial(IMaterialSystem* const pMaterials, const char* const pszName)
+{
+	IMaterialInternal* const pMat = static_cast<IMaterialInternal*>(pMaterials->FindMaterial(
+		pszName, nullptr, WB_FIND_MATERIAL_CONTEXT, false, nullptr));
+
+	if (!pMat)
+	{
+		Warning(eDLL_T::CLIENT, "WorldBorder: FindMaterial('%s') returned null\n", pszName);
+		return nullptr;
+	}
+
+	const char* const pszActual = pMat->GetName();
+	strncpy_s(s_szLastMatName, pszActual ? pszActual : "<null>", _TRUNCATE);
+	s_bLastMatError = pMat->IsErrorMaterial();
+
+	if (s_bLastMatError)
+	{
+		Warning(eDLL_T::CLIENT, "WorldBorder: material '%s' resolved to error material ('%s')\n",
+			pszName, s_szLastMatName);
+		return nullptr;
+	}
+
+	return pMat;
+}
+
+//-----------------------------------------------------------------------------
+// Purpose: resolves and finishes the r1d_border_material wall material on main thread
 //-----------------------------------------------------------------------------
 static IMaterialInternal* WorldBorder_GetMaterial(IMaterialSystem* const pMaterials)
 {
+	const char* const pszWanted = r1d_border_material.GetString();
+	if (strcmp(pszWanted, s_szBorderMaterialName) != 0)
+	{
+		if (s_pBorderMaterial)
+			s_pBorderMaterial->ArtificialRelease();
+
+		s_pBorderMaterial = nullptr;
+		s_bBorderMaterialAttempted = false;
+		strncpy_s(s_szBorderMaterialName, pszWanted, _TRUNCATE);
+	}
+
 	if (s_pBorderMaterial)
 	{
 		if (s_pBorderMaterial->IsPrecached())
@@ -124,25 +196,12 @@ static IMaterialInternal* WorldBorder_GetMaterial(IMaterialSystem* const pMateri
 		return nullptr;
 
 	s_bBorderMaterialAttempted = true;
-	IMaterialInternal* const pMat = static_cast<IMaterialInternal*>(pMaterials->FindMaterial(
-		WB_MATERIAL_NAME, nullptr, WB_FIND_MATERIAL_CONTEXT, false, nullptr));
+	IMaterialInternal* pMat = WorldBorder_FindMaterial(pMaterials, s_szBorderMaterialName);
+	if (!pMat && strcmp(s_szBorderMaterialName, WB_DEFAULT_MATERIAL_NAME) != 0)
+		pMat = WorldBorder_FindMaterial(pMaterials, WB_DEFAULT_MATERIAL_NAME);
 
 	if (!pMat)
-	{
-		Warning(eDLL_T::CLIENT, "WorldBorder: FindMaterial('%s') returned null\n", WB_MATERIAL_NAME);
 		return nullptr;
-	}
-
-	const char* const pszActual = pMat->GetName();
-	strncpy_s(s_szLastMatName, pszActual ? pszActual : "<null>", _TRUNCATE);
-	s_bLastMatError = pMat->IsErrorMaterial();
-
-	if (s_bLastMatError)
-	{
-		Warning(eDLL_T::CLIENT, "WorldBorder: material '%s' resolved to error material ('%s')\n",
-			WB_MATERIAL_NAME, s_szLastMatName);
-		return nullptr;
-	}
 
 	pMat->ArtificialAddRef();
 	pMat->Precache();
@@ -150,6 +209,78 @@ static IMaterialInternal* WorldBorder_GetMaterial(IMaterialSystem* const pMateri
 	s_bLastMatFinished = s_pBorderMaterial->IsPrecached();
 
 	return s_bLastMatFinished ? s_pBorderMaterial : nullptr;
+}
+
+//-----------------------------------------------------------------------------
+// Purpose: a server moves a closing ring in steps, a few convar changes a
+//          second. The wall is drawn moving from step to step instead: it
+//          takes the time between the last two steps to get to the latest one.
+//-----------------------------------------------------------------------------
+static void WorldBorder_SmoothRing(WorldBorderConfig_t& cfg)
+{
+	WorldBorderRingMotion_t& motion = s_RingMotion;
+
+	if (!cfg.m_bActive || cfg.m_Shape != EWorldBorderShape::CYLINDER)
+	{
+		motion.m_bValid = false;
+		return;
+	}
+
+	const double flNow = Plat_FloatTime();
+	const float target[3] = { cfg.m_flCenterX, cfg.m_flCenterY, cfg.m_flRadius };
+
+	float shown[3];
+	bool bChanged = false;
+	bool bJumped = !motion.m_bValid;
+
+	for (int i = 0; i < 3; ++i)
+	{
+		const float flFrac = (motion.m_bValid && motion.m_flStepTime > 0.0)
+			? static_cast<float>(std::clamp((flNow - motion.m_flStartTime) / motion.m_flStepTime, 0.0, 1.0))
+			: 1.0f;
+
+		shown[i] = motion.m_From[i] + (motion.m_To[i] - motion.m_From[i]) * flFrac;
+		bChanged = bChanged || target[i] != motion.m_To[i];
+		bJumped = bJumped || std::fabs(target[i] - motion.m_To[i]) > WB_RING_SMOOTH_MAX_STEP;
+	}
+
+	if (bJumped)
+	{
+		motion.m_bValid = true;
+		motion.m_flStepTime = 0.0;
+		motion.m_flStartTime = flNow;
+		memcpy(motion.m_From, target, sizeof(target));
+		memcpy(motion.m_To, target, sizeof(target));
+		return;
+	}
+
+	if (bChanged)
+	{
+		const double flSinceStep = flNow - motion.m_flStartTime;
+
+		// The rest of a step whose convars come in over more than one frame.
+		if (flSinceStep >= WB_RING_SMOOTH_MIN_STEP_TIME)
+		{
+			motion.m_flStepTime = flSinceStep > WB_RING_SMOOTH_MAX_STEP_TIME
+				? WB_RING_SMOOTH_MIN_STEP_TIME
+				: flSinceStep * WB_RING_SMOOTH_SLACK;
+			motion.m_flStartTime = flNow;
+			memcpy(motion.m_From, shown, sizeof(shown));
+			s_nRingSteps.fetch_add(1, std::memory_order_relaxed);
+		}
+
+		memcpy(motion.m_To, target, sizeof(target));
+	}
+
+	if (memcmp(s_RingShown, shown, sizeof(shown)) != 0)
+	{
+		memcpy(s_RingShown, shown, sizeof(shown));
+		s_nRingMovedViews.fetch_add(1, std::memory_order_relaxed);
+	}
+
+	cfg.m_flCenterX = shown[0];
+	cfg.m_flCenterY = shown[1];
+	cfg.m_flRadius = shown[2];
 }
 
 static void WorldBorder_PushQuad(std::vector<BorderVertex_t>& verts,
@@ -427,6 +558,43 @@ static void WorldBorder_SubmitVerts(IMaterialSystem* const pMaterials, IMaterial
 	pContext->Release();
 }
 
+//-----------------------------------------------------------------------------
+// Purpose: what the glow pass needs of this view: the transform to clip space
+//          and the view depth of a hardware depth value
+// Output : false when the projection is not a perspective one
+//-----------------------------------------------------------------------------
+static bool WorldBorder_BuildGlowFrame(const float* const pViewMatrix, const float* const pProjMatrix, WorldBorderGlowFrame_t& frame)
+{
+	// The matrices are row-major and multiply column vectors (the game's
+	// projection has rows 2 and 3 of (0, 0, -1, -near) and (0, 0, -1, 0)).
+	// clip.z = zScale * viewZ + zOffset and clip.w = wScale * viewZ, so that
+	// depth = clip.z / clip.w = zScale / wScale + zOffset / clip.w.
+	const float flZScale = pProjMatrix[10];
+	const float flZOffset = pProjMatrix[11];
+	const float flWScale = pProjMatrix[14];
+
+	if (pProjMatrix[15] != 0.0f || std::fabs(flWScale) < 1e-6f || std::fabs(flZOffset) < 1e-6f)
+		return false;
+
+	for (int nRow = 0; nRow < 4; ++nRow)
+	{
+		for (int nCol = 0; nCol < 4; ++nCol)
+		{
+			float flSum = 0.0f;
+			for (int k = 0; k < 4; ++k)
+				flSum += pProjMatrix[nRow * 4 + k] * pViewMatrix[k * 4 + nCol];
+
+			frame.m_ViewProj[nRow * 4 + nCol] = flSum;
+		}
+	}
+
+	frame.m_flDepthOffset = flZScale / flWScale;
+	frame.m_flDepthScale = flZOffset;
+	frame.m_flWidth = r1d_border_glow_width.GetFloat();
+	frame.m_flBrightness = r1d_border_glow_brightness.GetFloat();
+	return true;
+}
+
 static void (*CViewRender__ViewDrawScene)(CViewRender*, const RenderViewSetup*, void*, void*, bool, void*, void*);
 
 void CViewRender::ViewDrawScene(const RenderViewSetup* const pView, void* const pArg3, void* const pArg4,
@@ -442,7 +610,8 @@ void CViewRender::ViewDrawScene(const RenderViewSetup* const pView, void* const 
 	CModelLoader::GetLevelName(szMap, sizeof(szMap));
 	strncpy_s(s_szLastMap, szMap, _TRUNCATE);
 
-	const WorldBorderConfig_t cfg = WorldBorder_ReadConfig(szMap);
+	WorldBorderConfig_t cfg = WorldBorder_ReadConfig(szMap);
+	WorldBorder_SmoothRing(cfg);
 	s_bLastActive.store(cfg.m_bActive, std::memory_order_relaxed);
 	s_nLastShape.store(static_cast<int>(cfg.m_Shape), std::memory_order_relaxed);
 	if (!cfg.m_bActive)
@@ -469,6 +638,13 @@ void CViewRender::ViewDrawScene(const RenderViewSetup* const pView, void* const 
 	WorldBorder_BuildGeometry(cfg, flCamX, flCamY, flCamZ, flPulse, s_vecVerts);
 	s_nLastVerts.store(s_vecVerts.size(), std::memory_order_relaxed);
 	WorldBorder_SubmitVerts(pMaterials, pMaterial, pViewMatrix, pProjMatrix, s_vecVerts);
+
+	WorldBorderGlowFrame_t glowFrame;
+	if (!s_vecVerts.empty() && r1d_border_glow.GetBool() && r1d_border_glow_width.GetFloat() > 0.0f
+		&& WorldBorder_BuildGlowFrame(pViewMatrix, pProjMatrix, glowFrame))
+	{
+		WorldBorderGlow_Queue(glowFrame, s_vecVerts.data(), static_cast<uint32>(s_vecVerts.size()));
+	}
 }
 
 DECLARE_HOOK(CViewRender_ViewDrawScene,
@@ -490,6 +666,13 @@ static void WorldBorder_Status_f(const CCommand& /*args*/)
 		s_szLastMatName,
 		s_bLastMatError ? 1 : 0,
 		s_bLastMatFinished ? 1 : 0);
+
+	Msg(eDLL_T::CLIENT, "WorldBorder ring: drawn at (%.1f, %.1f) radius %.1f; %llu steps of its convars, drawn in a new place in %llu views\n",
+		s_RingShown[0], s_RingShown[1], s_RingShown[2],
+		static_cast<unsigned long long>(s_nRingSteps.load(std::memory_order_relaxed)),
+		static_cast<unsigned long long>(s_nRingMovedViews.load(std::memory_order_relaxed)));
+
+	WorldBorderGlow_PrintStatus();
 }
 
 static ConCommand r1d_border_status("r1d_border_status", WorldBorder_Status_f,
@@ -499,4 +682,5 @@ ON_DLL_UNLOAD_CLIENT("client.dll", WorldBorderRenderCleanup, [](CModule&)
 {
 	s_pBorderMaterial = nullptr;
 	s_bBorderMaterialAttempted = false;
+	s_szBorderMaterialName[0] = '\0';
 });

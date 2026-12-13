@@ -16,6 +16,7 @@
 #include "core/init.h"
 #include "mathlib/vmatrix.h"
 #include "materialsystem/hudwarp_render.h"
+#include "materialsystem/worldborder_glow.h"
 #include "materialsystem/cmatrendercontext.h"
 #include "materialsystem/shaderapidx11/shaderdevicedx11.h"
 
@@ -124,6 +125,9 @@ void CMatRenderContext::BeginPIXEvent(CMatRenderContext* pThis, unsigned long nC
 
 		return;
 	}
+
+	if (WorldBorderGlow_ExecuteMarker(nColor, pszName))
+		return;
 
 	s_pfnBeginPIXEvent(pThis, nColor, pszName);
 }
