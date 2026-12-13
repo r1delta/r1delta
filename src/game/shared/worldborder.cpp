@@ -45,6 +45,11 @@ ConVar r1d_border_color("r1d_border_color", "0 200 255", FCVAR_REPLICATED,
 	"Base RGB color of the holographic world border grid (0-255 each; shifts amber/red on close proximity).");
 ConVar r1d_border_material("r1d_border_material", "r1d/worldborder_grid", FCVAR_REPLICATED,
 	"Material of the holographic world border wall (vertex color and alpha, one tile every 192 units); a client without it draws r1d/worldborder_grid.");
+ConVar r1d_border_glow_width("r1d_border_glow_width", "0", FCVAR_REPLICATED,
+	"World units over which the world border wall glows where it meets the ground and other geometry (0 = no glow); clients turn it off with r1d_border_glow 0.",
+	true, 0.0f, false, 0.0f);
+ConVar r1d_border_glow_brightness("r1d_border_glow_brightness", "1", FCVAR_REPLICATED,
+	"Brightness of the world border wall's contact glow.", true, 0.0f, false, 0.0f);
 
 ConVar r1d_border_shrink_seq("r1d_border_shrink_seq", "0", FCVAR_NONE,
 	"Internal sequence counter bumped by fnf_ring_shrink to trigger or cancel live ring shrink in sv_r1delta_worldborder.nut.");
