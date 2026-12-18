@@ -26,6 +26,7 @@
 #include "security/guard.h"
 #include "game/shared/persistentdata_server.h"
 #include "game/shared/persistentdata_slots.h"
+#include "engine/sv_mute.h"
 #include "r1dversion.h"
 
 static constexpr size_t PLAYER_NAME_MIN_LENGTH = 2;
@@ -258,7 +259,8 @@ static bool SV_IsNameCharacterAllowed(const char c)
 //-----------------------------------------------------------------------------
 // Purpose: sanitizes a player name before the engine stores it: printable
 //          ASCII without command, script or markup characters, at most 32
-//          characters; shorter than 2 or empty after filtering is "unnamed"
+//          characters; shorter than 2 or empty after filtering is "unnamed".
+//          A muted player keeps the mute name (engine/sv_mute.h).
 //-----------------------------------------------------------------------------
 void CBaseClient::SetName(CBaseClient* const thisptr, const char* pszName)
 {
@@ -266,7 +268,7 @@ void CBaseClient::SetName(CBaseClient* const thisptr, const char* pszName)
 
 	if (nLength < PLAYER_NAME_MIN_LENGTH)
 	{
-		CBaseClient__SetName(thisptr, PLAYER_NAME_DEFAULT);
+		Mute_SetName(thisptr, PLAYER_NAME_DEFAULT);
 		return;
 	}
 
@@ -280,7 +282,7 @@ void CBaseClient::SetName(CBaseClient* const thisptr, const char* pszName)
 	}
 
 	szSanitized[nSanitized] = '\0';
-	CBaseClient__SetName(thisptr, nSanitized ? szSanitized : PLAYER_NAME_DEFAULT);
+	Mute_SetName(thisptr, nSanitized ? szSanitized : PLAYER_NAME_DEFAULT);
 }
 
 ///////////////////////////////////////////////////////////////////////////////

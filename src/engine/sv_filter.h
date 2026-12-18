@@ -16,12 +16,14 @@
 #pragma once
 #endif
 
+#include <string>
 #include "tier1/utlvector.h"
 #include "common/userid.h"
 #include "ipuserfilter.h"
 #include "tier1/netadr.h"
 
 struct ns_address;
+class IClient;
 
 void Filter_Init( void );
 void Filter_Shutdown( void );
@@ -135,6 +137,10 @@ bool BanList_IsAddressBanned(const netadr_t* pAddress);
 // Ban command arguments.
 class CCommand;
 
+// An all-digit argument of at most this many digits is a session userid
+// (banid) or a list slot (removeid); a longer one is a unique id.
+inline constexpr size_t BAN_SHORT_NUMBER_MAX_DIGITS = 7;
+
 // True for a non-empty string of decimal digits.
 bool BanList_IsDigits(const char* const pszText);
 
@@ -160,6 +166,19 @@ inline constexpr const char* BANLIST_LISTING_RULE = "---------------------------
 
 // Minutes until a timed ban ends ('m_flBanEndTime' of an entry), not below 0.
 float BanList_RemainingMinutes(const float flBanEndTime);
+
+// Writes '<mod>\cfg\<file>' through a temporary file and a replacing move, so
+// a reader never sees a partial file. Returns ERROR_SUCCESS or the Win32
+// error; 'svPath' receives the full path.
+unsigned long BanList_WriteCfgFileAtomic(const char* const pszFileName, const std::string& svContents, std::wstring& svPath);
+
+// UTF-8 form of a path for console output.
+std::string BanList_PathToUTF8(const std::wstring& svPath);
+
+// The connected client with this userid, or the connected human client with
+// this platform_user_id; null when there is none.
+IClient* SV_FindClientByUserID(const int nUserID);
+IClient* SV_FindClientByPlatformUserId(const uint64 nPlatformUserId);
 
 /* ==== SV_FILTER ======================================================================================================================================================= */
 // bool Filter_ShouldDiscard(const netadr_t* pAddress, uint32 nKeepCompare):

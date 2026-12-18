@@ -23,6 +23,7 @@
 #include "game/shared/movement/movement_runtime.h"
 #include "game/server/vehicle_engine_sounds.h"
 #include "game/server/vehicle_tuning.h"
+#include "engine/sv_mute.h"
 
 static void(*CServerGameDLL__LevelShutdownEntities)(CServerGameDLL*);
 
@@ -105,6 +106,9 @@ constexpr ptrdiff_t PLAYER_LAST_ACTIVE_TIME_OFFSET = 7508; // float, raised to c
 // CServerGameDLL::LevelInit (server_local.dll+0x144B60) sets it back to 0.
 static const char* const CHAT_GRAVETALK_CONVAR = "hudchat_dead_can_only_talk_to_other_dead";
 
+// What a muted player sees when it chats.
+static const char* const CHAT_MUTED_NOTICE = "You are muted on this server.";
+
 static ConVar delta_chat_dead_prefix("delta_chat_dead_prefix", "0", FCVAR_GAMEDLL,
 	"Mark chat from dead players with the [DEAD] prefix for every recipient, without "
 	"hudchat_dead_can_only_talk_to_other_dead (gravetalk) limiting who receives it");
@@ -154,6 +158,21 @@ static void Chat_SendFromDeadPlayer(CBaseEntity* const pSender, const int nClien
 //-----------------------------------------------------------------------------
 void CServerGameDLL::OnReceivedSayTextMessage(CServerGameDLL* const thisptr, int nClientIndex, char* pszText, bool bTeamChat)
 {
+	// A muted player's lines go to nobody (engine/sv_mute.h); the player is told.
+	if (Mute_IsPlayerMuted(nClientIndex))
+	{
+		CBaseEntity* const pSender = UTIL_GetEntityByIndex(nClientIndex);
+
+		if (pSender)
+		{
+			CRecipientFilter filter;
+			filter.AddRecipient(pSender);
+			Chat_SendMessage(filter, 0, CHAT_MUTED_NOTICE, false, false);
+		}
+
+		return;
+	}
+
 	string svText = pszText ? pszText : "";
 	Chat_RunScriptCallback(nClientIndex, svText, bTeamChat);
 

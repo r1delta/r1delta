@@ -346,10 +346,7 @@ static constexpr const char* BANLIST_IP_FILE = "banned_ip.cfg";
 static constexpr const char* BANLIST_FILE_HEADER = "sv_banlist_autosave 0\r\n";
 static constexpr const char* BANLIST_FILE_FOOTER = "sv_banlist_autosave 1\r\n";
 
-//-----------------------------------------------------------------------------
-// Purpose: UTF-8 form of a path for console output
-//-----------------------------------------------------------------------------
-static string BanList_PathToUTF8(const wstring& svPath)
+string BanList_PathToUTF8(const wstring& svPath)
 {
 	const int nLen = WideCharToMultiByte(CP_UTF8, 0, svPath.c_str(), static_cast<int>(svPath.size()), nullptr, 0, nullptr, nullptr);
 	string svOut(static_cast<size_t>(nLen), '\0');
@@ -358,12 +355,7 @@ static string BanList_PathToUTF8(const wstring& svPath)
 	return svOut;
 }
 
-//-----------------------------------------------------------------------------
-// Purpose: writes '<mod>\cfg\<file>' through a temporary file and a replacing
-//          move, so a reader never sees a partial file
-// Output : ERROR_SUCCESS or the Win32 error
-//-----------------------------------------------------------------------------
-static DWORD BanList_WriteFileAtomic(const char* const pszFileName, const string& svContents, wstring& svPath)
+unsigned long BanList_WriteCfgFileAtomic(const char* const pszFileName, const string& svContents, wstring& svPath)
 {
 	const wstring svCfgDir = Launcher_GetModDir() + L"\\" + BANLIST_CFG_DIR;
 
@@ -431,7 +423,7 @@ bool BanList_WriteUserFile(const bool bAnnounce)
 	svContents += BANLIST_FILE_FOOTER;
 
 	wstring svPath;
-	const DWORD nError = BanList_WriteFileAtomic(BANLIST_USER_FILE, svContents, svPath);
+	const DWORD nError = BanList_WriteCfgFileAtomic(BANLIST_USER_FILE, svContents, svPath);
 
 	if (nError != ERROR_SUCCESS)
 	{
@@ -471,7 +463,7 @@ bool BanList_WriteIPFile(const bool bAnnounce)
 	svContents += BANLIST_FILE_FOOTER;
 
 	wstring svPath;
-	const DWORD nError = BanList_WriteFileAtomic(BANLIST_IP_FILE, svContents, svPath);
+	const DWORD nError = BanList_WriteCfgFileAtomic(BANLIST_IP_FILE, svContents, svPath);
 
 	if (nError != ERROR_SUCCESS)
 	{
@@ -506,21 +498,13 @@ static constexpr int GAMEEVENTMANAGER_FIREEVENT_VFUNC = 7;     // bool (IGameEve
 static constexpr int GAMEEVENT_SETINT_VFUNC = 11;              // void (const char* pszKey, int nValue)
 static constexpr int GAMEEVENT_SETSTRING_VFUNC = 14;           // void (const char* pszKey, const char* pszValue)
 
-// An all-digit argument of at most this many digits is a session userid
-// (banid) or a list slot (removeid); a longer one is a unique id.
-static constexpr size_t BAN_SHORT_NUMBER_MAX_DIGITS = 7;
-
 static constexpr int BANID_MIN_ARGS = 3;
 static constexpr int BANID_MAX_ARGS = 4;
 
 // The engine's banid reason, and the one for a refused connection (the
 // engine's connection filter text).
 static constexpr const char* BAN_KICK_REASON = "Kicked and banned";
-//-----------------------------------------------------------------------------
-// Purpose: the connected client with this userid, or the connected human
-//          client with this platform_user_id
-//-----------------------------------------------------------------------------
-static IClient* SV_FindClientByUserID(const int nUserID)
+IClient* SV_FindClientByUserID(const int nUserID)
 {
 	for (int i = 0; i < SV_GetClientCount(); i++)
 	{
@@ -533,7 +517,7 @@ static IClient* SV_FindClientByUserID(const int nUserID)
 	return nullptr;
 }
 
-static IClient* SV_FindClientByPlatformUserId(const uint64 nPlatformUserId)
+IClient* SV_FindClientByPlatformUserId(const uint64 nPlatformUserId)
 {
 	for (int i = 0; i < SV_GetClientCount(); i++)
 	{

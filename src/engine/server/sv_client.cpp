@@ -20,6 +20,7 @@
 #include "engine/host.h"
 #include "engine/net_chan.h"
 #include "engine/sv_filter.h"
+#include "engine/sv_mute.h"
 #include "engine/baseserver.h"
 #include "engine/dt_send_eng.h"
 static constexpr const char* BAN_REFUSE_REASON = "Banned by server";
@@ -143,6 +144,11 @@ bool CGameClient::ProcessVoiceData(IClientMessageHandler* const pHandler, CLC_Vo
 		return false;
 
 	IClient* const pSender = CBaseClient::ClientFromMessageHandler(pHandler);
+
+	// A muted player's voice goes to nobody.
+	if (Mute_IsClientMuted(pSender))
+		return true;
+
 	if (GameClientVoice_ConVarInt("sv_alltalk") == 0)
 	{
 		const int nTeam = CGameClient::FromIClient(pSender)->GetTeamNumber();
@@ -344,6 +350,8 @@ int64 CGameClient::ReadPlatformUserId()
 
 	if (nPlatformUserId && BanList_IsPlatformUserBanned(nPlatformUserId))
 		s_BannedConnections.push_back({ pClient, pClient->GetUserID() });
+
+	Mute_OnPlatformUserIdRead(pClient);
 
 	return nResult;
 }
