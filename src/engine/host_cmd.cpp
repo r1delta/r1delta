@@ -73,10 +73,7 @@ static bool SV_KickClient(const char* const pszCommand, const KickTarget_t& targ
 	return true;
 }
 
-//-----------------------------------------------------------------------------
-// Purpose: copies 'pszText' without surrounding whitespace and quotes
-//-----------------------------------------------------------------------------
-static void SV_CopyTrimmed(const char* pszText, char* const pszOut, const size_t nOutSize)
+void SV_CopyTrimmed(const char* pszText, char* const pszOut, const size_t nOutSize)
 {
 	while (*pszText && isspace(static_cast<unsigned char>(*pszText)))
 		++pszText;
@@ -110,6 +107,47 @@ static bool SV_ContainsNoCase(const char* const pszText, const char* const pszPa
 	return nPartLen == 0;
 }
 
+IClient* SV_FindClientByNameArgument(const char* const pszCommand, const char* const pszName, const char* const pszIdCommand)
+{
+	std::vector<IClient*> vecMatches;
+
+	for (int i = 0; i < SV_GetClientCount(); i++)
+	{
+		IClient* const pClient = SV_GetClient(i);
+
+		if (!pClient->IsConnected())
+			continue;
+
+		const char* const pszClientName = pClient->GetClientName();
+
+		if (strcmp(pszClientName, pszName) == 0)
+			return pClient;
+
+		if (SV_ContainsNoCase(pszClientName, pszName))
+			vecMatches.push_back(pClient);
+	}
+
+	if (vecMatches.empty())
+	{
+		Msg(eDLL_T::ENGINE, "%s: player \"%s\" was not found.\n", pszCommand, pszName);
+		return nullptr;
+	}
+
+	if (vecMatches.size() == 1)
+		return vecMatches[0];
+
+	Msg(eDLL_T::ENGINE, "%s: %zu players match \"%s\":\n", pszCommand, vecMatches.size(), pszName);
+
+	for (IClient* const pClient : vecMatches)
+	{
+		Msg(eDLL_T::ENGINE, "  \"%s\" (userid %d, %s)\n",
+			pClient->GetClientName(), pClient->GetUserID(), pClient->GetNetworkIDString());
+	}
+
+	Msg(eDLL_T::ENGINE, "Use the full name, or %s <userid>.\n", pszIdCommand);
+	return nullptr;
+}
+
 //-----------------------------------------------------------------------------
 // Purpose: kick <name>
 //-----------------------------------------------------------------------------
@@ -132,48 +170,10 @@ DECLARE_HOOK(Host_Kick_f, "engine.dll + 0x187A70 : 4C 8B DC 41 56 48 83 EC 70 83
 		return;
 	}
 
-	std::vector<IClient*> vecMatches;
+	IClient* const pClient = SV_FindClientByNameArgument("kick", szName, "kickid");
 
-	for (int i = 0; i < SV_GetClientCount(); i++)
-	{
-		IClient* const pClient = SV_GetClient(i);
-
-		if (!pClient->IsConnected())
-			continue;
-
-		const char* const pszClientName = pClient->GetClientName();
-
-		if (strcmp(pszClientName, szName) == 0)
-		{
-			SV_KickClient("kick", SV_GetKickTarget(pClient), nullptr);
-			return;
-		}
-
-		if (SV_ContainsNoCase(pszClientName, szName))
-			vecMatches.push_back(pClient);
-	}
-
-	if (vecMatches.empty())
-	{
-		Msg(eDLL_T::ENGINE, "kick: player \"%s\" was not found.\n", szName);
-		return;
-	}
-
-	if (vecMatches.size() == 1)
-	{
-		SV_KickClient("kick", SV_GetKickTarget(vecMatches[0]), nullptr);
-		return;
-	}
-
-	Msg(eDLL_T::ENGINE, "kick: %zu players match \"%s\":\n", vecMatches.size(), szName);
-
-	for (IClient* const pClient : vecMatches)
-	{
-		Msg(eDLL_T::ENGINE, "  \"%s\" (userid %d, %s)\n",
-			pClient->GetClientName(), pClient->GetUserID(), pClient->GetNetworkIDString());
-	}
-
-	Msg(eDLL_T::ENGINE, "Use the full name, or kickid <userid>.\n");
+	if (pClient)
+		SV_KickClient("kick", SV_GetKickTarget(pClient), nullptr);
 });
 
 //-----------------------------------------------------------------------------

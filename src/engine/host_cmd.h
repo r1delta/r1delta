@@ -45,5 +45,16 @@ extern int  gHostSpawnCount;
 
 inline void(*v_Host_Client_PrintfStub)(const char* pszFormat, ...);
 
+class IClient;
+
+// Copies 'pszText' without surrounding whitespace and quotes.
+void SV_CopyTrimmed(const char* pszText, char* const pszOut, const size_t nOutSize);
+
+// The connected client a name argument names, the rule of 'kick': the exact
+// name, else the only name containing it (case-insensitive). Null when no
+// name or several names match; the reason and the matches are printed,
+// pointing at '<pszIdCommand> <userid>'.
+IClient* SV_FindClientByNameArgument(const char* pszCommand, const char* pszName, const char* pszIdCommand);
+
 #endif // LAUNCHERONLY
 #endif // HOST_CMD_H

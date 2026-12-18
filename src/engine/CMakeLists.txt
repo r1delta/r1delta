@@ -52,6 +52,8 @@ add_sources( SOURCE_GROUP "Engine"
     "zone.h"
     "sv_filter.cpp"
     "sv_filter.h"
+    "sv_mute.cpp"
+    "sv_mute.h"
     "sv_ipratelimit.cpp"
     "sv_ipratelimit.h"
 )
