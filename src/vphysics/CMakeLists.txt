@@ -26,4 +26,8 @@ add_sources( SOURCE_GROUP "Mindists"
     "physics_mindist_logic.h"
 )
 
+add_sources( SOURCE_GROUP "Parallel physics"
+    "physics_parallel.cpp"
+)
+
 end_sources()
