@@ -7,6 +7,7 @@
 #include "core/init.h"
 #include "core/logger.h"
 #include "tier0/icommandline.h"
+#include "tier0/mimalloc_redirect.h"
 #include "tier0/crashhandler.h"
 #include "windows/system.h"
 #include "windows/background_mode.h"
@@ -57,6 +58,7 @@ void SDK_Init(const bool bDedicated)
 
 	Logger_Init(Launcher_GetRootDir());
 	Msg(eDLL_T::COMMON, "R1Delta SDK starting (%s)\n", s_bDedicated ? "dedicated server" : "client");
+	MimallocRedirect_Init(pszCmdLine);
 
 	UserDir_Init(s_bDedicated);
 	BackgroundMode_Init();

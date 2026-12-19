@@ -2,17 +2,18 @@
 //
 // Purpose: TFO native allocators and SDK allocations shared with the game.
 //
-// Every game module links its own static C runtime, and each of those runtimes
-// allocates straight from the process heap (HeapAlloc on GetProcessHeap, see
-// docs/re/cvar.md). Memory that a game module may grow or free, or that the SDK
-// frees after a game module allocated it, has to come from that same heap
-// regardless of how the SDK's own runtime is configured.
+// Every game module links its own static C runtime. By default its CRT
+// entries are redirected to mimalloc (tier0/mimalloc_redirect.cpp), while the
+// SDK and unhooked modules allocate from the process heap (HeapAlloc on
+// GetProcessHeap, see docs/re/cvar.md). Shared blocks can therefore be owned
+// by either allocator; GameHeap_Free/Realloc/GetSize dispatch on ownership.
 //
 //===========================================================================//
 #ifndef TIER0_MEMSTD_H
 #define TIER0_MEMSTD_H
 #include "tier0/platform.h"
 #include "tier0/dbg.h"
+#include "tier0/mimalloc_redirect.h"
 #include <windows.h>
 
 // Module-local CRT entries. Keep malloc's nullable result and operator new's
@@ -52,12 +53,14 @@ inline void* GameHeap_Realloc(void* const pMem, const size_t nSize)
 {
 	if (!nSize)
 	{
-		if (pMem)
-			HeapFree(GetProcessHeap(), 0, pMem);
+		MimallocRedirect_Free(pMem);
 		return nullptr;
 	}
 	if (!pMem)
 		return GameHeap_Alloc(nSize);
+
+	if (MimallocRedirect_Owns(pMem))
+		return MimallocRedirect_Realloc(pMem, nSize);
 
 	void* const pNewMem = HeapReAlloc(GetProcessHeap(), 0, pMem, nSize);
 
@@ -74,10 +77,7 @@ inline void* GameHeap_Realloc(void* const pMem, const size_t nSize)
 //-----------------------------------------------------------------------------
 inline void GameHeap_Free(void* const pMem)
 {
-	if (pMem)
-	{
-		HeapFree(GetProcessHeap(), 0, pMem);
-	}
+	MimallocRedirect_Free(pMem);
 }
 
 //-----------------------------------------------------------------------------
@@ -85,7 +85,11 @@ inline void GameHeap_Free(void* const pMem)
 //-----------------------------------------------------------------------------
 inline size_t GameHeap_GetSize(void* const pMem)
 {
-	return HeapSize(GetProcessHeap(), 0, pMem);
+	if (!pMem)
+		return HeapSize(GetProcessHeap(), 0, pMem);
+	return MimallocRedirect_Owns(pMem)
+		? MimallocRedirect_GetSize(pMem)
+		: HeapSize(GetProcessHeap(), 0, pMem);
 }
 
 #endif // TIER0_MEMSTD_H

@@ -84,7 +84,7 @@ static void Sound_CacheInfo_f(const CCommand& /*args*/)
 }
 
 //-----------------------------------------------------------------------------
-// Purpose: 'r1delta_audio_probe <path under sound/> [seconds]': builds the
+// Purpose: 'delta_audio_probe <path under sound/> [seconds]': builds the
 //          record a lookup would build and decodes the start, middle and end
 //          the way its stream is read
 //-----------------------------------------------------------------------------
@@ -92,7 +92,7 @@ static void Sound_Probe_f(const CCommand& args)
 {
 	if (args.ArgC() < 2)
 	{
-		Msg(eDLL_T::AUDIO, "usage: r1delta_audio_probe <wave path under sound/> [seconds]\n");
+		Msg(eDLL_T::AUDIO, "usage: delta_audio_probe <wave path under sound/> [seconds]\n");
 		return;
 	}
 
@@ -114,14 +114,14 @@ static void Sound_Probe_f(const CCommand& args)
 
 	if (!pEntry)
 	{
-		Msg(eDLL_T::AUDIO, "r1delta_audio_probe: no record for '%s' (%s)\n", args.Arg(1), svError.c_str());
+		Msg(eDLL_T::AUDIO, "delta_audio_probe: no record for '%s' (%s)\n", args.Arg(1), svError.c_str());
 		return;
 	}
 
 	const SoundCacheRecord_t& record = pEntry->m_Record;
 	const double flSeconds = args.ArgC() > 2 ? atof(args.Arg(2)) : SOUND_PROBE_DEFAULT_SECONDS;
 
-	Msg(eDLL_T::AUDIO, "r1delta_audio_probe: %s channels=%d samples=%d duration=%.2fs loop=%d streamFrame=%llu lookup %.2f ms\n",
+	Msg(eDLL_T::AUDIO, "delta_audio_probe: %s channels=%d samples=%d duration=%.2fs loop=%d streamFrame=%llu lookup %.2f ms\n",
 		record.m_szName, record.m_nChannels, record.m_nSampleCount, record.m_flDuration, record.m_bLoop,
 		static_cast<unsigned long long>(record.m_nStreamFrame),
 		std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count());
@@ -129,7 +129,7 @@ static void Sound_Probe_f(const CCommand& args)
 	CSoundSource source;
 	if (!source.Open(pEntry->m_svSource.c_str(), svError))
 	{
-		Msg(eDLL_T::AUDIO, "r1delta_audio_probe: %s cannot be reopened: %s\n", pEntry->m_svSource.c_str(), svError.c_str());
+		Msg(eDLL_T::AUDIO, "delta_audio_probe: %s cannot be reopened: %s\n", pEntry->m_svSource.c_str(), svError.c_str());
 		return;
 	}
 
@@ -148,7 +148,7 @@ static void Sound_Probe_f(const CCommand& args)
 
 			if (!source.ReadMixerFrames(nFirstFrame + nDone, nCount, vecPcm.data(), svError))
 			{
-				Msg(eDLL_T::AUDIO, "r1delta_audio_probe: %s read failed at frame %llu: %s\n",
+				Msg(eDLL_T::AUDIO, "delta_audio_probe: %s read failed at frame %llu: %s\n",
 					pszLabel, static_cast<unsigned long long>(nFirstFrame + nDone), svError.c_str());
 				return;
 			}
@@ -176,7 +176,7 @@ static void Sound_Probe_f(const CCommand& args)
 			svChannels += szRms;
 		}
 
-		Msg(eDLL_T::AUDIO, "r1delta_audio_probe: %s frames=%llu peak=%.3f rms=%.4f channel_rms=[%s] read %.1f ms\n",
+		Msg(eDLL_T::AUDIO, "delta_audio_probe: %s frames=%llu peak=%.3f rms=%.4f channel_rms=[%s] read %.1f ms\n",
 			pszLabel, static_cast<unsigned long long>(nSamples / record.m_nChannels), flPeak,
 			nSamples ? std::sqrt(flSum / static_cast<double>(nSamples)) : 0.0, svChannels.c_str(),
 			std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
@@ -218,11 +218,11 @@ static void Sound_OnAddonsChanged()
 
 static void SoundCommands_OnHostInit()
 {
-	new ConCommand("r1delta_audio_rebuild", &Sound_Rebuild_f,
+	new ConCommand("delta_audio_rebuild", &Sound_Rebuild_f,
 		"Stop/drain audio, discard generated metadata, and reload game_sounds manifests. No wav.acache required.", FCVAR_NONE);
-	new ConCommand("r1delta_audio_cache_info", &Sound_CacheInfo_f,
+	new ConCommand("delta_audio_cache_info", &Sound_CacheInfo_f,
 		"Report generated audio metadata and bounded prefetch memory.", FCVAR_NONE);
-	new ConCommand("r1delta_audio_probe", &Sound_Probe_f,
+	new ConCommand("delta_audio_probe", &Sound_Probe_f,
 		"Decode a sound path the way generated records are streamed and report peak/rms (works without an audio device).", FCVAR_NONE);
 }
 

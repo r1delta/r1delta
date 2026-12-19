@@ -1,7 +1,7 @@
 //=============================================================================//
 //
-// Purpose: Sound rebuild and diagnostics: 'r1delta_audio_rebuild',
-//          'r1delta_audio_cache_info', 'r1delta_audio_probe', and the
+// Purpose: Sound rebuild and diagnostics: 'delta_audio_rebuild',
+//          'delta_audio_cache_info', 'delta_audio_probe', and the
 //          automatic rebuild when the addon set changes.
 //
 //=============================================================================//

@@ -338,8 +338,8 @@ static uint64 Reflex_PopSubmittedFrame()
 
 void Reflex_RegisterConVars()
 {
-	s_pUseLowLatency = new ConVar("gfx_nvnUseLowLatency", "1", FCVAR_CLIENTDLL | FCVAR_RELEASE | FCVAR_ARCHIVE_PLAYERPROFILE,
-		"Enable NVIDIA Reflex Low Latency mode.");
+	s_pUseLowLatency = new ConVar("gfx_nvnUseLowLatency", "0", FCVAR_CLIENTDLL | FCVAR_RELEASE,
+		"Enable NVIDIA Reflex Low Latency mode. Off by default and not saved in the profile.");
 	s_pUseLowLatencyBoost = new ConVar("gfx_nvnUseLowLatencyBoost", "0", FCVAR_CLIENTDLL | FCVAR_RELEASE | FCVAR_ARCHIVE_PLAYERPROFILE,
 		"Enable NVIDIA Reflex Low Latency Boost.");
 	s_pUseMarkersToOptimize = new ConVar("gfx_nvnUseMarkersToOptimize", "0", FCVAR_CLIENTDLL | FCVAR_RELEASE,

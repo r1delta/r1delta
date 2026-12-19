@@ -338,9 +338,9 @@ void CL_AccountHold_Init(void)
 	if (IsDedicated())
 		return;
 
-	s_pAccountHoldFix = new ConVar("r1delta_account_hold_fix", "1", FCVAR_ARCHIVE,
+	s_pAccountHoldFix = new ConVar("delta_account_hold_fix", "1", FCVAR_ARCHIVE,
 		"When the server refuses a join because it still holds our account id after a P2P timeout, rejoin with a derived id and retry (0 disables)");
-	s_pAccountStatus = new ConCommand("r1delta_account_status", &CL_AccountStatus_f, "Account-hold recovery state", FCVAR_NONE);
+	s_pAccountStatus = new ConCommand("delta_account_status", &CL_AccountStatus_f, "Account-hold recovery state", FCVAR_NONE);
 }
 
 ///////////////////////////////////////////////////////////////////////////////

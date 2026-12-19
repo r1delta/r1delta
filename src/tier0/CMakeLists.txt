@@ -44,6 +44,7 @@ add_sources( SOURCE_GROUP "CPU"
 )
 
 add_sources( SOURCE_GROUP "Runtime"
+    "mimalloc_redirect.cpp"
     "callbacks.cpp"
     "hooks.cpp"
     "commandline.cpp"
@@ -68,6 +69,7 @@ end_sources()
 
 # The crash handler compresses the minidump it embeds in the report.
 target_link_libraries( ${PROJECT_NAME} PRIVATE
+    "libmimalloc"
     "libzstd"
     "Rpcrt4"
 )

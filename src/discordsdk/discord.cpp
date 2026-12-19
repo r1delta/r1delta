@@ -444,7 +444,7 @@ static void Discord_Status_f(const CCommand& /*args*/)
 }
 
 static ConCommand delta_start_discord_auth("delta_start_discord_auth", Discord_StartAuth_f, "Starts the discord auth process", FCVAR_NONE);
-static ConCommand r1delta_discord_status("r1delta_discord_status", Discord_Status_f, "Report the Discord integration state (cvar gate, platform_user_id)", FCVAR_NONE);
+static ConCommand delta_discord_status("delta_discord_status", Discord_Status_f, "Report the Discord integration state (cvar gate, platform_user_id)", FCVAR_NONE);
 
 
 ON_DLL_LOAD_CLIENT("engine.dll", VDiscordPatches, [](CModule&)

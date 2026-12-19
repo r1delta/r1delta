@@ -64,7 +64,7 @@ inline EntGlowFallbackSpec_t EntGlow_ClassifyFallbackMaterial(const char* const 
 		return { EEntGlowKind::Item, "__r1d_outline_item", "[1.0 0.82 0.2]" };
 	}
 
-	return { EEntGlowKind::Enemy, "__r1d_outline_enemy", "[1.0 0.22 0.14]" };
+	return { EEntGlowKind::Enemy, "__r1d_outline_enemy", "[0.8 0.8 0.8]" };
 }
 
 //-----------------------------------------------------------------------------

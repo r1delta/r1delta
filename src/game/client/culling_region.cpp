@@ -24,9 +24,9 @@ constexpr uint32 REGION_CULL_TASK_RVA = 0x267A40;
 // Worker slots with their own counters and verify scratch buffer.
 constexpr uint32 REGION_CULL_MAX_TRACKED_WORKERS = 64;
 
-static ConVar r1delta_cull_optimize("r1delta_cull_optimize", "1", FCVAR_ARCHIVE,
+static ConVar delta_cull_optimize("delta_cull_optimize", "1", FCVAR_ARCHIVE,
 	"Use the optimized region-cull traversal (0 = original client.dll code)");
-static ConVar r1delta_cull_verify("r1delta_cull_verify", "0", FCVAR_NONE,
+static ConVar delta_cull_verify("delta_cull_verify", "0", FCVAR_NONE,
 	"Re-run each cull task through the original and compare results (diagnostic)");
 
 // Task counters are per worker and fill a cache line each: a relaxed
@@ -230,12 +230,12 @@ DECLARE_HOOK(RegionCullTask, "client.dll + 0x267A40 : 48 89 5C 24 10 48 89 74 24
 	// Until host init resolved the scheduler imports, and whenever the
 	// optimization is off, the original runs: returning without it would
 	// silently skip cull work for that task.
-	if (!s_bEnvResolved.load(std::memory_order_acquire) || !r1delta_cull_optimize.GetBool())
+	if (!s_bEnvResolved.load(std::memory_order_acquire) || !delta_cull_optimize.GetBool())
 		return hook.Original(nWorkerIndex, nTaskIndex);
 
 	const CullEnv& env = s_Env;
 
-	if (!r1delta_cull_verify.GetBool())
+	if (!delta_cull_verify.GetBool())
 	{
 		if (nWorkerIndex < REGION_CULL_MAX_TRACKED_WORKERS)
 			s_WorkerTasks[nWorkerIndex].m_nValue.fetch_add(1, std::memory_order_relaxed);
@@ -273,7 +273,7 @@ DECLARE_HOOK(RegionCullTask, "client.dll + 0x267A40 : 48 89 5C 24 10 48 89 74 24
 static void RegionCull_FormatStatusLine(char* pszOut, const size_t nOutChars)
 {
 	snprintf(pszOut, nOutChars, "R1Delta cull: optimize=%d verify=%d tasks=%llu verifyTasks=%llu verifySkipped=%llu mismatches=%llu",
-		r1delta_cull_optimize.GetInt(), r1delta_cull_verify.GetInt(),
+		delta_cull_optimize.GetInt(), delta_cull_verify.GetInt(),
 		static_cast<unsigned long long>(RegionCull_SumCounters(s_WorkerTasks)),
 		static_cast<unsigned long long>(RegionCull_SumCounters(s_WorkerVerifyTasks)),
 		static_cast<unsigned long long>(RegionCull_SumCounters(s_WorkerVerifySkips)),
@@ -294,7 +294,7 @@ static void RegionCull_CrashStateLine(char* pszOut, const size_t nOutChars)
 }
 
 //-----------------------------------------------------------------------------
-// Purpose: r1delta_cull_status
+// Purpose: delta_cull_status
 //-----------------------------------------------------------------------------
 static void CullStatus_f(const CCommand& /*args*/)
 {
@@ -330,7 +330,7 @@ static void CullStatus_f(const CCommand& /*args*/)
 	}
 }
 
-static ConCommand r1delta_cull_status("r1delta_cull_status", CullStatus_f,
+static ConCommand delta_cull_status("delta_cull_status", CullStatus_f,
 	"Print region-cull optimization counters and the first verification mismatch", FCVAR_NONE);
 
 //-----------------------------------------------------------------------------

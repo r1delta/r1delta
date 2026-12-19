@@ -2,18 +2,22 @@
 // Purpose: Native engine-client playlist and current level queries.
 #include "core/stdafx.h"
 #include "engine/cdll_engine_int.h"
+#include "tier1/convar.h"
 
 static constexpr const char* PLAYLIST_VAR_ENEMY_OUTLINE = "enemy_outline";
 
+static ConVar delta_enemy_outline("delta_enemy_outline", "1", FCVAR_ARCHIVE,
+	"Enable enemy player outlines when the playlist does not define enemy_outline (0 = off, 1 = on)");
+
 //-----------------------------------------------------------------------------
 // Purpose: CEngineClient::GetCurrentPlaylistVar replacement. A playlist that does not
-//          define "enemy_outline" reads as 0. The client reads the var once per
-//          player; unset it defaults to 1 (client.dll 0x1800F2D60: byte 9288 of
-//          the player is set to 1 before the lookup), which draws the Titanfall
-//          Online outline pass for every enemy player. The Titanfall 1 playlists
-//          have no such var and the content has no outline materials; with it
-//          on, an enemy player next to the viewmodel clips the viewmodel to the
-//          enemy's silhouette (owner report, docs/VIEWMODEL_STENCIL.md).
+//          define "enemy_outline" reads from delta_enemy_outline (default 0).
+//          The client reads the var once per player; unset it defaults to 1
+//          (client.dll 0x1800F2D60: byte 9288 of the player is set to 1 before
+//          the lookup), which draws the Titanfall Online outline pass for every
+//          enemy player. The Titanfall 1 playlists have no such var; with the
+//          pass on, missing outline materials and the unguarded depth pass clip
+//          the viewmodel to the enemy's silhouette (docs/VIEWMODEL_STENCIL.md).
 //          A playlist that sets the var keeps it.
 //-----------------------------------------------------------------------------
 const char* CEngineClient::GetCurrentPlaylistVar(CEngineClient* engine, const char* pszName)
@@ -21,7 +25,7 @@ const char* CEngineClient::GetCurrentPlaylistVar(CEngineClient* engine, const ch
 	const char* pszValue = v_CEngineClient__GetPlaylistVar(engine, pszName);
 
 	if (!pszValue && pszName && strcmp(pszName, PLAYLIST_VAR_ENEMY_OUTLINE) == 0)
-		return "0";
+		return delta_enemy_outline.GetBool() ? "1" : "0";
 
 	return pszValue;
 }

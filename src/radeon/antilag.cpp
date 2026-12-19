@@ -136,8 +136,8 @@ static void AntiLag_ResetContextLocked()
 
 void AntiLag_RegisterConVars()
 {
-	s_pAntiLagUseLowLatency = new ConVar("gfx_ffxUseLowLatency", "1", FCVAR_CLIENTDLL | FCVAR_RELEASE | FCVAR_ARCHIVE_PLAYERPROFILE,
-		"Enable AMD Radeon Anti-Lag 2 low-latency mode.");
+	s_pAntiLagUseLowLatency = new ConVar("gfx_ffxUseLowLatency", "0", FCVAR_CLIENTDLL | FCVAR_RELEASE,
+		"Enable AMD Radeon Anti-Lag 2 low-latency mode. Off by default and not saved in the profile.");
 }
 
 void AntiLag_OnDeviceReady(ID3D11Device* const pDevice)

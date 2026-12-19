@@ -26,6 +26,77 @@ static void EntGlow_DisableStencil(IMatRenderContext* pContext)
 	pContext->SetStencilState(state);
 }
 
+
+// Callers in client.dll (return address RVA after the 6-byte call).
+enum EntGlowCallSite : uintptr_t
+{
+	ENTGLOW_CALL_RENDER_MASK = 0x9006C,
+	ENTGLOW_CALL_RENDER_COLOR_TOON = 0x90196,
+	ENTGLOW_CALL_RENDER_COLOR_PLAIN = 0x901D8,
+	ENTGLOW_CALL_RENDER_HALO = 0x902DA,
+	ENTGLOW_CALL_RENDER_COMPOSITE = 0x90395,
+	ENTGLOW_CALL_VIEWMODEL_MASK = 0x908D9,
+	ENTGLOW_CALL_VIEWMODEL_COLOR = 0x909C5,
+	ENTGLOW_CALL_VIEWMODEL_HALO = 0x90ACA,
+	ENTGLOW_CALL_VIEWMODEL_COMPOSITE = 0x90B85,
+	ENTGLOW_CALL_DRAW_COLOR_A = 0x90F4D,
+	ENTGLOW_CALL_DRAW_COLOR_B = 0x90F9F,
+};
+
+// The April render context encodes depth-test-on as D3D11_COMPARISON_LESS.
+// Bias the redraw by a few depth units so equal-depth fragments survive.
+constexpr float ENTGLOW_FAR_DEPTH = 1.0f - 8.0f / (1 << 24);
+constexpr uint32 ENTGLOW_INTERIOR = 1;
+
+// Queue the color and mask in one draw: only pixels that pass scene depth
+// supply blur input. Both blur axes need the entire image; exclude the
+// original silhouette only when compositing the result over the scene.
+DECLARE_HOOK(EntGlow_SetStencilState,
+	"materialsystem_dx11.dll + 0x942F0 : 40 53 48 83 EC 40 0F 10 02 48 8B 99 D8 00 00 00 48 8D 0D 09 24 01 00",
+	[](auto& hook, IMatRenderContext* context, const ShaderStencilState_t* native) -> void
+{
+	const auto caller = reinterpret_cast<uintptr_t>(hook.ReturnAddress()) - g_ClientDll.GetModuleBase();
+	ShaderStencilState_t state;
+	switch (caller)
+	{
+	case ENTGLOW_CALL_RENDER_MASK:
+	case ENTGLOW_CALL_VIEWMODEL_MASK:
+		// Native NEVER/REPLACE marks even hidden geometry. Keep this empty
+		// model pass from touching either the color target or the stencil.
+		state.m_bEnable = true;
+		state.m_CompareFunc = SHADER_STENCILFUNC_NEVER;
+		break;
+	case ENTGLOW_CALL_RENDER_COLOR_TOON:
+	case ENTGLOW_CALL_RENDER_COLOR_PLAIN:
+	case ENTGLOW_CALL_VIEWMODEL_COLOR:
+	case ENTGLOW_CALL_DRAW_COLOR_A:
+	case ENTGLOW_CALL_DRAW_COLOR_B:
+		context->OverrideDepthEnable(true, false, true);
+		context->DepthRange(0.0f, ENTGLOW_FAR_DEPTH);
+		state.m_bEnable = true;
+		state.m_PassOp = SHADER_STENCILOP_SET_TO_REFERENCE;
+		state.m_nReferenceValue = ENTGLOW_INTERIOR;
+		state.m_nWriteMask = ENTGLOW_INTERIOR;
+		break;
+	case ENTGLOW_CALL_RENDER_HALO:
+	case ENTGLOW_CALL_VIEWMODEL_HALO:
+		context->DepthRange(0.0f, 1.0f);
+		context->OverrideDepthEnable(true, false, false);
+		break;
+	case ENTGLOW_CALL_RENDER_COMPOSITE:
+	case ENTGLOW_CALL_VIEWMODEL_COMPOSITE:
+		state.m_bEnable = true;
+		state.m_CompareFunc = SHADER_STENCILFUNC_EQUAL;
+		state.m_nTestMask = ENTGLOW_INTERIOR;
+		state.m_nWriteMask = 0;
+		break;
+	default:
+		hook.Original(context, native);
+		return;
+	}
+	hook.Original(context, &state);
+});
+
 static void EntGlow_ReplaceMaterialSlot(IMaterial** ppSlot, IMaterial* pMaterial)
 {
 	if (!ppSlot || *ppSlot == pMaterial)
@@ -78,7 +149,7 @@ static IMaterial* EntGlow_GetOrCreateFallbackOutlineMaterial(IMaterialSystem* pM
 	values->FindKey("$basetexture", true)->SetStringValue("white");
 	values->SetInt("$model", 1);
 	values->FindKey("$color", true)->SetStringValue(spec.m_pszColor);
-	values->FindKey("$alpha", true)->SetStringValue("1");
+	values->FindKey("$alpha", true)->SetStringValue(spec.m_Kind == EEntGlowKind::Enemy ? "0.2" : "1");
 	values->SetInt("$writealpha", 1);
 	IMaterial* const material = pMaterials->FindProceduralMaterial(spec.m_pszMaterialName,
 		nullptr, ENTGLOW_CREATE_MATERIAL_CONTEXT, values);
@@ -204,8 +275,4 @@ ON_DLL_LOAD_CLIENT("client.dll", EntGlowDepthStencilPatches, [](CModule& module)
 	Module_CheckedRVA(module, 0x90C24, "45 0F B6 C1 33 D2").Patch({ 0x45, 0x31, 0xC0, 0x90 });
 	Module_CheckedRVA(module, 0x90C51, "45 0F B6 C1 33 D2").Patch({ 0x45, 0x31, 0xC0, 0x90 });
 	Module_CheckedRVA(module, 0x90C63, "45 0F B6 C1 33 D2").Patch({ 0x45, 0x31, 0xC0, 0x90 });
-	// Keep STENCIL == 0 through composite, masking the unblurred interior.
-	// Both replacement entries disable stencil immediately after returning.
-	Module_CheckedRVA(module, 0x9038F, "FF 90 10 04 00 00 48 8B 03").Patch({ 0x90, 0x90, 0x90, 0x90, 0x90, 0x90 });
-	Module_CheckedRVA(module, 0x90B7F, "FF 90 10 04 00 00 48 8B 03").Patch({ 0x90, 0x90, 0x90, 0x90, 0x90, 0x90 });
 });

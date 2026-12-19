@@ -207,8 +207,8 @@ struct CrashWatchedConvar_t
 // values travel in public reports.
 static const CrashWatchedConvar_t s_WatchedConvars[] =
 {
-	{ "r1delta_cull_optimize", CrashConvarKind_t::INT },
-	{ "r1delta_cull_verify", CrashConvarKind_t::INT },
+	{ "delta_cull_optimize", CrashConvarKind_t::INT },
+	{ "delta_cull_verify", CrashConvarKind_t::INT },
 	{ "delta_pdata_store", CrashConvarKind_t::INT },
 	{ "delta_online_auth_enable", CrashConvarKind_t::INT },
 	{ "delta_allow_empty_server", CrashConvarKind_t::INT },

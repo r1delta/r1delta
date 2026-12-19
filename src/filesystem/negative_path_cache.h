@@ -13,7 +13,7 @@
 // only directories are cached, never the file itself: a file written into an
 // existing directory is seen at once. A directory created after its absence
 // was cached is seen after the next addon search path update, after
-// 'r1delta_audio_rebuild' (it rescans loose files), or at once when the
+// 'delta_audio_rebuild' (it rescans loose files), or at once when the
 // filesystem itself opens a file below it for writing.
 //
 // '-r1delta_disable_negative_path_cache' turns the cache off from process

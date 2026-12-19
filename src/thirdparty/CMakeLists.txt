@@ -3,6 +3,7 @@ cmake_minimum_required( VERSION 3.16 )
 # One directory per vendored library, each with its own CMakeLists.txt.
 add_subdirectory( detours )
 add_subdirectory( lzham )
+add_subdirectory( mimalloc )
 add_subdirectory( nlohmann )
 add_subdirectory( opus )
 add_subdirectory( stb )

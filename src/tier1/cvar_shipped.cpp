@@ -56,6 +56,13 @@ static const char* const s_ServerSettableCheats[] =
 // sends one command packet per frame.
 constexpr float CL_CMDRATE_MAX = 9999.0f;
 
+// 'sv_maxclientframes' ships at 300 (engine.dll 0x180020C30): a client's
+// history of sent frames, read by CBaseClient::SendSnapshot to delta from the
+// tick the client acknowledged; a missing frame forces another full update.
+// A late joiner's full update on a large map can take seconds to deliver
+// (data block) and apply, so the window is 30 seconds at 60 updates/s.
+static constexpr const char* SV_MAXCLIENTFRAMES_DEFAULT = "1800";
+
 //-----------------------------------------------------------------------------
 // Purpose: change callback of 'sv_portal_players'
 //-----------------------------------------------------------------------------
@@ -123,6 +130,13 @@ void ConVar_AdjustShipped(ConCommandBase* const pCommandBase)
 		ConVar* const pConVar = static_cast<ConVar*>(pCommandBase);
 		pConVar->SetDefault("0");
 		pConVar->SetValue(0);
+	}
+
+	if (!pCommandBase->IsCommand() && !strcmp(pszName, "sv_maxclientframes"))
+	{
+		ConVar* const pConVar = static_cast<ConVar*>(pCommandBase);
+		pConVar->SetDefault(SV_MAXCLIENTFRAMES_DEFAULT);
+		pConVar->SetValue(SV_MAXCLIENTFRAMES_DEFAULT);
 	}
 
 	// vphysics.dll's parallel broadphase (physics_pp_broadphase 1, the shipped
