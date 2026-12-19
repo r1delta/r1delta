@@ -22,6 +22,7 @@ add_sources( SOURCE_GROUP "Private"
     "strtools_unicode.cpp"
     "netadr.cpp"
     "mempool.cpp"
+    "gameheap_ownership.cpp"
 )
 
 # Standalone consumers use these portable helpers without the game's native
@@ -30,6 +31,7 @@ set_source_files_properties(
     "bitbuf.cpp"
     "cmd.cpp"
     "mempool.cpp"
+    "gameheap_ownership.cpp"
     "netadr.cpp"
     "characterset.cpp"
     "strtools.cpp"
@@ -65,3 +67,6 @@ add_sources( SOURCE_GROUP "Public"
 )
 
 end_sources()
+
+# Shared game heap blocks may be mimalloc-owned (gameheap_ownership.cpp).
+target_link_libraries( ${PROJECT_NAME} PUBLIC "libmimalloc" )
