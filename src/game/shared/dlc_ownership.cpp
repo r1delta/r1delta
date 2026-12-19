@@ -51,7 +51,8 @@ static ConVar delta_dlc_deny("delta_dlc_deny", "", FCVAR_RELEASE,
 	"Test aid: groups this machine reports as not owned, e.g. \"3\" or \"3 5\" (ownership is recomputed when it changes).");
 
 // Why the Titanfall 2 maps are unavailable here; empty when they are available.
-static ConVar delta_titanfall2_status("delta_titanfall2_status", "", FCVAR_DONTRECORD,
+// CORE's map picker (ui/menu_map_select.nut) reads this name.
+static ConVar r1delta_titanfall2_status("r1delta_titanfall2_status", "", FCVAR_DONTRECORD,
 	"Why the Titanfall 2 maps are not available on this machine (empty when they are). Set by the game, shown in the map picker.");
 
 static ConVar* s_pEnabled[DLC_GROUP_COUNT + 1] = {};
@@ -204,7 +205,7 @@ void Dlc_RefreshLocalPresence(const char* pszWhy)
 			s_pEnabled[nGroup]->SetValue(presence.m_bHave[nGroup] ? "1" : "0");
 	}
 
-	delta_titanfall2_status.SetValue(bGroup5 ? "" : svProblem.c_str());
+	r1delta_titanfall2_status.SetValue(bGroup5 ? "" : svProblem.c_str());
 
 	Msg(eDLL_T::COMMON, "R1Delta DLC: ownership (%s) dlc1=%d dlc2=%d dlc3=%d dlc4=%d dlc5=%d mask=0x%X%s%s\n",
 		pszWhy ? pszWhy : "refresh", presence.m_bHave[1], presence.m_bHave[2], presence.m_bHave[3],
