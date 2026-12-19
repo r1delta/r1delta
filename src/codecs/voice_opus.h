@@ -4,8 +4,9 @@
 //          stock 'vaudio_speex.dll'.
 //
 // 24 kHz mono, 10 ms frames of 240 samples, each sent as one Opus packet
-// padded to exactly 40 bytes (40 kbit/s target, complexity 10, fullband),
-// with a noise gate that fades samples under amplitude 500 out over 10 ms.
+// padded to exactly 40 bytes (40 kbit/s target, complexity 10, fullband).
+// Samples are encoded as captured without level gating; the engine's voice
+// activation controls when voice is sent.
 // The engine module gets it through 'CreateInterface' exported by this DLL
 // (voice_loader.h); every player runs the same build, so no codec is
 // negotiated.

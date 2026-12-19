@@ -6,6 +6,7 @@
 #include "core/stdafx.h"
 #include "security/datagram_policy.h"
 #include "security/bounded_lzss.h"
+#include "tier1/net_compress.h"
 
 //-----------------------------------------------------------------------------
 // Purpose: the type byte, -1 when there is none
@@ -235,7 +236,15 @@ ENetFramingVerdict Sec_CheckDatagramFraming(const uint8* const pData, const size
 	const uint8* const pStream = pData + NET_COMPRESSED_HEADER_SIZE;
 	const size_t nStreamSize = nSize - NET_COMPRESSED_HEADER_SIZE;
 
-	if (nStreamSize < LZSS_HEADER_SIZE || NetFraming_ReadInt32(pStream) != static_cast<int32>(LZSS_ID))
+	if (nStreamSize < NET_COMPRESS_HEADER_SIZE)
+		return ENetFramingVerdict::COMPRESSED_BAD_ID;
+
+	const int32 nStreamId = NetFraming_ReadInt32(pStream);
+	const bool bZstd = (static_cast<uint32>(nStreamId) == NET_COMPRESS_ZSTD_ID);
+	if (!bZstd && static_cast<uint32>(nStreamId) != static_cast<uint32>(LZSS_ID))
+		return ENetFramingVerdict::COMPRESSED_BAD_ID;
+
+	if (bZstd && nStreamSize < NET_ZSTD_PREFIX_SIZE)
 		return ENetFramingVerdict::COMPRESSED_BAD_ID;
 
 	const int32 nDeclared = NetFraming_ReadInt32(pStream + sizeof(int32));
@@ -244,7 +253,9 @@ ENetFramingVerdict Sec_CheckDatagramFraming(const uint8* const pData, const size
 
 	// The engine decompresses into a buffer of exactly the declared size and
 	// requires that size back.
-	const uint32 nDecoded = Sec_LzssDecode(pStream, nStreamSize, pScratch, static_cast<uint32>(nDeclared));
+	const uint32 nDecoded = bZstd
+		? NetCompress_DecodeZstd(pStream, nStreamSize, pScratch, static_cast<uint32>(nDeclared))
+		: Sec_LzssDecode(pStream, nStreamSize, pScratch, static_cast<uint32>(nDeclared));
 	if (nDecoded != static_cast<uint32>(nDeclared))
 		return ENetFramingVerdict::COMPRESSED_BAD_BODY;
 
@@ -260,7 +271,7 @@ const char* Sec_NetFramingVerdictName(const ENetFramingVerdict eVerdict)
 	{
 	case ENetFramingVerdict::ACCEPT: return "accept";
 	case ENetFramingVerdict::TOO_SHORT: return "shorter than a header";
-	case ENetFramingVerdict::COMPRESSED_BAD_ID: return "compressed header without LZSS id";
+	case ENetFramingVerdict::COMPRESSED_BAD_ID: return "compressed header without LZSS or ZSTD id";
 	case ENetFramingVerdict::COMPRESSED_BAD_SIZE: return "compressed size outside 1..0x40000";
 	case ENetFramingVerdict::COMPRESSED_BAD_BODY: return "compressed body does not decode to its size";
 	case ENetFramingVerdict::SPLIT_BAD_HEADER: return "split packet header no sender writes";

@@ -8,6 +8,7 @@
 #include "engine/modelloader.h"
 #include "engine/host.h"
 #include "engine/host_state.h"
+#include "engine/host_transition_trace.h"
 #include "core/init.h"
 #include "security/guard.h"
 #include "filesystem/basefilesystem.h"
@@ -108,6 +109,8 @@ bool CModelLoader::IsConvertedMap(const char* pszMapName)
 
 static constexpr size_t MAX_LEVEL_CALLBACKS = 16;
 
+static void R2Map_ReleaseCaches();
+
 static std::atomic<bool> s_bConvertedLevel{ false };
 static std::mutex s_LevelNameMutex;
 static char s_szLevelName[CModelLoader::LEVEL_NAME_SIZE];
@@ -159,6 +162,14 @@ void CModelLoader::OnLevelShutdown()
 		s_szLevelName[0] = '\0';
 	}
 	s_bConvertedLevel.store(false, std::memory_order_release);
+
+	// The wide real-time light list of the loaded map is SDK memory: release
+	// it with the level instead of keeping it until the next map's lump load
+	// (Kings Canyon's is about 53 MB). The material system's level shutdown is
+	// skipped on a client disconnect, so the host shutdown callback reaches
+	// this path too.
+	Mod_ReleaseR2LightmapData();
+	R2Map_ReleaseCaches();
 }
 
 ON_DLL_LOAD("engine.dll", ModelLoaderBindings, [](CModule& module)
@@ -206,6 +217,8 @@ static bool Mod_GetMapShortName(const char* const pszName, char* const szShort, 
 //-----------------------------------------------------------------------------
 void CModelLoader::Map_LoadModel(model_t* const pModel)
 {
+	HostTransition_ProfileMark("world-load-begin");
+
 	const char* const pszName = pModel ? pModel->GetName() : nullptr;
 	char szMap[CModelLoader::LEVEL_NAME_SIZE];
 	if (pszName && Mod_GetMapShortName(pszName, szMap, sizeof(szMap)))
@@ -219,6 +232,7 @@ void CModelLoader::Map_LoadModel(model_t* const pModel)
 	}
 
 	v_CModelLoader__Map_LoadModel(this, pModel);
+	HostTransition_ProfileMark("world-load-end");
 }
 
 
@@ -713,6 +727,20 @@ struct R2MapState_t
 
 static std::mutex s_MapStatesMutex;
 static std::unordered_map<std::string, std::shared_ptr<R2MapState_t>> s_MapStates;
+
+//-----------------------------------------------------------------------------
+// Purpose: drops the SDK's references to converted BSPs, entity partitions and
+//          AI graphs at level shutdown; the engine keeps its own references to
+//          the bytes it still uses, so this only releases the retained cache
+//---------------------------------------------------------------------------
+static void R2Map_ReleaseCaches()
+{
+	{
+		std::lock_guard<std::mutex> lock(s_MapStatesMutex);
+		s_MapStates.clear();
+	}
+	Mod_SetR2MapName("");
+}
 
 static std::shared_ptr<R2MapState_t> R2Map_GetState(const std::string_view svMapName)
 {
@@ -1450,24 +1478,36 @@ DECLARE_HOOK(BSP_LoadEntityPartitions,
 	"engine.dll + 0x1671D0 : 48 89 4C 24 08 55 56 57 41 54 41 55 41 56 41 57 48 8D AC 24 00 FB FF FF",
 	[](auto& hook, void* pBsp) -> int64
 {
-	if (!Sec_GuardDisabled("bsp_entity_partitions") && !BSP_ValidateEntityPartitionsLump())
+	HostTransition_ProfileMark("entity-partitions-begin");
+	const int64 nResult = [&]() -> int64
 	{
-		v_Host_Error("LoadEntityPartitions: invalid entity partition lump\n");
-		return 0;
-	}
-	return hook.Original(pBsp);
+		if (!Sec_GuardDisabled("bsp_entity_partitions") && !BSP_ValidateEntityPartitionsLump())
+		{
+			v_Host_Error("LoadEntityPartitions: invalid entity partition lump\n");
+			return 0;
+		}
+		return hook.Original(pBsp);
+	}();
+	HostTransition_ProfileMark("entity-partitions-end");
+	return nResult;
 });
 
 DECLARE_HOOK(BSP_CollisionLoadTriColl,
 	"engine.dll + 0x166C90 : 48 89 4C 24 08 53 55 56 57 41 54 41 55 41 56 41 57 48 81 EC 98 06 00 00",
 	[](auto& hook, void* pBsp) -> void*
 {
-	if (!Sec_GuardDisabled("bsp_tricoll_bounds") && !BSP_ValidateTriCollLumps())
+	HostTransition_ProfileMark("collision-load-begin");
+	void* const pResult = [&]() -> void*
 	{
-		v_Host_Error("CollisionBSPData_LoadTriColl: malformed collision lump\n");
-		return nullptr;
-	}
-	return hook.Original(pBsp);
+		if (!Sec_GuardDisabled("bsp_tricoll_bounds") && !BSP_ValidateTriCollLumps())
+		{
+			v_Host_Error("CollisionBSPData_LoadTriColl: malformed collision lump\n");
+			return nullptr;
+		}
+		return hook.Original(pBsp);
+	}();
+	HostTransition_ProfileMark("collision-load-end");
+	return pResult;
 });
 
 DECLARE_HOOK(BSP_Mod_Sprintf,

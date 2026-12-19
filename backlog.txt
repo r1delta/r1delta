@@ -1,0 +1,110 @@
+R1Delta backlog
+
+Network and crash fixes
+
+[x] 01. Replace LZSS with Zstd in NET_BufferToBufferCompress and the matching
+        receive path. Both client and server update together in this release,
+        so no legacy wire compatibility is required; the version gate still
+        rejects mismatched builds.
+[x] 02. Make the Friday Night Fights network settings the shipped defaults:
+        net_connectingDataRate 300000
+        net_fullyConnectedDataRate 300000
+        net_compresspackets 1
+        net_maxcleartime 0.1
+        The combined settings helped late joins. Individual effects are unknown.
+[x] 03. Fix the v5.1.3 Kings Canyon client crash at client.dll+0x7288B3.
+        Null read, commit d1fd0acc5583. Report with embedded minidump:
+        C:\Users\r3muxd\Downloads\sdfiojadoigkasdg.txt
+[x] 04. Verify the codec, defaults and crash fix. Check packet round trips,
+        effective rates after signon, late joins and map changes.
+[x] 05. Investigate normal exits where net_disconnect is missed and the server
+        reports #DISCONNECT_TIMEDOUT about a minute later.
+[x] 06. On a handled fatal client crash, notify the server of the reason and
+        close remaining netchannels when safe.
+[x] 07. On a handled fatal server crash, notify connected clients of the reason
+        and close remaining netchannels when safe.
+[x] 08. Show "[name] timed out" in the HUD for timeouts.
+[x] 09. Show "[name] crashed" for reported crashes. Keep "[name] left the game"
+        for normal departures. Do not infer a crash from silence alone.
+
+Performance and map transitions
+
+[x] 10. Profile Kings Canyon (mp_rr_canyonlands_64k_x_64k) load time, peak RAM,
+        memory release and return-to-lobby time. On one transition, three clients
+        stopped responding at signon state 3 after acknowledging all 16 fragments
+        of the first lobby data block. The server recorded no choke for them.
+        Measured (delta_load_profile): KC dedicated load 18.11 s, private delta
+        +10.42 GB, peak WS 10.06 GB; returning to lobby left ~10.15 GB private
+        and ~9.47 GB WS allocated. Harmony Mines for comparison: 2.27 s,
+        +954 MB private, 1.05 GB WS.
+[x] 11. Profile and fix server hitches when a player joins.
+[x] 12. Profile and fix server hitches when a player leaves.
+
+Voice and HUD
+
+[x] 13. Investigate microphone audio cutting out in the voice codec.
+[x] 14. Fix speakers appearing on the scoreboard but not in the top-right HUD.
+        Check modes with more than two teams and sv_alltalk 1.
+[x] 28. Fix centerprint messages getting cut off on widescreen displays, e.g.
+        "Your titan's loadout will change for its next titanfall".
+[x] 29. Show full loading-screen status messages instead of truncating them
+        with an ellipsis, e.g. "Sending client inf...".
+
+Rendering and gameplay
+
+[x] 15. Fix the hole on the left of the first-person Ogre cockpit that flickers
+        random colors on ultrawide displays.
+[x] 16. Investigate reports of Particle Wall deploying in the wrong direction.
+[x] 17. Track down the enemy outline regression. Check playlist overrides, map
+        changes, respawns and replay transitions. Expected: enabled by default,
+        white at 20% intensity, visible portions only.
+[x] 18. Stop the same-wall timer from blocking wallruns on unrelated walls.
+        Preserve the cooldown for returning to the same wall.
+[x] 19. Fix particle simulation speed above 1,000 FPS. Compare playback below,
+        at and above the threshold.
+[x] 20. Fix FPS-dependent crouch slowdown. Compare transition times across FPS.
+
+Prediction
+
+[x] 21. Fix m_nMuzzleFlashParity mismatches on every shot in CWeaponX and
+        CBaseViewModel (net 0, pred 1). Verify flashes still render correctly.
+[x] 22. Fix intermittent C_HL2Player::m_vecPunchWeapon_AngleVel prediction
+        errors related to crouching. Captured values (predicted minus network):
+        Field         Network     Predicted   Difference
+        m_Value[1]   -2.468750    -2.316337     0.152413
+        m_Value[1]    0.718750     0.565003    -0.153747
+        m_Value[0]    0.343750     0.183305    -0.160445
+        m_Value[1]   -0.187500    -0.030186     0.157314
+
+Modding and isolation
+
+[x] 23. Automatically disable only the mods blocking a server join and retry.
+        Keep compatible mods enabled.
+[x] 24. Apply all mod changes, including dynamic weapon changes, without
+        restarting the game. Verify that players can join after mods change
+        in the same game session.
+[x] 25. Support per-key KeyValues (KV) overrides instead of whole-file replacement.
+        Cover playlists, weapon KeyValues and player class .set files.
+[x] 26. Add Squirrel hooks and extensions so multiple mods can change behavior
+        without replacing base scripts.
+[x] 27. Implement Windows AppContainer sandboxing for R1Delta.
+
+Playlist administration
+
+[x] 30. Add a console command such as playlist_setVar <name> <value> with tab
+        completion for playlist variable names. Apply changes to the running
+        match immediately, without reloading the map.
+
+Map limits
+
+[x] 31. Increase the engine's world bounds so the entire Kings Canyon map
+        fits at its original scale without cropping playable areas.
+        Runtime bounds are now [-32768, +65536] with 16-bit cell encoding and
+        MP-integral BitCoord; the CORE LegalOrigin/ClampToWorldspace clamps were
+        updated to match. The existing converted KC VPK was built offline with
+        symmetric 32760 clipping; regenerating the full map requires rerunning
+        the offline Apex converter with the asymmetric box.
+
+Rendering backports
+
+[x] 32. Backport depth of field to R1Delta.

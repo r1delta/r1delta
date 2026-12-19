@@ -72,6 +72,7 @@ int main()
 		PhysicsMindist_RunTests();
 		PointContentsCache_RunTests();
 		VoicePtt_RunTests();
+		VoiceOpus_RunTests();
 		s_nFailures += VehicleSoundState_RunTests();
 		VehicleViewClamp_RunTests();
 		WorldBorder_RunTests();

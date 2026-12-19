@@ -7,11 +7,13 @@
 #include "core/stdafx.h"
 #include "core/init.h"
 #include "filesystem/basefilesystem.h"
+#include "filesystem/addons.h"
 #include "tier1/convar.h"
 #include "game/shared/dynamic_weapons.h"
 #include "game/shared/dynamic_weapons_manifest.h"
 
 #include <algorithm>
+#include <cctype>
 #include <mutex>
 
 constexpr char WEAPON_MANIFEST_PATH[] = "scripts/weapon_manifest.txt";
@@ -206,19 +208,160 @@ bool DynamicWeapons_CheckConnect(const char* pszClientToken, char* pszReject, co
 	if (svClient == svServer)
 		return true;
 
-	// "<count>:<hash>" carries the number of classes; "none" has none.
-	const auto Count = [](const std::string& svToken)
-	{
-		if (svToken == WEAPON_ROSTER_INVALID)
-			return std::string("unusable");
+	// The tokens are in a fixed, short form the client can parse to find the
+	// addon whose manifest blocks the join (DynamicWeapons_ClientRecoverFromReject).
+	snprintf(pszReject, nRejectLength,
+		"Weapon roster mismatch: server=%s client=%s. Install the same mods / weapon_manifest.txt as the server.",
+		svServer.c_str(), svClient.c_str());
+	return false;
+}
 
-		const size_t nColon = svToken.find(':');
-		return nColon == std::string::npos ? std::string("no") : svToken.substr(0, nColon);
+//-----------------------------------------------------------------------------
+// Purpose: reads the roster token after 'pszKey' ("server=" or "client=") in a
+//          rejection reason
+//-----------------------------------------------------------------------------
+static bool DynamicWeapons_ReadRejectToken(const char* const pszReason, const char* const pszKey, std::string& svToken)
+{
+	const char* const pszFound = strstr(pszReason, pszKey);
+	if (!pszFound)
+		return false;
+
+	const char* pszToken = pszFound + strlen(pszKey);
+	const char* pszEnd = pszToken;
+
+	while (*pszEnd)
+	{
+		const unsigned char c = static_cast<unsigned char>(*pszEnd);
+		if (!std::isalnum(c) && c != ':' && c != '_')
+			break;
+		++pszEnd;
+	}
+
+	if (pszEnd == pszToken)
+		return false;
+
+	svToken.assign(pszToken, pszEnd);
+	return true;
+}
+
+static std::string DynamicWeapons_ClientRosterToken()
+{
+	DynamicWeaponsRoster_t roster;
+	std::string svError;
+
+	if (!DynamicWeapons_ReadRoster(roster, svError))
+		return WEAPON_ROSTER_INVALID;
+
+	return roster.m_Token;
+}
+
+static bool DynamicWeapons_AddonHasManifest(const AddonInfo_t& addon)
+{
+	uint64 nSize = 0;
+	int64 nStamp = 0;
+	return Addons_StatFile(addon.m_Name.c_str(), WEAPON_MANIFEST_PATH, nSize, nStamp);
+}
+
+//-----------------------------------------------------------------------------
+// Purpose: disables only the enabled addons whose manifest keeps the local
+//          roster from the server's, retrying the manifest resolution after
+//          each change so compatible addons stay enabled
+//-----------------------------------------------------------------------------
+bool DynamicWeapons_ClientRecoverFromReject(const char* const pszRejectReason, bool& bChanged, std::string& svExplanation)
+{
+	bChanged = false;
+	svExplanation.clear();
+
+	if (!pszRejectReason || !strstr(pszRejectReason, "Weapon roster mismatch"))
+		return false;
+
+	std::string svServerToken;
+	std::string svClientToken;
+
+	if (!DynamicWeapons_ReadRejectToken(pszRejectReason, "server=", svServerToken)
+		|| svServerToken == WEAPON_ROSTER_INVALID
+		|| !DynamicWeapons_ReadRejectToken(pszRejectReason, "client=", svClientToken))
+	{
+		return false;
+	}
+
+	vector<AddonInfo_t> vecAddons;
+	if (!Addons_GetList(vecAddons))
+		return false;
+
+	// Only addons that supply scripts/weapon_manifest.txt can change the
+	// roster token by being disabled.
+	vector<std::string> vecCandidates;
+	for (const AddonInfo_t& addon : vecAddons)
+	{
+		if (addon.m_bEnabled && DynamicWeapons_AddonHasManifest(addon))
+			vecCandidates.push_back(addon.m_Name);
+	}
+
+	if (vecCandidates.empty() || DynamicWeapons_ClientRosterToken() == svServerToken)
+		return false;
+
+	vector<std::string> vecDisabled;
+
+	const auto Restore = [&vecDisabled]()
+	{
+		for (auto it = vecDisabled.rbegin(); it != vecDisabled.rend(); ++it)
+			Addons_SetEnabled(it->c_str(), true);
+
+		if (!vecDisabled.empty())
+			Addons_Apply();
+
+		vecDisabled.clear();
+		DynamicWeapons_PublishRosterToken();
 	};
 
-	snprintf(pszReject, nRejectLength,
-		"Weapon manifest mismatch: this server registers %s custom weapons, you have %s. "
-		"Install the same mods / weapon_manifest.txt as the server. (server %s, you %s)",
-		Count(svServer).c_str(), Count(svClient).c_str(), svServer.c_str(), svClient.c_str());
-	return false;
+	bool bMatched = DynamicWeapons_ClientRosterToken() == svServerToken;
+
+	// The first enabled addon with a manifest wins. Disable manifest providers
+	// in load order until the effective manifest matches the server; stop at
+	// the first match so lower priority compatible addons stay enabled, and
+	// never touch addons that ship no manifest.
+	for (const std::string& svCandidate : vecCandidates)
+	{
+		if (bMatched)
+			break;
+
+		if (!Addons_SetEnabled(svCandidate.c_str(), false))
+			continue;
+
+		Addons_Apply();
+		vecDisabled.push_back(svCandidate);
+		bMatched = DynamicWeapons_ClientRosterToken() == svServerToken;
+	}
+
+	if (!bMatched)
+	{
+		Restore();
+		return false;
+	}
+
+	DynamicWeapons_PublishRosterToken();
+
+	bChanged = !vecDisabled.empty();
+	svExplanation = "Disabled incompatible mod";
+
+	if (vecDisabled.size() != 1)
+		svExplanation += "s";
+
+	if (!vecDisabled.empty())
+	{
+		svExplanation += ": ";
+
+		for (size_t i = 0; i < vecDisabled.size(); ++i)
+		{
+			if (i)
+				svExplanation += ", ";
+
+			svExplanation += vecDisabled[i];
+		}
+	}
+
+	svExplanation += ". Reconnecting to the server...";
+	Msg(eDLL_T::CLIENT, "R1Delta dynamic weapons: %s\n", svExplanation.c_str());
+	return true;
 }

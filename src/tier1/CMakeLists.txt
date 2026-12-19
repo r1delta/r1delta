@@ -15,6 +15,7 @@ add_sources( SOURCE_GROUP "Private"
     "cvar_shipped.cpp"
     "keyvalues.cpp"
     "lzss.cpp"
+    "net_compress.cpp"
     "utlbuffer.cpp"
     "utlbuffer_native.cpp"
     "utlstring.cpp"
@@ -31,6 +32,7 @@ set_source_files_properties(
     "bitbuf.cpp"
     "cmd.cpp"
     "mempool.cpp"
+    "net_compress.cpp"
     "gameheap_ownership.cpp"
     "netadr.cpp"
     "characterset.cpp"
@@ -54,6 +56,7 @@ add_sources( SOURCE_GROUP "Public"
     "${ENGINE_SOURCE_DIR}/public/tier1/icvar.h"
     "${ENGINE_SOURCE_DIR}/public/tier1/interface.h"
     "${ENGINE_SOURCE_DIR}/public/tier1/lzss.h"
+    "${ENGINE_SOURCE_DIR}/public/tier1/net_compress.h"
     "${ENGINE_SOURCE_DIR}/public/tier1/mempool.h"
     "${ENGINE_SOURCE_DIR}/public/tier1/netadr.h"
     "${ENGINE_SOURCE_DIR}/public/tier1/refcount.h"
@@ -69,4 +72,4 @@ add_sources( SOURCE_GROUP "Public"
 end_sources()
 
 # Shared game heap blocks may be mimalloc-owned (gameheap_ownership.cpp).
-target_link_libraries( ${PROJECT_NAME} PUBLIC "libmimalloc" )
+target_link_libraries( ${PROJECT_NAME} PUBLIC "libmimalloc" "libzstd" )

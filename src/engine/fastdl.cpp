@@ -482,7 +482,27 @@ bool FastDL_ClientOnConnReject(const char* const pszRejectReason, bool& bDownloa
 	{
 		std::vector<FastDlRequiredAddon_t> vecAddons;
 		if (!FastDL_ParseNoUrlReject(pszRejectReason, vecAddons))
+		{
+			// Weapon roster mismatch: disable only the mods whose manifest
+			// blocks this server, keep the compatible ones, then retry once.
+			bool bAdjusted = false;
+			if (DynamicWeapons_ClientRecoverFromReject(pszRejectReason, bAdjusted, svExplanation))
+			{
+				if (s_nAutoRetryCount >= FASTDL_MAX_AUTO_RETRIES_PER_CONNECT)
+				{
+					Warning(eDLL_T::FS, "[FastDL] Server still reports a weapon roster mismatch after disabling incompatible mods; stopping to prevent a reconnect loop.\n");
+					svExplanation += " The server still reports a weapon roster mismatch; join again after checking your mods.";
+					return true;
+				}
+
+				++s_nAutoRetryCount;
+				s_bIssuingFastDlRetry = true;
+				Cbuf_AddText(ECommandTarget_t::CBUF_FIRST_PLAYER, "retry\n");
+				return true;
+			}
+
 			return false;
+		}
 
 		svExplanation = "This server requires mods you do not have: " + FastDL_JoinAddonIds(vecAddons)
 			+ ". The server offers no download address (sv_downloadurl), so they cannot be downloaded automatically. Install them, then join again.";

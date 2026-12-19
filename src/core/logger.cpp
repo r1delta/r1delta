@@ -21,7 +21,12 @@
 #include "tier0/logging.h"
 #include "engine/cmd.h"
 #include "tier0/crash_report_context.h"
+#include "engine/host_transition_trace.h"
 #include "windows/console.h"
+#include <condition_variable>
+#include <deque>
+#include <string>
+#include <thread>
 
 // Colors the engine's developer console gives each severity; the external
 // console uses the same ones. A message has the caller's color, else the
@@ -63,6 +68,27 @@ public:
 
 static HANDLE s_hLogFile = INVALID_HANDLE_VALUE;
 static std::mutex s_LogMutex;
+
+// Output (debugger, external console, log file) is written by one background
+// thread so a logging call on the server frame or map load never waits on a
+// console pipe or disk. The console tail ring and the line callbacks stay on
+// the logging thread. A full queue falls back to a synchronous write, so the
+// memory held by the queue is bounded.
+struct LogOutputChunk_t
+{
+	std::string m_svText;
+	Color m_Color;
+	bool m_bEcho = true;
+};
+
+static std::mutex s_OutputMutex;
+static std::condition_variable s_OutputCV;
+static std::deque<LogOutputChunk_t> s_OutputQueue;
+static size_t s_nOutputQueuedBytes = 0;
+static std::thread s_OutputThread;
+static bool s_bOutputStop = false;
+static bool s_bOutputRunning = false;
+constexpr size_t LOG_OUTPUT_QUEUE_MAX_BYTES = 8 * 1024 * 1024;
 
 static bool s_bLogToConsole = false;
 static bool s_bSuppressDiagnostics = false;
@@ -143,6 +169,79 @@ static void Logger_WriteConsole(const char* const pszText, size_t nLen, const Co
 }
 
 //-----------------------------------------------------------------------------
+// Purpose: writes a chunk to the outputs now; also the fallback when the
+//          background queue is full
+//-----------------------------------------------------------------------------
+static void Logger_WriteNow(const char* const pszText, const size_t nLen, const Color color, const bool bEcho)
+{
+	OutputDebugStringA(pszText);
+
+	std::lock_guard<std::mutex> lock(s_LogMutex);
+
+	if (bEcho && s_bLogToConsole)
+		Logger_WriteConsole(pszText, nLen, color);
+
+	if (s_hLogFile != INVALID_HANDLE_VALUE)
+	{
+		DWORD nWritten;
+		WriteFile(s_hLogFile, pszText, static_cast<DWORD>(nLen), &nWritten, NULL);
+	}
+}
+
+//-----------------------------------------------------------------------------
+// Purpose: background output thread: batches queued lines into one file
+//          write and one debugger write, keeping their order
+//-----------------------------------------------------------------------------
+static void Logger_OutputThreadMain()
+{
+	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+
+	for (;;)
+	{
+		std::deque<LogOutputChunk_t> batch;
+
+		{
+			std::unique_lock<std::mutex> lock(s_OutputMutex);
+			s_OutputCV.wait(lock, []
+			{
+				return s_bOutputStop || !s_OutputQueue.empty();
+			});
+
+			if (s_OutputQueue.empty() && s_bOutputStop)
+				break;
+
+			batch.swap(s_OutputQueue);
+			s_nOutputQueuedBytes = 0;
+		}
+
+		std::string svCombined;
+		size_t nTotal = 0;
+		for (const LogOutputChunk_t& chunk : batch)
+			nTotal += chunk.m_svText.size();
+		svCombined.reserve(nTotal);
+		for (const LogOutputChunk_t& chunk : batch)
+			svCombined += chunk.m_svText;
+
+		if (!svCombined.empty())
+			OutputDebugStringA(svCombined.c_str());
+
+		std::lock_guard<std::mutex> logLock(s_LogMutex);
+
+		for (const LogOutputChunk_t& chunk : batch)
+		{
+			if (chunk.m_bEcho && s_bLogToConsole)
+				Logger_WriteConsole(chunk.m_svText.c_str(), chunk.m_svText.size(), chunk.m_Color);
+		}
+
+		if (s_hLogFile != INVALID_HANDLE_VALUE && !svCombined.empty())
+		{
+			DWORD nWritten;
+			WriteFile(s_hLogFile, svCombined.data(), static_cast<DWORD>(svCombined.size()), &nWritten, NULL);
+		}
+	}
+}
+
+//-----------------------------------------------------------------------------
 // Purpose: writes one piece of log text to every output
 // Input  : *pszText - 
 //          color    - color on the external console
@@ -156,23 +255,36 @@ static void Logger_Write(const char* const pszText, const Color color, const boo
 		return;
 
 	RecordConsoleTailLine(pszText);
-	OutputDebugStringA(pszText);
+	HostTransition_ProfileLogLine(pszText);
 
 	const size_t nCallbacks = s_nLineCallbacks.load(std::memory_order_acquire);
 
 	for (size_t i = 0; i < nCallbacks; i++)
 		s_LineCallbacks[i].load(std::memory_order_relaxed)(pszText);
 
-	std::lock_guard<std::mutex> lock(s_LogMutex);
+	bool bQueued = false;
 
-	if (bEcho && s_bLogToConsole)
-		Logger_WriteConsole(pszText, nLen, color);
-
-	if (s_hLogFile != INVALID_HANDLE_VALUE)
 	{
-		DWORD nWritten;
-		WriteFile(s_hLogFile, pszText, static_cast<DWORD>(nLen), &nWritten, NULL);
+		std::lock_guard<std::mutex> lock(s_OutputMutex);
+
+		if (s_bOutputRunning && s_nOutputQueuedBytes + nLen <= LOG_OUTPUT_QUEUE_MAX_BYTES)
+		{
+			LogOutputChunk_t& chunk = s_OutputQueue.emplace_back();
+			chunk.m_svText.assign(pszText, nLen);
+			chunk.m_Color = color;
+			chunk.m_bEcho = bEcho;
+			s_nOutputQueuedBytes += nLen;
+			bQueued = true;
+		}
 	}
+
+	if (bQueued)
+	{
+		s_OutputCV.notify_one();
+		return;
+	}
+
+	Logger_WriteNow(pszText, nLen, color, bEcho);
 }
 
 //-----------------------------------------------------------------------------
@@ -341,6 +453,16 @@ void Logger_Init(const wstring& svRootDir)
 		Console_SetCloseCallback(&Logger_RequestQuit);
 	}
 
+	{
+		std::lock_guard<std::mutex> lock(s_OutputMutex);
+		if (!s_bOutputRunning)
+		{
+			s_bOutputStop = false;
+			s_OutputThread = std::thread(&Logger_OutputThreadMain);
+			s_bOutputRunning = true;
+		}
+	}
+
 	g_CoreMsgVCallback = &EngineLoggerSink;
 }
 
@@ -350,6 +472,20 @@ void Logger_Init(const wstring& svRootDir)
 //-----------------------------------------------------------------------------
 void Logger_Shutdown()
 {
+	{
+		std::lock_guard<std::mutex> lock(s_OutputMutex);
+		s_bOutputStop = true;
+	}
+	s_OutputCV.notify_all();
+
+	if (s_OutputThread.joinable())
+		s_OutputThread.join();
+
+	{
+		std::lock_guard<std::mutex> lock(s_OutputMutex);
+		s_bOutputRunning = false;
+	}
+
 	std::lock_guard<std::mutex> lock(s_LogMutex);
 
 	if (s_hLogFile != INVALID_HANDLE_VALUE)

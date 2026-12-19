@@ -17,6 +17,9 @@
 #include "game/shared/persistentdata_slots.h"
 #include "game/shared/persistentdata_state.h"
 #include "public/engine/maxplayers.h"
+#include "engine/host_transition_trace.h"
+#include <atomic>
+#include <chrono>
 
 // Natives service due resends at most this often.
 constexpr double PDATA_NATIVE_SERVICE_INTERVAL = 0.25;
@@ -27,6 +30,10 @@ constexpr size_t PDATA_CLIENT_COMMAND_SIZE = 1024;
 static std::mutex s_ServerMutex;
 static std::array<PersistentDataState::PlayerState, PersistentDataSlots::kMaximumSupportedClients> s_ServerPlayers;
 static double s_flLastService = 0.0;
+// Set whenever a slot may have pending writes; cleared by the frame pass once
+// every slot is empty, so the common no-pending-worker case takes no lock and
+// scans no slots.
+static std::atomic<bool> s_bPendingWrites{ false };
 
 static bool PData_IsServerPlayerSlot(const int nSlot)
 {
@@ -133,6 +140,8 @@ static void PData_ServerWrite(const int nSlot, const char* const pszKey, const s
 	if (pState)
 	{
 		outcome = PersistentDataState::RecordServerWrite(*pState, svName, pszValue, nullptr, PData_Now(), true);
+		if (!pState->pending.empty())
+			s_bPendingWrites.store(true, std::memory_order_relaxed);
 	}
 	else
 	{
@@ -175,6 +184,28 @@ static void PData_ServerWrite(const int nSlot, const char* const pszKey, const s
 void PData_ServerReconcileIncoming(const int nSlot, std::vector<NET_SetConVar::cvar_t>& staged,
 	const PersistentDataState::KeyList& rejected, const PersistentDataState::ReportKind kind)
 {
+	const bool bProfile = HostTransition_ProfileEnabled();
+	const auto profileStart = bProfile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
+
+	struct CScopeTimer
+	{
+		bool bProfile;
+		std::chrono::steady_clock::time_point start;
+		int nSlot;
+		~CScopeTimer()
+		{
+			if (!bProfile)
+				return;
+			const double flMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+			if (flMs >= 0.25)
+			{
+				char szDetail[32];
+				snprintf(szDetail, sizeof(szDetail), "slot=%d", nSlot);
+				HostTransition_ProfileMarkMs("pdata-reconcile", flMs, szDetail);
+			}
+		}
+	} profileScope{ bProfile, profileStart, nSlot };
+
 	std::lock_guard<std::mutex> lock(s_ServerMutex);
 
 	if (!PData_IsServerPlayerSlot(nSlot))
@@ -191,6 +222,8 @@ void PData_ServerReconcileIncoming(const int nSlot, std::vector<NET_SetConVar::c
 
 	std::vector<size_t> indices;
 	PersistentDataState::EntryList entries;
+	indices.reserve(staged.size());
+	entries.reserve(staged.size());
 
 	for (size_t i = 0; i < staged.size(); ++i)
 	{
@@ -228,23 +261,48 @@ void PData_ServerReconcileIncoming(const int nSlot, std::vector<NET_SetConVar::c
 	}
 
 	PData_SendResends(nSlot, state, PData_Now());
+	if (!state.pending.empty())
+		s_bPendingWrites.store(true, std::memory_order_relaxed);
 }
 
 void PData_ServerOnClientCleared(const int nSlot)
 {
-	std::lock_guard<std::mutex> lock(s_ServerMutex);
+	const bool bProfile = HostTransition_ProfileEnabled();
+	const auto profileStart = bProfile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
+	{
+		std::lock_guard<std::mutex> lock(s_ServerMutex);
 
-	if (nSlot >= 0 && nSlot < PersistentDataSlots::kMaximumSupportedClients)
-		PersistentDataState::Reset(s_ServerPlayers[static_cast<size_t>(nSlot)]);
+		if (nSlot >= 0 && nSlot < PersistentDataSlots::kMaximumSupportedClients)
+			PersistentDataState::Reset(s_ServerPlayers[static_cast<size_t>(nSlot)]);
+	}
+	if (bProfile)
+	{
+		const double flMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - profileStart).count();
+		char szDetail[32];
+		snprintf(szDetail, sizeof(szDetail), "slot=%d", nSlot);
+		HostTransition_ProfileMarkMs("pdata-client-cleared", flMs, szDetail);
+	}
 }
 
 void PData_ServerRunFrame(const double flNow)
 {
-	if (PData_ServerMaxClients() <= 0)
+	if (PData_ServerMaxClients() <= 0 || !s_bPendingWrites.load(std::memory_order_relaxed))
 		return;
 
 	std::lock_guard<std::mutex> lock(s_ServerMutex);
 	PData_ServiceServerPlayers(false, flNow);
+
+	bool bAnyPending = false;
+	const int nMaxClients = PData_ServerMaxClients();
+	for (int nSlot = 0; nSlot < nMaxClients; ++nSlot)
+	{
+		if (!s_ServerPlayers[static_cast<size_t>(nSlot)].pending.empty())
+		{
+			bAnyPending = true;
+			break;
+		}
+	}
+	s_bPendingWrites.store(bAnyPending, std::memory_order_relaxed);
 }
 
 bool PData_ServerGetValue(int nSlot, const char* pszKey, std::string& svOut)

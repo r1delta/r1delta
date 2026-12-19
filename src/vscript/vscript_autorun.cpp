@@ -12,6 +12,7 @@
 #include "core/stdafx.h"
 #include "filesystem/basefilesystem.h"
 #include "vscript/vscript.h"
+#include "vscript/vscript_hooks.h"
 
 static const SQChar* const s_AutorunPrefixes[static_cast<int>(SQCONTEXT::COUNT)] = { "sv_", "cl_", "ui_" };
 
@@ -66,5 +67,9 @@ void Script_RunAutorunScripts(CSquirrelVM* const s)
 		{
 			Warning(s->GetNativeContext(), "Autorun script '%s' failed\n", szName);
 		}
+
+		// A mod's autorun may hook a function defined by a later autorun file.
+		// Resolve now so the next file already calls through the hook chain.
+		ScriptHooks_OnFrame(s);
 	}
 }

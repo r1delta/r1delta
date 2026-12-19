@@ -13,6 +13,7 @@
 #include "tier0/vprof.h"
 #include "tier0/etwprof.h"
 #include "tier1/lzss.h"
+#include "tier1/net_compress.h"
 #include "tier1/utlbuffer.h"
 
 #define LZSS_LOOKSHIFT		4
@@ -500,10 +501,14 @@ CSecLzssInputScope::~CSecLzssInputScope()
 //-----------------------------------------------------------------------------
 unsigned int CLZSS::SafeUncompress(const uint8* pInput, uint8* pOutput, unsigned int nOutputSize)
 {
+	const size_t nInputSize = (pInput && pInput == s_pScopeInput) ? s_nScopeInputSize : LZSS_INPUT_SIZE_UNKNOWN;
+
+	if (NetCompress_IsZstdStream(pInput, nInputSize))
+		return NetCompress_DecodeZstd(pInput, nInputSize, pOutput, nOutputSize);
+
 	if (Sec_GuardDisabled(SEC_GUARD_LZSS))
 		return CLZSS__SafeUncompress(this, pInput, pOutput, nOutputSize);
 
-	const size_t nInputSize = (pInput && pInput == s_pScopeInput) ? s_nScopeInputSize : LZSS_INPUT_SIZE_UNKNOWN;
 	const uint32 nDecoded = Sec_LzssDecode(pInput, nInputSize, pOutput, nOutputSize);
 
 	// Counted: every failed stream with an LZSS header (a body that also the

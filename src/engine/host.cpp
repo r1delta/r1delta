@@ -116,6 +116,7 @@ DECLARE_HOOK(Host_Init, "engine.dll + 0x182F80 : 88 4C 24 08 53 55 56 57 41 56 4
 DECLARE_HOOK(Host_Shutdown, "engine.dll + 0x184A60 : 48 83 EC 28 80 3D ?? ?? ?? ?? 00 0F 85 88 06 00 00",
 	[](auto& hook) -> void
 {
+	HostTransition_ProfileMark("host-shutdown-begin");
 	if (s_bHostInitialized)
 	{
 		for (size_t i = 0; i < Host_ShutdownCallbacks().size(); i++)
@@ -125,6 +126,7 @@ DECLARE_HOOK(Host_Shutdown, "engine.dll + 0x184A60 : 48 83 EC 28 80 3D ?? ?? ?? 
 	}
 
 	hook.Original();
+	HostTransition_ProfileMark("host-shutdown-end");
 });
 
 //-----------------------------------------------------------------------------
@@ -214,22 +216,24 @@ static void LevelLoad_End(const bool bStore, const char* const pszReason)
 	s_bLevelLoading = false;
 
 	VPKPrefetchStats_t stats;
-	if (!VPKMount_EndLevelLoad(bStore, stats))
-		return;
-
-	const double flSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - s_LevelLoadStart).count();
-	Msg(eDLL_T::FS, "Map load prefetch '%s' (%s, %.2f s): %zu chunks listed, %zu taken from workers (%zu waited %.1f ms), "
-		"%zu decoded by the game, %zu unused, %.0f MB decoded ahead; %zu chunks recorded%s\n",
-		s_szLevel, pszReason, flSeconds, stats.m_nListed, stats.m_nTaken, stats.m_nWaited,
-		static_cast<double>(stats.m_nWaitMicroseconds) / 1000.0, stats.m_nMissed, stats.m_nDropped,
-		static_cast<double>(stats.m_nWorkerDecodedBytes) / BYTES_PER_MB, stats.m_nRecorded,
-		stats.m_bStored ? ", stored for the next load" : "");
-
-	if (fs_prefetch_verify.GetBool())
+	if (VPKMount_EndLevelLoad(bStore, stats))
 	{
-		Msg(eDLL_T::FS, "Map load prefetch check: %zu worker results compared with the game's own decode, %zu differ\n",
-			stats.m_nVerified, stats.m_nVerifyMismatches);
+		const double flSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - s_LevelLoadStart).count();
+		Msg(eDLL_T::FS, "Map load prefetch '%s' (%s, %.2f s): %zu chunks listed, %zu taken from workers (%zu waited %.1f ms), "
+			"%zu decoded by the game, %zu unused, %.0f MB decoded ahead; %zu chunks recorded%s\n",
+			s_szLevel, pszReason, flSeconds, stats.m_nListed, stats.m_nTaken, stats.m_nWaited,
+			static_cast<double>(stats.m_nWaitMicroseconds) / 1000.0, stats.m_nMissed, stats.m_nDropped,
+			static_cast<double>(stats.m_nWorkerDecodedBytes) / BYTES_PER_MB, stats.m_nRecorded,
+			stats.m_bStored ? ", stored for the next load" : "");
+
+		if (fs_prefetch_verify.GetBool())
+		{
+			Msg(eDLL_T::FS, "Map load prefetch check: %zu worker results compared with the game's own decode, %zu differ\n",
+				stats.m_nVerified, stats.m_nVerifyMismatches);
+		}
 	}
+
+	HostTransition_ProfileMapEnd(s_szLevel, pszReason);
 }
 
 //-----------------------------------------------------------------------------
@@ -245,7 +249,10 @@ static void LevelLoad_Frame(double flRealTime)
 		s_flBeginRealTime = flRealTime;
 
 	if (g_pClientState->GetSignonState() == SIGNONSTATE::SIGNONSTATE_FULL)
+	{
+		HostTransition_ProfileMark("client-signon-full");
 		LevelLoad_End(true, "client fully connected");
+	}
 	else if (flRealTime - s_flBeginRealTime > LEVELLOAD_TIMEOUT_SECONDS)
 		LevelLoad_End(false, "timed out");
 }
@@ -423,6 +430,8 @@ DECLARE_HOOK(Host_NewGame, "engine.dll + 0x1841A0 : 48 8B C4 41 56 48 81 EC F0 0
 
 	if (pszMapName && pszMapName[0])
 	{
+		HostTransition_ProfileMapStart(pszMapName);
+
 		// The level name without a '.bsp' suffix names its chunk list.
 		snprintf(s_szLevel, sizeof(s_szLevel), "%s", pszMapName);
 		const size_t nLength = strlen(s_szLevel);
@@ -434,6 +443,7 @@ DECLARE_HOOK(Host_NewGame, "engine.dll + 0x1841A0 : 48 8B C4 41 56 48 81 EC F0 0
 		s_bLevelLoading = true;
 		s_LevelLoadStart = std::chrono::steady_clock::now();
 		s_flBeginRealTime = -1.0;
+		HostTransition_ProfileMark("vpk-prefetch-begin");
 	}
 
 	const bool bResult = hook.Original(pszMapName, bLoadGame, bBackgroundLevel, bSplitScreenConnect, pszOldMap, pszLandmark);
@@ -451,6 +461,7 @@ ON_DLL_LOAD("engine.dll", VHostLevelLoadPatches, [](CModule&)
 {
 	{
 		Host_AddShutdownCallback(&LevelLoad_HostShutdown);
+		Host_AddFrameCallback(&HostTransition_ProfileFrame);
 
 		if (!IsDedicated())
 			Host_AddFrameCallback(&LevelLoad_Frame);

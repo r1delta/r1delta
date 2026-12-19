@@ -12,6 +12,7 @@ void PhysicsCollisionScale_RunTests(); // Check() counts its failures
 void PhysicsMindist_RunTests(); // Check() counts its failures
 void PointContentsCache_RunTests(); // Check() counts its failures
 void VoicePtt_RunTests(); // Check() counts its failures
+void VoiceOpus_RunTests(); // Check() counts its failures
 int VehicleSoundState_RunTests(); // returns its own failure count
 void VehicleViewClamp_RunTests(); // Check() counts its failures
 void WorldBorder_RunTests(); // Check() counts its failures

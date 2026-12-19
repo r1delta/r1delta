@@ -15,10 +15,6 @@ constexpr int VOICE_OPUS_PACKET_BYTES = 40;
 constexpr opus_int32 VOICE_OPUS_BITRATE = 40000;
 constexpr int VOICE_OPUS_COMPLEXITY = 10;
 
-// Noise gate: samples quieter than this amplitude fade out with this release.
-constexpr float VOICE_GATE_THRESHOLD = 500.0f;
-constexpr double VOICE_GATE_RELEASE_SECONDS = 0.01;
-
 // CreateInterface return codes (Source 'IFACE_OK' and 'IFACE_FAILED').
 constexpr int VOICE_IFACE_OK = 0;
 constexpr int VOICE_IFACE_FAILED = 1;
@@ -38,12 +34,10 @@ public:
 private:
 	virtual ~CVoiceCodec_Opus() override;
 
-	void ApplyNoiseGate(int16* pSamples);
 	void EncodeFrame(int16* pSamples, char* pPacket);
 
 	OpusEncoder* m_pEncoder = nullptr;
 	OpusDecoder* m_pDecoder = nullptr;
-	float m_flGateGain = 1.0f;
 
 	// Samples of the frame that is not complete yet.
 	int16 m_EncodeBuffer[VOICE_OPUS_FRAME_SAMPLES] = {};
@@ -95,28 +89,11 @@ bool CVoiceCodec_Opus::Init(int /*nQuality*/, unsigned int nSamplesPerSec)
 }
 
 //-----------------------------------------------------------------------------
-// Purpose: fades the frame out where it stays under the gate threshold
-//-----------------------------------------------------------------------------
-void CVoiceCodec_Opus::ApplyNoiseGate(int16* const pSamples)
-{
-	static const float s_flSmoothing = static_cast<float>(1.0 - std::exp(-1.0 / (VOICE_OPUS_SAMPLE_RATE * VOICE_GATE_RELEASE_SECONDS)));
-
-	for (int i = 0; i < VOICE_OPUS_FRAME_SAMPLES; i++)
-	{
-		const float flTarget = std::abs(static_cast<float>(pSamples[i])) > VOICE_GATE_THRESHOLD ? 1.0f : 0.0f;
-		m_flGateGain += (flTarget - m_flGateGain) * s_flSmoothing;
-		pSamples[i] = static_cast<int16>(pSamples[i] * m_flGateGain);
-	}
-}
-
-//-----------------------------------------------------------------------------
 // Purpose: encodes one frame into one packet of exactly
 //          VOICE_OPUS_PACKET_BYTES bytes; the receiver splits on that size
 //-----------------------------------------------------------------------------
 void CVoiceCodec_Opus::EncodeFrame(int16* const pSamples, char* const pPacket)
 {
-	ApplyNoiseGate(pSamples);
-
 	unsigned char* const pData = reinterpret_cast<unsigned char*>(pPacket);
 	const opus_int32 nLength = opus_encode(m_pEncoder, pSamples, VOICE_OPUS_FRAME_SAMPLES, pData, VOICE_OPUS_PACKET_BYTES);
 
@@ -171,12 +148,14 @@ int CVoiceCodec_Opus::Compress(const char* const pUncompressed, int nSamples, ch
 		nCompressedBytes += VOICE_OPUS_PACKET_BYTES;
 	}
 
-	// Keep the newest samples that fit the partial frame.
+	// Keep the earliest samples that fit the partial frame; the remainder
+	// could not be encoded for lack of output space and is dropped from the
+	// end so playback stays contiguous.
 	const int nKeep = Min(nSamples, VOICE_OPUS_FRAME_SAMPLES - m_nEncodeBufferSamples);
 
 	if (nKeep > 0)
 	{
-		memcpy(&m_EncodeBuffer[m_nEncodeBufferSamples], &pInput[nSamples - nKeep], nKeep * VOICE_BYTES_PER_SAMPLE);
+		memcpy(&m_EncodeBuffer[m_nEncodeBufferSamples], pInput, nKeep * VOICE_BYTES_PER_SAMPLE);
 		m_nEncodeBufferSamples += nKeep;
 	}
 
@@ -218,7 +197,6 @@ bool CVoiceCodec_Opus::ResetState()
 
 	opus_encoder_ctl(m_pEncoder, OPUS_RESET_STATE);
 	opus_decoder_ctl(m_pDecoder, OPUS_RESET_STATE);
-	m_flGateGain = 1.0f;
 	m_nEncodeBufferSamples = 0;
 	return true;
 }

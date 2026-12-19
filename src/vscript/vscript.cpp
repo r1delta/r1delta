@@ -5,6 +5,7 @@
 //=============================================================================//
 #include "core/stdafx.h"
 #include "vscript/vscript.h"
+#include "vscript/vscript_hooks.h"
 
 static constexpr int SCRIPT_CONTEXT_COUNT = static_cast<int>(SQCONTEXT::COUNT);
 
@@ -253,6 +254,8 @@ void Script_OnVMCreated(CSquirrelVM* const s)
 	s_nScriptVMThreads[nIndex].store(GetCurrentThreadId(), std::memory_order_release);
 	s_pScriptVMs[nIndex].store(s, std::memory_order_release);
 
+	ScriptHooks_OnVMCreated(s);
+
 	DevMsg(s->GetNativeContext(), "Created %s VM %p\n", SQVM_GetContextName(context), static_cast<void*>(s));
 }
 
@@ -269,6 +272,8 @@ void Script_OnVMDestroyed(CSquirrelVM* const s)
 		return; // Not the current VM of the context.
 
 	s_Initialization[nIndex] = {};
+
+	ScriptHooks_OnVMDestroyed(s);
 
 	vector<ScriptDestroyCallback_t> vecDestroyCallbacks;
 	{
@@ -365,16 +370,16 @@ void Script_OnFrame(CSquirrelVM* const s)
 	{
 		std::lock_guard<std::mutex> lock(s_PendingCodeMutex);
 
-		if (s_PendingCode[nIndex].empty())
-			return;
-
-		vecCode.swap(s_PendingCode[nIndex]);
+		if (!s_PendingCode[nIndex].empty())
+			vecCode.swap(s_PendingCode[nIndex]);
 	}
 
 	for (const string& svCode : vecCode)
 	{
 		Script_Run(s, svCode.c_str());
 	}
+
+	ScriptHooks_OnFrame(s);
 }
 
 // These native functions finish the complete context setup, not just the

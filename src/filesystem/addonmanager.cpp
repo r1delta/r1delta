@@ -10,15 +10,33 @@
 #include "vpklib/packedstore.h"
 
 #include <algorithm>
+#include <atomic>
 #include <fstream>
 #include <system_error>
 
 // An 'addoninfo.txt' larger than this is not read.
 constexpr uint64 ADDONS_MAX_INFO_SIZE = 1024 * 1024;
+// A per-key KV override patch larger than this is not read.
+constexpr uint64 ADDONS_MAX_OVERRIDE_SIZE = 8 * 1024 * 1024;
 
 static std::mutex s_AddonsMutex;
 static std::filesystem::path s_ModDir;
 static void (*s_pfnApply)() = nullptr;
+// The list Addons_GetList/Addons_Apply last reconciled, so the override
+// reader never has to reconcile (or invalidate its own cache) on every open.
+static vector<AddonListEntry_t> s_LastEntries;
+static bool s_bHasLastEntries = false;
+static std::atomic<uint64> s_nRevision{ 1 };
+
+static void AddonManager_BumpRevision()
+{
+	s_nRevision.fetch_add(1, std::memory_order_acq_rel);
+}
+
+uint64 Addons_GetRevision()
+{
+	return s_nRevision.load(std::memory_order_acquire);
+}
 
 static bool AddonManager_EqualsNoCase(const std::string_view svLeft, const std::string_view svRight)
 {
@@ -52,7 +70,14 @@ static std::filesystem::path AddonManager_GetModDirectory()
 void AddonManager_SetModDirectory(const std::filesystem::path& modDir)
 {
 	std::lock_guard<std::mutex> lock(s_AddonsMutex);
-	s_ModDir = modDir.lexically_normal();
+	const std::filesystem::path normalized = modDir.lexically_normal();
+
+	if (normalized != s_ModDir)
+	{
+		s_ModDir = normalized;
+		s_bHasLastEntries = false;
+		AddonManager_BumpRevision();
+	}
 }
 
 void AddonManager_SetApplyCallback(void (*pfnApply)())
@@ -136,13 +161,25 @@ static bool AddonManager_ReconcileIn(const std::filesystem::path& modDir, vector
 	if ((bChanged || loaded == AddonListLoad_t::INVALID) && !AddonList_Save(listFile, vecEntries))
 		Warning(eDLL_T::FS, "Addon list '%s' could not be written.\n", listFile.string().c_str());
 
+	s_LastEntries = vecEntries;
+	s_bHasLastEntries = true;
 	return true;
 }
 
 bool AddonManager_Reconcile(vector<AddonListEntry_t>& vecEntries)
 {
-	std::lock_guard<std::mutex> lock(s_AddonsMutex);
-	return AddonManager_ReconcileIn(s_ModDir, vecEntries);
+	const bool bResult = [&]()
+	{
+		std::lock_guard<std::mutex> lock(s_AddonsMutex);
+		return AddonManager_ReconcileIn(s_ModDir, vecEntries);
+	}();
+
+	// Any search path update calls this; invalidate overlays even when the
+	// addon list itself did not change, as the content below an addon may.
+	if (bResult)
+		AddonManager_BumpRevision();
+
+	return bResult;
 }
 
 //-----------------------------------------------------------------------------
@@ -355,6 +392,9 @@ static bool AddonManager_SetEnabled(const char* const pszName, const size_t nInd
 		return false;
 	}
 
+	s_LastEntries = vecEntries;
+	s_bHasLastEntries = true;
+	AddonManager_BumpRevision();
 	return true;
 }
 
@@ -377,7 +417,73 @@ bool Addons_Apply()
 	}
 
 	s_pfnApply();
+	AddonManager_BumpRevision();
 	return true;
+}
+
+//-----------------------------------------------------------------------------
+// Purpose: collects the per-key override patches of one target path
+//-----------------------------------------------------------------------------
+bool Addons_GetOverrides(const char* const pszTarget, vector<std::string>& vecPatches)
+{
+	vecPatches.clear();
+
+	if (!pszTarget || !pszTarget[0] || pszTarget[0] == '\\' || strchr(pszTarget, ':') || strstr(pszTarget, ".."))
+		return false;
+
+	vector<AddonListEntry_t> vecEntries;
+	bool bReconcile = false;
+	{
+		std::lock_guard<std::mutex> lock(s_AddonsMutex);
+		if (s_bHasLastEntries)
+			vecEntries = s_LastEntries;
+		else
+			bReconcile = true;
+	}
+
+	if (bReconcile)
+	{
+		if (!AddonManager_Reconcile(vecEntries))
+			return false;
+	}
+
+	const std::filesystem::path modDir = AddonManager_GetModDirectory();
+	if (modDir.empty())
+		return false;
+
+	const string svPatch = string("overrides/") + pszTarget;
+	// The engine asks for the playlist under either name; accept a patch under
+	// the alias too, preferring the canonical file.
+	const string svAliasPatch = strcmp(pszTarget, "playlists.txt") == 0
+		? string("overrides/tfoplaylists.txt") : string();
+
+	// First listed addon wins, so apply the list back to front.
+	for (size_t i = vecEntries.size(); i-- > 0;)
+	{
+		const AddonListEntry_t& entry = vecEntries[i];
+		if (!entry.m_bEnabled)
+			continue;
+
+		std::filesystem::path addonPath;
+		if (!AddonManager_GetAddonPath(entry.m_Name.c_str(), addonPath))
+			continue;
+
+		const bool bArchive = AddonManager_IsArchiveName(entry.m_Name);
+		string svText;
+
+		if (!AddonManager_ReadAddonFile(addonPath, bArchive, svPatch.c_str(), ADDONS_MAX_OVERRIDE_SIZE, svText))
+		{
+			if (svAliasPatch.empty()
+				|| !AddonManager_ReadAddonFile(addonPath, bArchive, svAliasPatch.c_str(), ADDONS_MAX_OVERRIDE_SIZE, svText))
+			{
+				continue;
+			}
+		}
+
+		vecPatches.push_back(std::move(svText));
+	}
+
+	return !vecPatches.empty();
 }
 
 bool Addons_TryGetEnabledPaths(vector<string>& vecPaths)

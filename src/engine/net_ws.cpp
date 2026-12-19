@@ -11,6 +11,7 @@
 #include "security/guard.h"
 #include "security/datagram_policy.h"
 #include "security/bounded_lzss.h"
+#include "tier1/net_compress.h"
 #include "engine/net_ws.h"
 #include "inetchannel.h"
 
@@ -762,8 +763,18 @@ ON_DLL_UNLOAD("engine.dll", VNetReceiveGuardCleanup, [](CModule&)
 });
 
 DECLARE_HOOK(NET_BufferToBufferDecompress, "engine.dll + 0x203780 : 48 89 5C 24 08 57 48 83 EC 20 49 8B F9 4D 8B D0",
-	[](auto& hook, uint8* pDest, size_t* pDestLen, const uint8* pSource, size_t nSourceLen) -> bool
+	[](auto& hook, char* pDest, size_t* pDestLen, const char* pSource, size_t nSourceLen) -> bool
 {
+	const uint8* const pBytes = reinterpret_cast<const uint8*>(pSource);
+	if (pDest && pDestLen && pBytes && NetCompress_IsZstdStream(pBytes, nSourceLen))
+	{
+		const uint32 nDecoded = NetCompress_DecodeZstd(pBytes, nSourceLen, reinterpret_cast<uint8*>(pDest), static_cast<uint32>(*pDestLen));
+		if (nDecoded == 0)
+			return false;
+		*pDestLen = nDecoded;
+		return true;
+	}
+
 	CSecLzssInputScope scope(pSource, nSourceLen);
 	return hook.Original(pDest, pDestLen, pSource, nSourceLen);
 });

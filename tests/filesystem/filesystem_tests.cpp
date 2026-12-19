@@ -83,6 +83,7 @@ int main()
 		AddonListState_RunTests();
 		AddonImage_RunTests();
 		FileCache_RunTests();
+		KvMerge_RunTests();
 	}
 	catch (const std::exception& error)
 	{

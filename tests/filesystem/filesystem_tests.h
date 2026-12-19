@@ -15,5 +15,6 @@ void PackedStore_RunTests();
 void AddonListState_RunTests();
 void AddonImage_RunTests();
 void FileCache_RunTests();
+void KvMerge_RunTests();
 
 #endif // FILESYSTEM_TESTS_H

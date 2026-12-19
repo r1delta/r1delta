@@ -282,36 +282,52 @@ static bool Prefetch_LoadList(const std::filesystem::path& listPath, const Sessi
 }
 
 //-----------------------------------------------------------------------------
-// Purpose: writes the list of this load, replacing the file atomically
+// Purpose: a copy of this load's list and archive stamps, so the file write
+//          runs off the main thread after the level load ends
 //-----------------------------------------------------------------------------
-static bool Prefetch_StoreList(const std::filesystem::path& listPath, const Session_t& session)
+struct PrefetchStoreArchive_t
+{
+	std::string m_svName;
+	uint64 m_nSize;
+	int64 m_nWriteTime;
+};
+
+struct PrefetchStoreTask_t
+{
+	std::filesystem::path m_ListPath;
+	std::string m_RootKey;
+	std::string m_Level;
+	std::vector<std::vector<PrefetchStoreArchive_t>> m_Stores;
+	std::vector<ChunkRecord_t> m_Recorded;
+};
+
+static vector<uint8> Prefetch_BuildListBytes(const PrefetchStoreTask_t& task)
 {
 	vector<uint8> vecBytes;
-	vecBytes.reserve(128 + session.m_Recorded.size() * 34);
+	vecBytes.reserve(128 + task.m_Recorded.size() * 34);
 
 	Prefetch_Append(vecBytes, VPK_PREFETCH_MAGIC);
 	Prefetch_Append(vecBytes, VPK_PREFETCH_VERSION);
-	Prefetch_AppendString(vecBytes, session.m_RootKey);
-	Prefetch_AppendString(vecBytes, session.m_Level);
+	Prefetch_AppendString(vecBytes, task.m_RootKey);
+	Prefetch_AppendString(vecBytes, task.m_Level);
 
-	Prefetch_Append(vecBytes, static_cast<uint32>(session.m_vecStores.size()));
+	Prefetch_Append(vecBytes, static_cast<uint32>(task.m_Stores.size()));
 
-	for (const std::shared_ptr<const CPackedStore>& pStore : session.m_vecStores)
+	for (const std::vector<PrefetchStoreArchive_t>& vecArchives : task.m_Stores)
 	{
-		const vector<VPKArchiveStamp_t>& vecArchives = pStore->GetArchives();
 		Prefetch_Append(vecBytes, static_cast<uint32>(vecArchives.size()));
 
-		for (const VPKArchiveStamp_t& archive : vecArchives)
+		for (const PrefetchStoreArchive_t& archive : vecArchives)
 		{
-			Prefetch_AppendString(vecBytes, archive.m_Path.filename().string());
+			Prefetch_AppendString(vecBytes, archive.m_svName);
 			Prefetch_Append(vecBytes, archive.m_nSize);
 			Prefetch_Append(vecBytes, archive.m_nWriteTime);
 		}
 	}
 
-	Prefetch_Append(vecBytes, static_cast<uint32>(session.m_Recorded.size()));
+	Prefetch_Append(vecBytes, static_cast<uint32>(task.m_Recorded.size()));
 
-	for (const ChunkRecord_t& chunk : session.m_Recorded)
+	for (const ChunkRecord_t& chunk : task.m_Recorded)
 	{
 		Prefetch_Append(vecBytes, chunk.m_Key.m_nStoreIndex);
 		Prefetch_Append(vecBytes, chunk.m_Key.m_nArchiveIndex);
@@ -322,26 +338,68 @@ static bool Prefetch_StoreList(const std::filesystem::path& listPath, const Sess
 	}
 
 	Prefetch_Append(vecBytes, Prefetch_Hash(vecBytes.data(), vecBytes.size()));
+	return vecBytes;
+}
+
+// Pending background list writes. A new load waits for them before reading
+// the list: in normal play a map change is seconds away and the write has
+// finished; a test that ends and begins a load back to back still sees the
+// list deterministically.
+static std::mutex s_StoreTaskMutex;
+static std::condition_variable s_StoreTaskCV;
+static size_t s_nPendingStoreTasks = 0;
+
+static void Prefetch_WaitPendingStores()
+{
+	std::unique_lock<std::mutex> lock(s_StoreTaskMutex);
+	s_StoreTaskCV.wait(lock, [] { return s_nPendingStoreTasks == 0; });
+}
+
+static void Prefetch_StoreTaskDone()
+{
+	{
+		std::lock_guard<std::mutex> lock(s_StoreTaskMutex);
+		if (s_nPendingStoreTasks)
+			--s_nPendingStoreTasks;
+	}
+	s_StoreTaskCV.notify_all();
+}
+
+//-----------------------------------------------------------------------------
+// Purpose: writes the list of this load, replacing the file atomically; runs
+//          on a background thread so a map change does not wait for the write
+//-----------------------------------------------------------------------------
+static void Prefetch_StoreListTask(PrefetchStoreTask_t task)
+{
+	struct CPendingGuard
+	{
+		~CPendingGuard() { Prefetch_StoreTaskDone(); }
+	} pendingGuard;
+
+	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+
+	const vector<uint8> vecBytes = Prefetch_BuildListBytes(task);
+
+	// One writer at a time; the temporary name is shared.
+	static std::mutex s_StoreFileMutex;
+	std::lock_guard<std::mutex> lock(s_StoreFileMutex);
 
 	std::error_code error;
-	std::filesystem::create_directories(listPath.parent_path(), error);
+	std::filesystem::create_directories(task.m_ListPath.parent_path(), error);
 
-	std::filesystem::path temporary = listPath;
+	std::filesystem::path temporary = task.m_ListPath;
 	temporary += L".tmp";
 	{
 		std::ofstream stream(temporary, std::ios::binary | std::ios::trunc);
 		if (!stream.write(reinterpret_cast<const char*>(vecBytes.data()), static_cast<std::streamsize>(vecBytes.size())))
-			return false;
+			return;
 	}
 
-	std::filesystem::rename(temporary, listPath, error);
+	std::filesystem::rename(temporary, task.m_ListPath, error);
 	if (error)
 	{
 		std::filesystem::remove(temporary, error);
-		return false;
 	}
-
-	return true;
 }
 
 //-----------------------------------------------------------------------------
@@ -473,6 +531,8 @@ static std::shared_ptr<Session_t> Prefetch_Detach()
 void VPKPrefetch_Begin(const std::vector<std::shared_ptr<const CPackedStore>>& vecStores, const std::string& svRootKey,
 	const char* pszLevel, size_t nThreads, size_t nBudgetBytes, bool bVerify)
 {
+	Prefetch_WaitPendingStores();
+
 	std::lock_guard<std::mutex> beginEnd(s_BeginEndMutex);
 	Prefetch_Detach();
 
@@ -551,7 +611,44 @@ bool VPKPrefetch_End(bool bStore, VPKPrefetchStats_t& stats)
 	pSession->m_Stats.m_nRecorded = pSession->m_Recorded.size();
 
 	if (bStore && !pSession->m_Recorded.empty())
-		pSession->m_Stats.m_bStored = Prefetch_StoreList(VPKCache_GetLoadListPath(pSession->m_RootKey, pSession->m_Level.c_str()), *pSession);
+	{
+		PrefetchStoreTask_t task;
+		task.m_ListPath = VPKCache_GetLoadListPath(pSession->m_RootKey, pSession->m_Level.c_str());
+		task.m_RootKey = pSession->m_RootKey;
+		task.m_Level = pSession->m_Level;
+		task.m_Stores.reserve(pSession->m_vecStores.size());
+
+		for (const std::shared_ptr<const CPackedStore>& pStore : pSession->m_vecStores)
+		{
+			std::vector<PrefetchStoreArchive_t> vecStamps;
+			if (pStore)
+			{
+				const vector<VPKArchiveStamp_t>& vecArchives = pStore->GetArchives();
+				vecStamps.reserve(vecArchives.size());
+
+				for (const VPKArchiveStamp_t& archive : vecArchives)
+					vecStamps.push_back({ archive.m_Path.filename().string(), archive.m_nSize, archive.m_nWriteTime });
+			}
+			task.m_Stores.push_back(std::move(vecStamps));
+		}
+
+		task.m_Recorded = pSession->m_Recorded;
+
+		try
+		{
+			{
+				std::lock_guard<std::mutex> taskLock(s_StoreTaskMutex);
+				++s_nPendingStoreTasks;
+			}
+			std::thread(&Prefetch_StoreListTask, std::move(task)).detach();
+			pSession->m_Stats.m_bStored = true;
+		}
+		catch (const std::exception&)
+		{
+			// Out of thread resources: the load still ends; the next load records again.
+			Prefetch_StoreTaskDone();
+		}
+	}
 
 	stats = pSession->m_Stats;
 	return true;

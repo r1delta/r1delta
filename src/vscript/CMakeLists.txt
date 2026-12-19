@@ -8,6 +8,9 @@ add_sources( SOURCE_GROUP "Private"
     "vscript.h"
     "vscript_autorun.cpp"
     "vscript_cmds.cpp"
+    "vscript_hooks.cpp"
+    "vscript_hooks.h"
+    "vscript_hooks_logic.h"
     "scriptmanager.cpp"
     "scriptmanager.h"
 )
@@ -52,3 +55,5 @@ add_sources( SOURCE_GROUP "Public"
 end_sources()
 
 target_include_directories( ${PROJECT_NAME} PRIVATE "${ENGINE_SOURCE_DIR}/vscript/languages/squirrel_re/include/" )
+
+add_subdirectory( "${CMAKE_SOURCE_DIR}/tests/vscript" "${CMAKE_BINARY_DIR}/tests/vscript" )

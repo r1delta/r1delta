@@ -63,6 +63,8 @@ static uint64 s_nPlayerModEnable;                                // The client r
 static uint64 s_nBanMasks[MAX_PLAYER_ARRAY_SDK];                 // Players the listener banned ('vban').
 static uint64 s_nSentGameRulesMasks[MAX_PLAYER_ARRAY_SDK];       // Game rules mask of the last VoiceMask.
 static uint64 s_nSentBanMasks[MAX_PLAYER_ARRAY_SDK];             // Ban mask of the last VoiceMask.
+static uint64 s_nAppliedListenMasks[MAX_PLAYER_ARRAY_SDK];       // Listen mask last passed to the engine.
+static bool s_bAppliedListenMaskValid[MAX_PLAYER_ARRAY_SDK];     // False when the engine mask was cleared.
 
 //-----------------------------------------------------------------------------
 // Purpose: players the voice manager covers: the stock code caps this at 16
@@ -237,6 +239,7 @@ void CVoiceGameMgr::Update()
 		}
 
 		const uint64 nBanMask = s_nBanMasks[nEntity];
+		const uint64 nListenMask = nGameRulesMask & ~nBanMask;
 
 		if (nGameRulesMask != s_nSentGameRulesMasks[nEntity] || nBanMask != s_nSentBanMasks[nEntity])
 		{
@@ -258,16 +261,24 @@ void CVoiceGameMgr::Update()
 			UserMessage_End();
 		}
 
-		// Tell the engine.
+		// Tell the engine. Applying 64 listener x talker pairs every update is
+		// O(N^2) work in a 0.3 s tick; only push when the mask changed or the
+		// engine's copy was cleared.
+		if (s_bAppliedListenMaskValid[nEntity] && s_nAppliedListenMasks[nEntity] == nListenMask)
+			continue;
+
 		IVoiceServer* const pVoiceServer = *g_ppServerVoiceServer;
 
-		for (int nOther = 0; nOther < nMaxPlayers; nOther++)
+		for (int nOther = 0; nOther < MAX_PLAYERS_SDK; nOther++)
 		{
 			const uint64 nOtherBit = Voice_PlayerBit(nOther);
-			const bool bCanHear = (nGameRulesMask & nOtherBit) && !(nBanMask & nOtherBit);
+			const bool bCanHear = (nListenMask & nOtherBit) != 0;
 
 			pVoiceServer->SetClientListening(nClient + 1, nOther + 1, bCanHear);
 		}
+
+		s_nAppliedListenMasks[nEntity] = nListenMask;
+		s_bAppliedListenMaskValid[nEntity] = true;
 	}
 }
 // The stock voice player cap, left unpatched: the replacements above do not
@@ -308,10 +319,17 @@ void Voice_ResetClientState(edict_t* pEntity)
 	if (nClient >= 0 && nClient < MAX_PLAYERS_SDK)
 	{
 		const int nEntity = nClient + 1;
+		const uint64 nBit = Voice_PlayerBit(nClient);
 
-		s_nWantModEnable |= Voice_PlayerBit(nClient);
+		s_nWantModEnable |= nBit;
 		s_nSentGameRulesMasks[nEntity] = 0;
 		s_nSentBanMasks[nEntity] = 0;
+
+		// VoiceServer_ClearListenMask zeroed this slot's sender row; every
+		// listener's cached copy of that bit is now stale.
+		for (int i = 0; i < MAX_PLAYER_ARRAY_SDK; i++)
+			s_nAppliedListenMasks[i] &= ~nBit;
+		s_bAppliedListenMaskValid[nEntity] = false;
 	}
 }
 

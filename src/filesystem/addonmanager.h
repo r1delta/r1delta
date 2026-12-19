@@ -32,4 +32,15 @@ bool AddonManager_Reconcile(std::vector<AddonListEntry_t>& vecEntries);
 // Sets the function Addons_Apply runs.
 void AddonManager_SetApplyCallback(void (*pfnApply)());
 
+// Increments whenever the enabled addon set or its mounts may have changed.
+// Filesystem overlays key their caches on it.
+uint64 Addons_GetRevision();
+
+// Collects the per-key override patches ('overrides/<target>') of the enabled
+// addons for one normalized relative target path. Patches come in ascending
+// priority (the last addon listed first, the first addon listed last) so a
+// later Apply merge lets the higher priority addon win. False when no enabled
+// addon patches the target or before the addon list is known.
+bool Addons_GetOverrides(const char* pszTarget, std::vector<std::string>& vecPatches);
+
 #endif // ADDONMANAGER_H

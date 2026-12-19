@@ -20,4 +20,6 @@ add_sources( SOURCE_GROUP "Private"
 
 end_sources()
 
+target_link_libraries( ${PROJECT_NAME} PUBLIC "tier1" "libzstd" )
+
 add_subdirectory( "${CMAKE_SOURCE_DIR}/tests/security" "${CMAKE_BINARY_DIR}/tests/security" )

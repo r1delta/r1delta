@@ -6,6 +6,7 @@
 #include "core/stdafx.h"
 #include "core/init.h"
 #include "tier0/crashhandler.h"
+#include "engine/crash_notify.h"
 
 static CMemory g_pServerDllSelectByGameMode;
 
@@ -100,6 +101,10 @@ DECLARE_HOOK(Sys_ErrorV, "engine.dll + 0x1C17E0 : 48 89 5C 24 08 57 48 81 EC 30 
 	va_copy(argsCopy, args);
 	vsnprintf(szMessage, sizeof(szMessage), pszFormat, argsCopy);
 	va_end(argsCopy);
+
+	// Engine thread is still healthy here: send the close/crash notice before
+	// the native error box and termination path run.
+	CrashNotify_OnEngineError(szMessage, IsDedicated());
 
 	CrashHandler_ReportEngineError(szMessage);
 	return hook.Original(pUnused, pszFormat, args);

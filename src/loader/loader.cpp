@@ -14,6 +14,7 @@
 #include <string>
 
 #include "core/shared_pch.h"
+#include "windows/appcontainer.h"
 
 extern "C"
 {
@@ -29,24 +30,28 @@ typedef int (*LauncherMainFn)(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPST
 //-----------------------------------------------------------------------------
 // Purpose: reports a fatal bootstrap error and terminates
 //-----------------------------------------------------------------------------
+[[noreturn]] static void Loader_FatalText(const wchar_t* const pwszText)
+{
+#ifdef LOADER_DEDICATED
+	if (GetConsoleWindow())
+		fwprintf(stderr, L"%ls\n", pwszText);
+	else
+		MessageBoxW(NULL, pwszText, L"R1Delta Dedicated Server Error", MB_ICONERROR | MB_OK);
+#else
+	MessageBoxW(NULL, pwszText, L"R1Delta Launcher Error", MB_ICONERROR | MB_OK);
+#endif
+	ExitProcess(1);
+}
+
 [[noreturn]] static void Loader_Fatal(const wchar_t* const pwszWhat, const std::wstring& svSubject)
 {
 	wchar_t wszText[1024];
 	swprintf_s(wszText, L"%ls \"%ls\" (error %lu).\n\nMake sure R1Delta is installed into the game directory.",
 		pwszWhat, svSubject.c_str(), GetLastError());
 
-#ifdef LOADER_DEDICATED
-	if (GetConsoleWindow())
-		fwprintf(stderr, L"%ls\n", wszText);
-	else
-		MessageBoxW(NULL, wszText, L"R1Delta Dedicated Server Error", MB_ICONERROR | MB_OK);
-#else
-	MessageBoxW(NULL, wszText, L"R1Delta Launcher Error", MB_ICONERROR | MB_OK);
-#endif
-	ExitProcess(1);
+	Loader_FatalText(wszText);
 }
 
-#ifdef LOADER_DEDICATED
 static bool Loader_HasRawSwitchW(const wchar_t* const pwszCmdLine, const wchar_t* const pwszSwitch)
 {
 	if (!pwszCmdLine || !pwszSwitch)
@@ -87,6 +92,7 @@ static bool Loader_HasRawSwitchW(const wchar_t* const pwszCmdLine, const wchar_t
 	return false;
 }
 
+#ifdef LOADER_DEDICATED
 static bool Loader_ShouldDetachDedicatedConsole()
 {
 	const wchar_t* const pwszCmdLine = GetCommandLineW();
@@ -129,9 +135,17 @@ static const wchar_t* const LOADER_GUI_LAUNCHER_EXE = L"r1delta.exe";
 // Purpose: starts the GUI launcher, which checks the installation and then
 //          starts this executable again with the launcher variable set
 //-----------------------------------------------------------------------------
-static void Loader_StartGuiLauncher(const std::wstring& svRootDir)
+static void Loader_StartGuiLauncher(const std::wstring& svRootDir, const bool bAppContainer)
 {
 	const std::wstring svLauncherPath = svRootDir + L"\\" + LOADER_GUI_LAUNCHER_EXE;
+
+	// The launcher forwards its own command line to Titanfall.exe, so the
+	// sandbox switch reaches the game through this process too.
+	std::wstring svCommandLine = L"\"" + svLauncherPath + L"\"";
+	if (bAppContainer)
+		svCommandLine += L" " APPCONTAINER_PARM_W;
+	std::vector<wchar_t> vCommandLine(svCommandLine.begin(), svCommandLine.end());
+	vCommandLine.push_back(L'\0');
 
 	STARTUPINFOW startupInfo = {};
 	startupInfo.cb = sizeof(startupInfo);
@@ -140,7 +154,7 @@ static void Loader_StartGuiLauncher(const std::wstring& svRootDir)
 
 	PROCESS_INFORMATION processInfo = {};
 
-	if (!CreateProcessW(svLauncherPath.c_str(), NULL, NULL, NULL, FALSE,
+	if (!CreateProcessW(svLauncherPath.c_str(), vCommandLine.data(), NULL, NULL, FALSE,
 		CREATE_DEFAULT_ERROR_MODE | CREATE_NEW_PROCESS_GROUP, NULL, svRootDir.c_str(), &startupInfo, &processInfo))
 	{
 		MessageBoxW(NULL, L"Failed to start the launcher!", L"R1Delta Launcher Error", MB_OK);
@@ -171,11 +185,33 @@ static int Loader_RunGame(const HINSTANCE hInstance, const int nCmdShow)
 		const DWORD nContentAttributes = GetFileAttributesW((svRootDir + L"\\r1\\GameInfo.txt").c_str());
 		if (nContentAttributes == INVALID_FILE_ATTRIBUTES || (nContentAttributes & FILE_ATTRIBUTE_DIRECTORY))
 		{
-			Loader_StartGuiLauncher(svRootDir);
+			Loader_StartGuiLauncher(svRootDir, Loader_HasRawSwitchW(GetCommandLineW(), APPCONTAINER_PARM_W));
 			return 1;
 		}
 	}
 #endif
+
+	// AppContainer sandbox: opt-in with -appcontainer or R1DELTA_APPCONTAINER=1.
+	// The sandbox cannot be entered in-process, so start this executable again
+	// with SECURITY_CAPABILITIES and wait for it.
+	if (AppContainer_IsRequested(GetCommandLineW()) && !AppContainer_IsCurrentProcess())
+	{
+		DWORD dwExitCode = 1;
+		std::wstring svError;
+		if (!AppContainer_Relaunch(wszExePath, svRootDir,
+#ifdef LOADER_DEDICATED
+			true,
+#else
+			false,
+#endif
+			&dwExitCode, svError))
+		{
+			const std::wstring svText = L"Failed to start the game in the Windows AppContainer sandbox:\n" + svError;
+			Loader_FatalText(svText.c_str());
+		}
+
+		return static_cast<int>(dwExitCode);
+	}
 
 	// The working directory is left as inherited: the SDK reads the game
 	// content directory from it.

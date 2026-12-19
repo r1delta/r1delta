@@ -28,6 +28,7 @@
 #include "filesystem/vpkfilehandle.h"
 #include "filesystem/vpkmount.h"
 #include "filesystem/memoryfilehandle.h"
+#include "filesystem/kv_merge.h"
 #include "filesystem/r2cache.h"
 #include "filesystem/titanfall2_install.h"
 #include "engine/modelloader.h"
@@ -42,6 +43,7 @@
 #include "codecs/voice_opus.h"
 #include "security/guard.h"
 #include <deque>
+#include <mutex>
 #include <unordered_set>
 #include <unordered_map>
 
@@ -339,6 +341,154 @@ static IFileHandle* FileSystem_CreateVPKHandle(std::unique_ptr<CPackedStoreFile>
 }
 
 //-----------------------------------------------------------------------------
+// Purpose: per-key KV overrides ('overrides/<target>' in enabled addons)
+//
+// The file served is the target resolved normally (loose/archived addon or
+// base content) with every enabled addon's patch for the target merged per
+// key. The result is cached for the addon revision and handed out as a
+// virtual in-memory file handle, so the game reads the merged content without
+// changing any file on disk.
+//-----------------------------------------------------------------------------
+constexpr size_t FILESYSTEM_KV_OVERRIDE_MAX_BASE_SIZE = 16 * 1024 * 1024;
+
+static bool FileSystem_GetKvOverrideTarget(const char* const pszRelative, std::string& svTarget)
+{
+	char szName[MODFILE_MAX_PATH];
+	const size_t nNameLen = CModFileCache::NormalizePath(pszRelative, szName, sizeof(szName));
+	return nNameLen && KvMerge::CanonicalTarget(std::string_view(szName, nNameLen), svTarget);
+}
+
+static bool FileSystem_ReadHandleText(IFileHandle* const pFile, const size_t nMaxSize, std::string& svText)
+{
+	if (!pFile)
+		return false;
+
+	const int64 nSize = pFile->Size();
+	bool bOk = nSize >= 0 && static_cast<uint64>(nSize) <= nMaxSize;
+
+	if (bOk)
+	{
+		svText.resize(static_cast<size_t>(nSize));
+		bOk = nSize == 0 || pFile->Read(svText.data(), nSize, nSize) == nSize;
+	}
+
+	g_pFullFileSystem->Close(pFile);
+	return bOk;
+}
+
+static bool FileSystem_ReadPackedText(const CPackedStoreFile* const pFile, const size_t nMaxSize, std::string& svText)
+{
+	if (!pFile)
+		return false;
+
+	const uint64 nSize = pFile->Size();
+	if (!nSize || nSize > nMaxSize)
+		return false;
+
+	svText.resize(static_cast<size_t>(nSize));
+	return const_cast<CPackedStoreFile*>(pFile)->Read(svText.data(), static_cast<int64>(nSize)) == static_cast<int64>(nSize);
+}
+
+// Reads the target content without applying the override layer.
+static bool FileSystem_ReadKvBase(CBaseFileSystem* const thisp, const std::string& svTarget,
+	const char* const pszPathID, std::string& svText)
+{
+	FileSystemResolvedFile_t file;
+	const FileSystemFileSource_t source = FileSystem_ResolveRead(svTarget.c_str(), file, true);
+
+	if (source == FileSystemFileSource_t::LOOSE)
+	{
+		IFileHandle* const pFile = v_CBaseFileSystem__OpenEx(thisp, file.m_Path, "rb", 0, nullptr, nullptr);
+		if (FileSystem_ReadHandleText(pFile, FILESYSTEM_KV_OVERRIDE_MAX_BASE_SIZE, svText))
+			return true;
+	}
+	else if (source == FileSystemFileSource_t::ADDON_ARCHIVE)
+	{
+		if (FileSystem_ReadPackedText(file.m_pPackedFile.get(), FILESYSTEM_KV_OVERRIDE_MAX_BASE_SIZE, svText))
+			return true;
+	}
+
+	IFileHandle* const pNative = v_CBaseFileSystem__OpenEx(thisp, svTarget.c_str(), "rb", 0, pszPathID, nullptr);
+	if (FileSystem_ReadHandleText(pNative, FILESYSTEM_KV_OVERRIDE_MAX_BASE_SIZE, svText))
+		return true;
+
+	const std::unique_ptr<CPackedStoreFile> pBase = VPKMount_OpenBaseFile(svTarget.c_str());
+	if (pBase && FileSystem_ReadPackedText(pBase.get(), FILESYSTEM_KV_OVERRIDE_MAX_BASE_SIZE, svText))
+		return true;
+
+	return false;
+}
+
+struct KvOverrideCacheEntry_t
+{
+	uint64 m_nRevision = 0;
+	bool m_bKnown = false;
+	FileBytes_t m_pBytes;
+};
+
+static std::mutex s_KvOverrideMutex;
+static std::unordered_map<std::string, KvOverrideCacheEntry_t> s_KvOverrideCache;
+// A base file resolved while building an override may pass through the open
+// size/exists hooks again for the same target; serve it unmodified then.
+static thread_local bool s_bResolvingKvOverride = false;
+
+static FileBytes_t FileSystem_GetKvOverrideBytes(CBaseFileSystem* const thisp, const std::string& svTarget, const char* const pszPathID)
+{
+	if (s_bResolvingKvOverride)
+		return nullptr;
+
+	{
+		std::lock_guard<std::mutex> lock(s_KvOverrideMutex);
+		const auto it = s_KvOverrideCache.find(svTarget);
+		if (it != s_KvOverrideCache.end() && it->second.m_bKnown && it->second.m_nRevision == Addons_GetRevision())
+			return it->second.m_pBytes;
+	}
+
+	struct ResolveGuard_t
+	{
+		ResolveGuard_t() : m_bPrevious(s_bResolvingKvOverride) { s_bResolvingKvOverride = true; }
+		~ResolveGuard_t() { s_bResolvingKvOverride = m_bPrevious; }
+		bool m_bPrevious;
+	} resolveGuard;
+
+	std::vector<std::string> vecPatches;
+	FileBytes_t pBytes;
+
+	if (Addons_GetOverrides(svTarget.c_str(), vecPatches))
+	{
+		std::string svBase;
+		FileSystem_ReadKvBase(thisp, svTarget, pszPathID, svBase);
+
+		std::string svMerged;
+		std::string svError;
+
+		if (KvMerge::Apply(svBase, vecPatches, svMerged, svError))
+			pBytes = std::make_shared<const std::vector<uint8>>(svMerged.begin(), svMerged.end());
+		else
+			Warning(eDLL_T::FS, "KV override for '%s' could not be applied: %s; the unmodified file is used.\n",
+				svTarget.c_str(), svError.c_str());
+	}
+
+	std::lock_guard<std::mutex> lock(s_KvOverrideMutex);
+	KvOverrideCacheEntry_t& entry = s_KvOverrideCache[svTarget];
+	entry.m_nRevision = Addons_GetRevision();
+	entry.m_bKnown = true;
+	entry.m_pBytes = pBytes;
+	return pBytes;
+}
+
+static IFileHandle* FileSystem_OpenKvOverrideFile(CBaseFileSystem* const thisp, const std::string& svTarget,
+	const char* const pszOptions, const char* const pszPathID)
+{
+	const FileBytes_t pBytes = FileSystem_GetKvOverrideBytes(thisp, svTarget, pszPathID);
+	if (!pBytes)
+		return nullptr;
+
+	const int nType = pszOptions && strchr(pszOptions, 'b') ? FT_PACK_BINARY : FT_PACK_TEXT;
+	return new CMemoryFileHandle(pBytes, nType);
+}
+
+//-----------------------------------------------------------------------------
 // Purpose: the '.pkg' fileset is not part of R1Delta content; it stays
 //          unmounted and the hooks below serve the files
 //-----------------------------------------------------------------------------
@@ -591,6 +741,16 @@ IFileHandle* CBaseFileSystem::OpenEx(CBaseFileSystem* thisp, const char* pszFile
 	char szName[MAX_PATH];
 	const char* const pszRelative = FileSystem_GetRelativeName(pszFileName, szName, sizeof(szName));
 
+	if (pszRelative)
+	{
+		std::string svKvTarget;
+		if (FileSystem_GetKvOverrideTarget(pszRelative, svKvTarget))
+		{
+			if (IFileHandle* const pOverride = FileSystem_OpenKvOverrideFile(thisp, svKvTarget, pszOptions, pszPathID))
+				return pOverride;
+		}
+	}
+
 	// Claimed R2 models must never acquire incompatible R1 companions.
 	std::string svR2Path;
 	if (FileSystem_IsR2ModelClaimed(pszRelative, svR2Path))
@@ -700,6 +860,16 @@ int64 IBaseFileSystem::Size(IBaseFileSystem* thisp, const char* pszFileName, con
 	const char* const pszRelative = FileSystem_GetRelativeName(pszFileName, szName, sizeof(szName));
 	uint64 nSize = 0;
 
+	if (pszRelative)
+	{
+		std::string svKvTarget;
+		if (FileSystem_GetKvOverrideTarget(pszRelative, svKvTarget))
+		{
+			if (const FileBytes_t pBytes = FileSystem_GetKvOverrideBytes(static_cast<CBaseFileSystem*>(thisp), svKvTarget, pszPathID))
+				return static_cast<int64>(pBytes->size());
+		}
+	}
+
 	std::string svR2Path;
 	if (FileSystem_IsR2ModelClaimed(pszRelative, svR2Path))
 	{
@@ -782,6 +952,17 @@ bool IBaseFileSystem::FileExists(IBaseFileSystem* thisp, const char* pszFileName
 		return v_CBaseFileSystem__FileExists(thisp, pszFileName, pszPathID);
 	char szName[MAX_PATH];
 	const char* const pszRelative = FileSystem_GetRelativeName(pszFileName, szName, sizeof(szName));
+
+	if (pszRelative)
+	{
+		std::string svKvTarget;
+		if (FileSystem_GetKvOverrideTarget(pszRelative, svKvTarget)
+			&& FileSystem_GetKvOverrideBytes(static_cast<CBaseFileSystem*>(thisp), svKvTarget, pszPathID))
+		{
+			return true;
+		}
+	}
+
 	std::string svR2Path;
 	if (FileSystem_IsR2ModelClaimed(pszRelative, svR2Path))
 		return MDLCache_ReadR2File(svR2Path) != nullptr;

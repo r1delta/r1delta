@@ -13,7 +13,9 @@
 #include "game/server/maxplayers_server.h"
 #include "game/server/maxplayers_playerresource.h"
 #include "game/shared/maxplayers_playerresource_net.h"
+#include "engine/host_transition_trace.h"
 #include "dt_send.h"
+#include <chrono>
 
 //-----------------------------------------------------------------------------
 // Layout
@@ -494,6 +496,27 @@ DECLARE_HOOK(ServerClassInit_DT_PlayerResource,
 {
 	const int nResult = hook.Original();
 	SvPR_PackSendTable();
+	return nResult;
+});
+
+// Per-frame CPlayerResource::UpdatePlayerData runs on the server frame; log
+// an outlier when profiling is on. No work is added while the convar is off.
+constexpr double PLAYER_RESOURCE_HITCH_MS = 0.5;
+
+DECLARE_HOOK(VPerf_CPlayerResource__UpdatePlayerData,
+	"server_local.dll + 0x51D490 : 4C 8B DC 53 41 54 48 83 EC 68 48 8B 05 1F 3C 71 00 48 8B D9 41 BC 01 00 00 00 8B 48 20 41 3B CC",
+	[](auto& hook, void* pPlayerResource) -> int64
+{
+	if (!HostTransition_ProfileEnabled())
+		return hook.Original(pPlayerResource);
+
+	const auto start = std::chrono::steady_clock::now();
+	const int64 nResult = hook.Original(pPlayerResource);
+	const double flMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+
+	if (flMs >= PLAYER_RESOURCE_HITCH_MS)
+		HostTransition_ProfileMarkMs("player-resource-update", flMs, nullptr);
+
 	return nResult;
 });
 

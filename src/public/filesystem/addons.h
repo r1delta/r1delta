@@ -10,6 +10,16 @@
 // first wins. Loose files win over archives, and both win over the game's
 // own content.
 //
+// Per-key KeyValues overrides: a patch at 'overrides/<path>' (for example
+// 'overrides/playlists.txt', 'overrides/scripts/weapons/mp_weapon_car.txt' or
+// 'overrides/scripts/players/mp/pilot_grunt.set', also inside a '.vpk'
+// addon) has the same root block as the target file and changes only the keys
+// it names. Enabled addons' patches merge into the resolved target file; when
+// two addons patch the same key the one listed first wins. Playlists
+// ('playlists.txt', including the 'tfoplaylists.txt' alias), weapon definition
+// KeyValues ('scripts/weapons/*.txt/.ctx') and player class files
+// ('scripts/players/**/*.set') are merged; other files are replaced whole.
+//
 //===========================================================================//
 #ifndef ADDONS_H
 #define ADDONS_H

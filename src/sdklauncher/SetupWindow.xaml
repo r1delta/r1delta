@@ -388,9 +388,11 @@
                                     " VerticalAlignment="Top" FontSize="11" HorizontalAlignment="Left" Style="{StaticResource FilePickerButtonStyle}" Grid.Column="1"/>
                             <!-- Remove explicit Foreground -->
                             <TextBlock Text="Launch Arguments:" Grid.Row="1" Grid.Column="0"
-                                       Margin="0,2,0,10" FontSize="11" FontWeight="Bold" Grid.ColumnSpan="2"/>
+                                       Margin="0,2,0,10" FontSize="11" FontWeight="Bold" Grid.ColumnSpan="2"
+                                       ToolTip="Add -appcontainer to run the game in a Windows AppContainer sandbox (default off)."/>
                             <!-- Remove explicit Foreground/Background -->
-                            <TextBox x:Name="LaunchArgsTextBox" Grid.Row="1" Grid.Column="0" FontSize="8" Margin="0,19,86,34" Grid.RowSpan="2" Grid.ColumnSpan="2" />
+                            <TextBox x:Name="LaunchArgsTextBox" Grid.Row="1" Grid.Column="0" FontSize="8" Margin="0,19,86,34" Grid.RowSpan="2" Grid.ColumnSpan="2"
+                                     ToolTip="Add -appcontainer to run the game in a Windows AppContainer sandbox (default off)."/>
                             <Button x:Name="PlayOrInstallButton" Content="Play" Grid.Row="2" Grid.Column="2" HorizontalAlignment="Center"
                                     Margin="0,21,0,-1" Click="OnPathOkClicked"
                                     Width="68" FontWeight="Bold" Height="22" FontSize="9" />

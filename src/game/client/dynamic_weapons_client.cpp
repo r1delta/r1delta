@@ -7,6 +7,8 @@
 #include "core/stdafx.h"
 #include "core/init.h"
 #include "engine/host.h"
+#include "engine/baseclientstate.h"
+#include "engine/filesystem_engine.h"
 #include "game/client/dynamic_weapons_client.h"
 #include "game/shared/dynamic_weapons.h"
 #include "game/shared/dynamic_weapons_registry.h"
@@ -389,6 +391,24 @@ static bool ClientWeapon_Prepare(const DynamicWeaponsRoster_t& roster, std::stri
 }
 
 //-----------------------------------------------------------------------------
+// Purpose: applies an addon selection change without a restart: while out of
+//          a game the client registers the classes of the new manifest and
+//          publishes its roster token at once; during a connection the server
+//          keeps the roster it signed the client on with, so the change takes
+//          effect on the next connect or new game (which publish it anyway).
+//-----------------------------------------------------------------------------
+static void ClientWeapon_OnAddonsChanged()
+{
+	if (g_pClientState && g_pClientState->GetSignonState() != SIGNONSTATE::SIGNONSTATE_NONE)
+	{
+		Msg(eDLL_T::CLIENT, "R1Delta dynamic weapons: the addon selection changed; the roster updates on the next connect or game\n");
+		return;
+	}
+
+	DynamicWeapons_PublishRosterToken();
+}
+
+//-----------------------------------------------------------------------------
 // Purpose: registers the manifest classes the module does not have
 //-----------------------------------------------------------------------------
 void DynamicWeapons_RegisterClient()
@@ -442,4 +462,5 @@ ON_DLL_LOAD_CLIENT("client.dll", DynamicWeaponClientBindings, [](CModule& module
 	s_ClientRegistry = { "client", g_pClientWeaponRegistry, v_ClientWeaponRegistry__Insert, v_ClientCrt_strdup };
 	DynamicWeapons_SetClientPrepare(&ClientWeapon_Prepare);
 	Host_AddInitCallback(&DynamicWeapons_PublishRosterToken);
+	FileSystem_AddAddonsChangedCallback(&ClientWeapon_OnAddonsChanged);
 });

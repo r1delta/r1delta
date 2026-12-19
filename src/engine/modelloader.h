@@ -282,6 +282,8 @@ bool Mod_NeedsLightstyleUpdate( model_t *pModel );
 void EnableHDR( bool bEnable );
 
 void DeallocateLightingData( worldbrushdata_t *pBrushData );
+// Frees the wide real-time light list and clears the borrowed shader pointer.
+void Mod_ReleaseR2LightmapData();
 
 extern bool g_bLoadedMapHasBakedPropLighting;
 extern bool g_bBakedPropLightingNoSeparateHDR;

@@ -13,7 +13,11 @@
 #include "worldsize.h"
 
 // OVERALL Coordinate Size Limits used in COMMON.C MSG_*BitCoord() Routines (and someday the HUD)
-#define	COORD_INTEGER_BITS			14
+// TFO 2017 writes/reads the fixed coordinate integer field with 15 bits for a
+// +-32768 world; the SDK's world_bounds patches widen it to 16 bits for the
+// asymmetric [-32768, +65536] world (engine WriteBitCoord/ReadBitCoord and
+// server BitCoord are patched together).
+#define	COORD_INTEGER_BITS			16
 #define COORD_FRACTIONAL_BITS		5
 #define COORD_DENOMINATOR			(1<<(COORD_FRACTIONAL_BITS))
 #define COORD_RESOLUTION			(1.0/(COORD_DENOMINATOR))
@@ -43,14 +47,14 @@
 // The following are Bit Packing Diagrams for client/server Coordinate BitField Messages
 ///////////////////////////////////////////////////////////////////////////////////////////////////////
 //
-//							"Coordinates" = +/-16384.9375	(21 Bits Max)
+//							"Coordinates" = +/-32768.9375	(22 Bits Max)
 //
-// | IntegerFlagBit:1 | FractionFlagBit:1 | SignBit:1 | IntegerField:14 | FractionPart:4 |		Total		
+// | IntegerFlagBit:1 | FractionFlagBit:1 | SignBit:1 | IntegerField:15 | FractionPart:4 |		Total		
 // --------------------------------------------------------------------------------------------------
 //			0					0				-				-				-				2
-//			0					1				x				-				xxxx			7
-//			1					0				x		xxxxxxxxxxxxx			-				17
-//			1					1				x		xxxxxxxxxxxxx			xxxx			21
+//			0					1				x				-				xxxx			8
+//			1					0				x		xxxxxxxxxxxxxxx			-				18
+//			1					1				x		xxxxxxxxxxxxxxx			xxxx			22
 //
 ///////////////////////////////////////////////////////////////////////////////////////////////////////
 //

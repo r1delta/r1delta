@@ -322,8 +322,12 @@ static void(*v_Host_Disconnect)(bool bShowMainMenu, const char* pszReason);
 
 void Host_Disconnect(const bool bShowMainMenu, const char* const pszReason)
 {
-	HostTransition_LogDisconnect(bShowMainMenu, pszReason);
-	v_Host_Disconnect(bShowMainMenu, pszReason);
+	// CNetChan::Shutdown sends net_disconnect only when given a reason; the
+	// engine's disconnect command, changelevel and shutdown callers pass null.
+	// A null reason therefore left the server to time the client out.
+	const char* const pszActualReason = (pszReason && *pszReason) ? pszReason : "Disconnect by user.";
+	HostTransition_LogDisconnect(bShowMainMenu, pszActualReason);
+	v_Host_Disconnect(bShowMainMenu, pszActualReason);
 }
 
 DECLARE_HOOK(Host_Disconnect,

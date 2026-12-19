@@ -18,6 +18,8 @@
 #include <unordered_map>
 #include "security/command_policy.h"
 #include "engine/host.h"
+#include "engine/host_transition_trace.h"
+#include "engine/crash_notify.h"
 #include "engine/net_chan.h"
 #include "engine/sv_filter.h"
 #include "engine/sv_mute.h"
@@ -238,6 +240,12 @@ static bool SecStringCmd_IsEngineDispatched(const char* const pszName)
 //-----------------------------------------------------------------------------
 bool CGameClient::ExecuteStringCommand(IClient* thisptr, const char* pszCommand)
 {
+	// Per-session crash token, set up once after signon. Consumed before the
+	// loopback and string-command policy checks so loopback clients and the
+	// first post-connect command are covered too.
+	if (pszCommand && CrashNotify_HandleClientCommand(thisptr, pszCommand))
+		return true;
+
 	INetChannel* const pNetChannel = thisptr->GetNetChannel();
 
 	if (!pszCommand || (pNetChannel && pNetChannel->IsLoopback()))
@@ -410,7 +418,15 @@ bool CGameClient::SendSignonData(CGameClient* pClient)
 				nClientCRC, nServerCRC, pServer->m_FullSendTables.GetNumBytesWritten());
 		}
 	}
-	return CGameClient__SendSignonData(pClient);
+	const bool bProfile = HostTransition_ProfileEnabled();
+	const auto profileStart = bProfile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
+	const bool bResult = CGameClient__SendSignonData(pClient);
+	if (bProfile)
+	{
+		const double flMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - profileStart).count();
+		HostTransition_ProfileMarkMs("client-send-signon-data", flMs, bResult ? "ok" : "failed");
+	}
+	return bResult;
 }
 
 DECLARE_HOOK(CGameClient_SendSignonData,

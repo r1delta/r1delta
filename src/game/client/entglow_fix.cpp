@@ -43,9 +43,12 @@ enum EntGlowCallSite : uintptr_t
 	ENTGLOW_CALL_DRAW_COLOR_B = 0x90F9F,
 };
 
-// The April render context encodes depth-test-on as D3D11_COMPARISON_LESS.
-// Bias the redraw by a few depth units so equal-depth fragments survive.
-constexpr float ENTGLOW_FAR_DEPTH = 1.0f - 8.0f / (1 << 24);
+// The April render context encodes depth-test-on as D3D11_COMPARISON_LESS
+// (OverrideDepthEnable forces DepthFunc=LESS). The outline pass redraws the
+// enemy model at identical vertex depth, so the viewport depth range must
+// pull it slightly nearer than the scene write. 8/2^24 was below one LSB on a
+// 16-bit depth target; 8/2^16 (1/8192) clears both 16- and 24-bit buffers.
+constexpr float ENTGLOW_FAR_DEPTH = 1.0f - 8.0f / 65536.0f;
 constexpr uint32 ENTGLOW_INTERIOR = 1;
 
 // Queue the color and mask in one draw: only pixels that pass scene depth
@@ -167,8 +170,10 @@ static IMaterial* EntGlow_GetOrCreateFallbackOutlineMaterial(IMaterialSystem* pM
 
 void CEntGlowEffect::Init(CEntGlowEffect* effect)
 {
-	for (IMaterial*& material : s_pFallbackOutlineMats)
-		material = nullptr;
+	// The fallback outline materials hold their own reference and are shared
+	// by every player effect; Init runs for each new character (spawn, respawn,
+	// map transition), so clearing the cache here duplicated/leaked the
+	// materials and could orphan an existing effect's entry.
 	CEntGlowEffect__Init(effect);
 	IMaterialSystem* const pMaterials = g_pMaterialSystem;
 	if (!effect || !pMaterials)

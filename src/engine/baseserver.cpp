@@ -13,6 +13,7 @@
 #include "security/datagram_policy.h"
 #include "inetchannel.h"
 #include "engine/maxplayers.h"
+#include "engine/host_transition_trace.h"
 
 static constexpr const char* SEC_GUARD_CONNECT_ID = "connect_platform_id";
 static constexpr const char* SEC_GUARD_CONNECT_DUP = "connect_duplicate";
@@ -61,11 +62,18 @@ bool CBaseServer::ProcessConnectionlessPacket(CBaseServer* const pServer, netpac
 		}
 	}
 
+	const bool bProfileConnect = nType == C2S_CONNECT && HostTransition_ProfileEnabled();
+	if (bProfileConnect)
+		HostTransition_ProfileMark("connect-request-begin");
+
 	const bool bClientAck = nType == C2S_DATABLOCK_ACK && SV_IsClientAddress(pPacket->from);
 	const bool bWasClientAck = g_bConnectionlessClientAck;
 	g_bConnectionlessClientAck = bClientAck;
 	const bool bResult = CBaseServer__ProcessConnectionlessPacket(pServer, pPacket);
 	g_bConnectionlessClientAck = bWasClientAck;
+
+	if (bProfileConnect)
+		HostTransition_ProfileMark(bResult ? "connect-request-end (handled)" : "connect-request-end");
 	return bResult;
 }
 

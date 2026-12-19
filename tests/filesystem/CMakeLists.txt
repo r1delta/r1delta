@@ -13,6 +13,7 @@ add_sources( SOURCE_GROUP "Private"
     "addonimage_tests.cpp"
     "addonlist_state_tests.cpp"
     "filecache_tests.cpp"
+    "kv_merge_tests.cpp"
     "packedstore_tests.cpp"
 )
 
@@ -21,6 +22,7 @@ add_sources( SOURCE_GROUP "Tested"
     "${ENGINE_SOURCE_DIR}/filesystem/addonimage_vtf.cpp"
     "${ENGINE_SOURCE_DIR}/filesystem/addonlist_state.cpp"
     "${ENGINE_SOURCE_DIR}/filesystem/filecache.cpp"
+    "${ENGINE_SOURCE_DIR}/filesystem/kv_merge.cpp"
 )
 
 end_sources( "${R1D_BINARY_DIR}/tests/" )

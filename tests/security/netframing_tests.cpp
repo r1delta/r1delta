@@ -8,6 +8,7 @@
 #include "core/stdafx.h"
 #include "security/bounded_lzss.h"
 #include "security/datagram_policy.h"
+#include "tier1/net_compress.h"
 #include "security_tests.h"
 #include "lzss_encoder.h"
 
@@ -33,6 +34,19 @@ static std::vector<uint8> Compressed(const std::vector<uint8>& payload)
 	std::vector<uint8> datagram;
 	PutInt32(datagram, NET_HEADER_COMPRESSEDPACKET);
 	const std::vector<uint8> stream = Test_LzssEncode(payload);
+	datagram.insert(datagram.end(), stream.begin(), stream.end());
+	return datagram;
+}
+
+static std::vector<uint8> ZstdCompressed(const std::vector<uint8>& payload)
+{
+	std::vector<uint8> stream(payload.size());
+	size_t nOut = 0;
+	Check(NetCompress_EncodeZstd(payload.data(), payload.size(), stream.data(), stream.size(), &nOut), "zstd: encode succeeds");
+	stream.resize(nOut);
+
+	std::vector<uint8> datagram;
+	PutInt32(datagram, NET_HEADER_COMPRESSEDPACKET);
 	datagram.insert(datagram.end(), stream.begin(), stream.end());
 	return datagram;
 }
@@ -94,6 +108,30 @@ static void NetFraming_TestDatagrams()
 
 	Check(Verdict(noId, true) == ENetFramingVerdict::ENCRYPTED_TOO_SHORT, "framing: encrypted datagram under 28 bytes refused");
 	Check(Verdict(good, true) == ENetFramingVerdict::ACCEPT, "framing: encrypted datagram only length-checked");
+
+	const std::vector<uint8> zstd = ZstdCompressed(payload);
+	Check(Verdict(zstd) == ENetFramingVerdict::ACCEPT, "framing: valid Zstd compressed datagram passes");
+
+	std::vector<uint8> zstdWrong = zstd;
+	const int32 nWrongZstd = 601;
+	memcpy(zstdWrong.data() + 8, &nWrongZstd, sizeof(nWrongZstd));
+	Check(Verdict(zstdWrong) == ENetFramingVerdict::COMPRESSED_BAD_BODY, "framing: Zstd body not decoding to its size refused");
+
+	std::vector<uint8> zstdTruncated = zstd;
+	zstdTruncated.resize(zstdTruncated.size() - 4);
+	Check(Verdict(zstdTruncated) == ENetFramingVerdict::COMPRESSED_BAD_BODY, "framing: truncated Zstd body refused");
+
+	std::vector<uint8> zstdBadId = zstd;
+	const int32 nBadId = 0x12345678;
+	memcpy(zstdBadId.data() + 4, &nBadId, sizeof(nBadId));
+	Check(Verdict(zstdBadId) == ENetFramingVerdict::COMPRESSED_BAD_ID, "framing: compressed with unknown id refused");
+
+	const std::vector<uint8> zstdStream(zstd.begin() + 4, zstd.end());
+	std::vector<uint8> decoded(payload.size());
+	Check(NetCompress_DecodeZstd(zstdStream.data(), zstdStream.size(), decoded.data(), static_cast<uint32>(decoded.size())) == payload.size()
+		&& decoded == payload, "zstd: round trip restores the payload");
+	Check(NetCompress_DecodeZstd(zstdStream.data(), zstdStream.size(), decoded.data(), static_cast<uint32>(decoded.size() - 1)) == 0,
+		"zstd: output smaller than the declared size refused");
 }
 
 //-----------------------------------------------------------------------------

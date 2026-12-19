@@ -68,6 +68,83 @@ bool R2Wallrun_IsOptedOut(void)
 	return GetEnvironmentVariableA("R2PORT_WALLRUN_R2", szValue, sizeof(szValue)) && strcmp(szValue, "0") == 0;
 }
 
+// A wallrun start origin sits at the player hull side, within ~16-20 units of
+// the wall plane. Parallel walls farther than this are a different wall.
+constexpr float R2_WALLRUN_SAME_WALL_PLANE_TOLERANCE = 40.0f;
+constexpr ptrdiff_t R2_GAMEMOVEMENT_PLAYER_OFFSET = 0x8;
+
+static R2WallrunWallHistory_t s_ClientWallHistory;
+static R2WallrunWallHistory_t s_ServerWallHistory;
+
+const R2WallrunWallHistory_t& R2Wallrun_ClientWallHistory()
+{
+	return s_ClientWallHistory;
+}
+
+const R2WallrunWallHistory_t& R2Wallrun_ServerWallHistory()
+{
+	return s_ServerWallHistory;
+}
+
+int R2Wallrun_SuppressSameWallForOtherWall(const R2WallrunWallHistory_t& history, void* pMovement, const void* pTrace)
+{
+	if (!pMovement || !pTrace || !history.pSameWallDot)
+		return 0;
+
+	uint8* const pPlayer = *reinterpret_cast<uint8**>(static_cast<uint8*>(pMovement) + R2_GAMEMOVEMENT_PLAYER_OFFSET);
+	if (!pPlayer)
+		return 0;
+
+	int* const pCount = reinterpret_cast<int*>(pPlayer + history.normalCountOffset);
+	const int nCount = *pCount;
+	if (nCount <= 0)
+		return 0;
+
+	const CGameTrace* const pGameTrace = static_cast<const CGameTrace*>(pTrace);
+	const Vector& normal = pGameTrace->plane.normal;
+	const float flPlaneDist = pGameTrace->plane.dist;
+	const float flDotThreshold = *reinterpret_cast<const float*>(
+		static_cast<const uint8*>(history.pSameWallDot) + 0x60);
+	const Vector* const pLastStart = reinterpret_cast<const Vector*>(pPlayer + history.lastStartPosOffset);
+
+	for (int i = 0; i < nCount; ++i)
+	{
+		const float* const pStored = reinterpret_cast<const float*>(
+			pPlayer + history.lastNormalOffset + static_cast<ptrdiff_t>(i) * 12);
+
+		const float flDot = pStored[0] * normal.x + pStored[1] * normal.y + pStored[2] * normal.z;
+		if (flDot <= flDotThreshold)
+			continue;
+
+		const float flPlaneToStart = normal.x * pLastStart->x + normal.y * pLastStart->y
+			+ normal.z * pLastStart->z - flPlaneDist;
+		if (fabsf(flPlaneToStart) <= R2_WALLRUN_SAME_WALL_PLANE_TOLERANCE)
+			return 0; // Same wall: let the native cooldown decide.
+	}
+
+	// Unrelated wall with a similar normal: skip the native same-wall gate.
+	*pCount = 0;
+	return nCount;
+}
+
+void R2Wallrun_RestoreWallHistory(const R2WallrunWallHistory_t& history, void* pMovement, const int nSavedCount)
+{
+	if (nSavedCount <= 0 || !pMovement)
+		return;
+
+	uint8* const pPlayer = *reinterpret_cast<uint8**>(static_cast<uint8*>(pMovement) + R2_GAMEMOVEMENT_PLAYER_OFFSET);
+	if (!pPlayer)
+		return;
+
+	// WallrunMove itself only reads the stored wall state, but a trace-filter
+	// callback during the call could have written a new count; only undo our
+	// own clamp-to-zero in that case.
+	int* const pCount = reinterpret_cast<int*>(pPlayer + history.normalCountOffset);
+	if (*pCount == 0)
+		*pCount = nSavedCount;
+}
+
+
 static void* R2Wallrun_EntityFromHandle(const R2WallrunModule_t& module, const uint32 nHandle)
 {
 	if (nHandle == ENTITY_HANDLE_INVALID)
@@ -203,8 +280,23 @@ ON_DLL_LOAD_CLIENT("client.dll", VR2MapsClientBindings, [](CModule&)
 	g_pClientWallrunSite2Call = Module_CheckedRVA(g_ClientDll, 0x1D1BD4, "E8 07 09 00 00 84 C0 74 09");
 	g_ppClientEngineTrace = g_ClientDll.Offset(0xC702A0).RCast<IEngineTrace**>();
 	g_pClientWallrunEntityList = g_ClientDll.Offset(0xC92758).RCast<const CEntInfo*>();
+	s_ClientWallHistory.lastNormalOffset = 10808;      // 0x2A38
+	s_ClientWallHistory.normalCountOffset = 10836;     // 0x2A54
+	s_ClientWallHistory.lastStartPosOffset = 11728;    // 0x2DD0
+	s_ClientWallHistory.pSameWallDot = *g_ClientDll.Offset(0xB72DC0).RCast<const void* const*>();
 	LogVarAdr("g_ppClientEngineTrace", g_ppClientEngineTrace);
 });
+
+// client.dll: the same candidate test as server_local.dll+0x1532A0.
+// INVENTED NAME: no Source or binary evidence (docs/NAMES.md)
+DECLARE_HOOK(Client_WallrunMove, "client.dll + 0x1D1E80 : 40 55 56 57 41 55 48 8D 6C 24 C1 48 81 EC B8 00 00 00",
+	[](auto& hook, void* pMove, void* pTrace, void* a3) -> bool
+	{
+		const int nSaved = R2Wallrun_SuppressSameWallForOtherWall(s_ClientWallHistory, pMove, pTrace);
+		const bool bResult = hook.Original(pMove, pTrace, a3);
+		R2Wallrun_RestoreWallHistory(s_ClientWallHistory, pMove, nSaved);
+		return bResult;
+	}, [] { return !R2Wallrun_IsOptedOut(); });
 
 ON_DLL_LOAD_CLIENT_RELIESON("client.dll", VR2MapsClientPatches, VR2MapsClientBindings, [](CModule&)
 {
@@ -248,6 +340,10 @@ ON_DLL_LOAD("server_local.dll", VR2MapsServer, [](CModule&)
 	g_pServerWallrunSite2Call = Module_CheckedRVA(g_ServerDll, 0x152FB3, "E8 48 09 00 00 84 C0 74 09");
 	g_ppServerEngineTrace = g_ServerDll.Offset(0xC31110).RCast<IEngineTrace**>();
 	g_pServerWallrunEntityList = g_ServerDll.Offset(0xD425C8).RCast<const CEntInfo*>();
+	s_ServerWallHistory.lastNormalOffset = 4332;      // 0x10EC
+	s_ServerWallHistory.normalCountOffset = 4360;     // 0x1108
+	s_ServerWallHistory.lastStartPosOffset = 6720;    // 0x1A40
+	s_ServerWallHistory.pSameWallDot = *g_ServerDll.Offset(0xB32790).RCast<const void* const*>();
 	LogVarAdr("g_ppServerEngineTrace", g_ppServerEngineTrace);
 });
 

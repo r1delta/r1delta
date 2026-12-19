@@ -8,6 +8,7 @@
 #include "core/init.h"
 #include "game/server/util_server.h"
 #include "game/shared/shareddefs.h"
+#include "game/shared/gamemovement.h"
 
 static IEntityFactory* g_pPropDynamicFactory;
 
@@ -51,7 +52,10 @@ DECLARE_HOOK(WallrunMove, "server_local.dll + 0x1532A0 : 40 55 56 57 41 55 48 8D
 			return false;
 	}
 
-	return hook.Original(pMove, a2, a3);
+	const int nSavedCount = R2Wallrun_SuppressSameWallForOtherWall(R2Wallrun_ServerWallHistory(), pMove, a2);
+	const bool bResult = hook.Original(pMove, a2, a3);
+	R2Wallrun_RestoreWallHistory(R2Wallrun_ServerWallHistory(), pMove, nSavedCount);
+	return bResult;
 });
 
 //-----------------------------------------------------------------------------

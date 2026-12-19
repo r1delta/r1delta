@@ -63,6 +63,25 @@ constexpr float CL_CMDRATE_MAX = 9999.0f;
 // (data block) and apply, so the window is 30 seconds at 60 updates/s.
 static constexpr const char* SV_MAXCLIENTFRAMES_DEFAULT = "1800";
 
+// TFO's net_lowBandwidthConnect overrides sv_minrate with its own data-rate
+// convars (engine.dll+0x13CF10); 64000 B/s made Kings Canyon late joins and
+// map transitions accumulate bandwidth choke. The tested live settings are:
+// 300000 B/s connecting and fully connected, packet compression on, and the
+// accumulated send debt capped at 0.1 s instead of 4 s.
+struct NetworkDefault_t
+{
+	const char* pszName;
+	const char* pszValue;
+};
+
+static constexpr NetworkDefault_t s_NetworkDefaults[] =
+{
+	{ "net_connectingDataRate", "300000" },
+	{ "net_fullyConnectedDataRate", "300000" },
+	{ "net_compresspackets", "1" },
+	{ "net_maxcleartime", "0.1" },
+};
+
 //-----------------------------------------------------------------------------
 // Purpose: change callback of 'sv_portal_players'
 //-----------------------------------------------------------------------------
@@ -137,6 +156,20 @@ void ConVar_AdjustShipped(ConCommandBase* const pCommandBase)
 		ConVar* const pConVar = static_cast<ConVar*>(pCommandBase);
 		pConVar->SetDefault(SV_MAXCLIENTFRAMES_DEFAULT);
 		pConVar->SetValue(SV_MAXCLIENTFRAMES_DEFAULT);
+	}
+
+	if (!pCommandBase->IsCommand())
+	{
+		for (const NetworkDefault_t& entry : s_NetworkDefaults)
+		{
+			if (!strcmp(pszName, entry.pszName))
+			{
+				ConVar* const pConVar = static_cast<ConVar*>(pCommandBase);
+				pConVar->SetDefault(entry.pszValue);
+				pConVar->SetValue(entry.pszValue);
+				break;
+			}
+		}
 	}
 
 	// vphysics.dll's parallel broadphase (physics_pp_broadphase 1, the shipped

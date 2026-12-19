@@ -19,6 +19,7 @@ add_sources( SOURCE_GROUP "Private"
     "physicscollision_scale_tests.cpp"
     "pointcontents_cache_tests.cpp"
     "titan_insignia_tests.cpp"
+    "voice_opus_tests.cpp"
     "voice_ptt_tests.cpp"
     "vehicle_sound_state_tests.cpp"
     "vehicle_view_clamp_tests.cpp"
@@ -36,6 +37,7 @@ add_sources( SOURCE_GROUP "Tested"
     "${ENGINE_SOURCE_DIR}/game/shared/titan_insignia_image.cpp"
     "${ENGINE_SOURCE_DIR}/game/shared/titan_insignia_wire.cpp"
     "${ENGINE_SOURCE_DIR}/miles/miles_bank.cpp"
+    "${ENGINE_SOURCE_DIR}/codecs/voice_opus.cpp"
 )
 
 end_sources( "${R1D_BINARY_DIR}/tests/" )
@@ -44,4 +46,6 @@ target_link_libraries( ${PROJECT_NAME} PRIVATE
     "libzstd"
     "libstb"
     "bcrypt"
+    "libopus"
+    "user32"
 )

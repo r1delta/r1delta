@@ -43,6 +43,7 @@ add_sources( SOURCE_GROUP "Client"
 )
 
 add_sources( SOURCE_GROUP "Game map compatibility"
+    "shared/world_bounds.cpp"
     "shared/mapentities_r2_convert.cpp"
     "shared/mapentities_r2_convert.h"
     "shared/mapentities_r1_classes.h"
@@ -90,6 +91,16 @@ add_sources( SOURCE_GROUP "Client/Security"
     "client/weaponinfo.h"
 )
 set_source_files_properties( "client/weaponinfo.cpp" PROPERTIES SKIP_UNITY_BUILD_INCLUSION TRUE )
+
+set_source_files_properties(
+    "client/cockpit_screen_fix.cpp"
+    "client/hud_message_fix.cpp"
+    "client/r2look_dof.cpp"
+    "client/ui_language_label.cpp"
+    "shared/movement_fps_fixes.cpp"
+    "shared/prediction_fixes.cpp"
+    PROPERTIES SKIP_UNITY_BUILD_INCLUSION TRUE
+)
 
 
 add_sources( SOURCE_GROUP "Server/HL2"
@@ -160,6 +171,7 @@ add_sources( SOURCE_GROUP "Public"
 
 add_sources( SOURCE_GROUP "Client/Features"
     "client/client_delta_convars.cpp"
+    "client/cockpit_screen_fix.cpp"
     "client/fov_patches.cpp"
     "client/loadingprogress.cpp"
     "client/loadingprogress.h"
@@ -167,6 +179,10 @@ add_sources( SOURCE_GROUP "Client/Features"
     "client/videooptions.h"
     "client/vehicle_client.cpp"
     "client/vehicle_view_clamp.h"
+    "client/ui_language_label.cpp"
+    "client/hud_message_fix.cpp"
+    "client/r2look_dof.cpp"
+    "client/r2look_dof.h"
     "client/ui_script_failure.cpp"
     "client/ui_script_failure.h"
     "${ENGINE_SOURCE_DIR}/public/game/client/delta_version.h"
@@ -288,6 +304,8 @@ add_sources( SOURCE_GROUP "Shared/DynamicWeapons"
 add_sources( SOURCE_GROUP "Shared"
     "shared/entitylist_base.h"
     "shared/gamemovement.cpp"
+    "shared/movement_fps_fixes.cpp"
+    "shared/prediction_fixes.cpp"
     "shared/igamemovement.h"
     "shared/imovehelper.h"
     "shared/igamesystem.h"

@@ -2,6 +2,7 @@
 #include "security/message_policy.h"
 #include "common/netmessages.h"
 #include "engine/net_chan.h"
+#include "engine/playlists.h"
 #include "security/guard.h"
 
 static constexpr const char* SEC_GUARD_PLAYLIST_OVERRIDES = "playlist_overrides";
@@ -15,7 +16,11 @@ DECLARE_HOOK(CL_ApplyPlaylistOverrides, "engine.dll + 0x1A1350 : 48 89 5C 24 18 
 	[](auto& hook, SVC_PlaylistOverrides* pMsg) -> uint64
 {
 	if (Sec_GuardDisabled(SEC_GUARD_PLAYLIST_OVERRIDES))
-		return hook.Original(pMsg);
+	{
+		const uint64 nResult = hook.Original(pMsg);
+		Playlist_OnOverridesApplied();
+		return nResult;
+	}
 
 	CSecBitReader reader(pMsg->m_DataIn, static_cast<size_t>(std::max(pMsg->m_nLength, 0)));
 	const char* const pszReason = Sec_CheckPlaylistOverrides(reader);
@@ -32,5 +37,7 @@ DECLARE_HOOK(CL_ApplyPlaylistOverrides, "engine.dll + 0x1A1350 : 48 89 5C 24 18 
 		return 0;
 	}
 
-	return hook.Original(pMsg);
+	const uint64 nResult = hook.Original(pMsg);
+	Playlist_OnOverridesApplied();
+	return nResult;
 });

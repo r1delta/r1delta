@@ -6,6 +6,9 @@
 //=============================================================================//
 #include "core/stdafx.h"
 #include "core/init.h"
+#include "engine/filesystem_engine.h"
+#include "engine/baseserver.h"
+#include "inetchannel.h"
 #include "game/server/dynamic_weapons_server.h"
 #include "game/server/util_server.h"
 #include "game/server/baseentity.h"
@@ -32,8 +35,11 @@ static void** g_ppLocalServerGameDLL;
 static void** g_ppMultiServerGameDLL;
 #include "game/shared/dynamic_weapons.h"
 
+#include <algorithm>
 #include <memory>
 #include <mutex>
+#include <new>
+#include <vector>
 
 // CWeaponX: allocated size, vtable slots and the functions of the ones we replace.
 constexpr size_t SERVER_WEAPON_SIZE = 0x1500;
@@ -80,6 +86,7 @@ struct ServerWeaponClass_t
 	std::string m_svNetworkName;
 	int m_nWeaponId = -1;
 	ServerClass m_ServerClass = {};
+	bool m_bLinked = false;
 	CDynamicWeaponFactory m_Factory;
 	std::vector<void*> m_VTable;
 };
@@ -297,6 +304,7 @@ static bool ServerWeapon_RegisterMissing(const DynamicWeaponsRoster_t& roster, s
 		// What the static initializers of a stock class do: link the ServerClass
 		// into the list and install the entity factory.
 		new (&weaponClass.m_ServerClass) ServerClass(weaponClass.m_svNetworkName.c_str(), g_pServerWeaponSendTable);
+		weaponClass.m_bLinked = true;
 		pDictionary->InstallFactory(&weaponClass.m_Factory, weaponClass.m_svName.c_str());
 
 		Msg(eDLL_T::SERVER, "R1Delta dynamic weapons: server class %s, weapon ID %d\n", weaponClass.m_svName.c_str(), weaponClass.m_nWeaponId);
@@ -304,6 +312,107 @@ static bool ServerWeapon_RegisterMissing(const DynamicWeaponsRoster_t& roster, s
 
 	*g_pbServerClassListLocked = bLocked;
 	nAdded = missing.size();
+	return true;
+}
+
+//-----------------------------------------------------------------------------
+// Purpose: links a dynamic ServerClass into the engine's sorted class list
+//          again (only between games; the object is never freed)
+//-----------------------------------------------------------------------------
+static void ServerWeapon_Relink(ServerWeaponClass_t& weaponClass)
+{
+	if (weaponClass.m_bLinked)
+		return;
+
+	// The ServerClass constructor inserts in the engine's case-insensitive
+	// sorted order, the same as at startup.
+	new (&weaponClass.m_ServerClass) ServerClass(weaponClass.m_svNetworkName.c_str(), g_pServerWeaponSendTable);
+	weaponClass.m_bLinked = true;
+}
+
+static void ServerWeapon_Unlink(ServerWeaponClass_t& weaponClass)
+{
+	if (!weaponClass.m_bLinked)
+		return;
+
+	for (ServerClass** ppClass = g_ppServerClassHead; *ppClass; ppClass = &(*ppClass)->m_pNext)
+	{
+		if (*ppClass != &weaponClass.m_ServerClass)
+			continue;
+
+		*ppClass = weaponClass.m_ServerClass.m_pNext;
+		weaponClass.m_ServerClass.m_pNext = nullptr;
+		weaponClass.m_bLinked = false;
+		return;
+	}
+
+	weaponClass.m_bLinked = false;
+}
+
+static bool ServerWeapon_RosterContains(const DynamicWeaponsRoster_t& roster, const std::string& svName)
+{
+	return std::binary_search(roster.m_Names.begin(), roster.m_Names.end(), svName,
+		[](const std::string& svLeft, const std::string& svRight) { return svLeft < svRight; });
+}
+
+//-----------------------------------------------------------------------------
+// Purpose: brings the linked ServerClass list in line with 'roster': the
+//          classes an addon added are registered, the classes a disabled
+//          addon left behind are unlinked (and linked again if the addon comes
+//          back). The engine assigns the class IDs from the list afterwards.
+//          Caller holds s_ServerMutex and the class list is not locked.
+//-----------------------------------------------------------------------------
+static bool ServerWeapon_SyncRoster(const DynamicWeaponsRoster_t& roster, bool& bChanged, std::string& svError)
+{
+	bChanged = false;
+
+	// Remember what was linked so a failed registration can restore the
+	// previous list untouched.
+	std::vector<bool> vecWasLinked;
+	vecWasLinked.reserve(s_ServerClasses.size());
+	for (const std::unique_ptr<ServerWeaponClass_t>& pClass : s_ServerClasses)
+		vecWasLinked.push_back(pClass->m_bLinked);
+
+	// Free the list slots of disabled classes before considering new ones.
+	for (std::unique_ptr<ServerWeaponClass_t>& pClass : s_ServerClasses)
+	{
+		if (pClass->m_bLinked && !ServerWeapon_RosterContains(roster, pClass->m_svName))
+		{
+			ServerWeapon_Unlink(*pClass);
+			bChanged = true;
+		}
+	}
+
+	size_t nAdded = 0;
+	if (!ServerWeapon_RegisterMissing(roster, nAdded, svError))
+	{
+		// Restore the previous links.
+		for (size_t i = 0; i < s_ServerClasses.size(); i++)
+		{
+			const bool bWasLinked = i < vecWasLinked.size() ? vecWasLinked[i] : false;
+
+			if (bWasLinked && !s_ServerClasses[i]->m_bLinked)
+				ServerWeapon_Relink(*s_ServerClasses[i]);
+			else if (!bWasLinked && s_ServerClasses[i]->m_bLinked)
+				ServerWeapon_Unlink(*s_ServerClasses[i]);
+		}
+
+		bChanged = false;
+		return false;
+	}
+
+	if (nAdded)
+		bChanged = true;
+
+	for (std::unique_ptr<ServerWeaponClass_t>& pClass : s_ServerClasses)
+	{
+		if (!pClass->m_bLinked && ServerWeapon_RosterContains(roster, pClass->m_svName))
+		{
+			ServerWeapon_Relink(*pClass);
+			bChanged = true;
+		}
+	}
+
 	return true;
 }
 
@@ -422,9 +531,48 @@ void DynamicWeapons_RegisterServer(const bool bDeferrable)
 	s_bServerRegistering = false;
 }
 
-bool DynamicWeapons_PrepareServerGame(const bool bServerDead)
+//-----------------------------------------------------------------------------
+// Purpose: a connected client keeps the network order and class table it
+//          signed on with; when the roster changes, clients whose userinfo
+//          token no longer matches are dropped so they reconnect with the new
+//          roster (the server's own listen host updates its token after this).
+//-----------------------------------------------------------------------------
+static void ServerWeapon_ReconcileConnectedClients(const DynamicWeaponsRoster_t& roster)
 {
-	size_t nAdded = 0;
+	if (!g_pServer)
+		return;
+
+	const int nMaxClients = g_pServer->GetMaxClients();
+
+	for (int i = 0; i < nMaxClients; i++)
+	{
+		IClient* const pClient = g_pServer->GetClient(i);
+
+		if (!pClient || !pClient->IsConnected() || pClient->IsFakeClient() || pClient->IsHLTV())
+			continue;
+
+		INetChannel* const pChannel = pClient->GetNetChannel();
+		const char* const pszAddress = pChannel ? pChannel->GetAddress() : nullptr;
+
+		if (pszAddress && (strcmp(pszAddress, "loopback") == 0 || strncmp(pszAddress, "[::1]", 5) == 0))
+			continue;
+
+		const char* const pszToken = pClient->GetUserSetting("delta_weapon_roster");
+		const std::string svToken = pszToken && *pszToken ? pszToken : "none";
+
+		if (svToken == roster.m_Token)
+			continue;
+
+		Msg(eDLL_T::SERVER, "R1Delta dynamic weapons: client %d has weapon roster %s, the new roster is %s; disconnecting it to reconnect with matching mods\n",
+			i, svToken.c_str(), roster.m_Token.c_str());
+		g_pServer->DisconnectClient(pClient, "Server weapon mods changed; reconnect to join with matching mods");
+	}
+}
+
+bool DynamicWeapons_PrepareServerGame(const bool /*bServerDead*/)
+{
+	bool bChanged = false;
+	DynamicWeaponsRoster_t roster;
 	{
 		std::lock_guard<std::mutex> lock(s_ServerMutex);
 
@@ -432,7 +580,6 @@ bool DynamicWeapons_PrepareServerGame(const bool bServerDead)
 		if (!s_bServerRegistered)
 			return true;
 
-		DynamicWeaponsRoster_t roster;
 		std::string svError;
 
 		if (!DynamicWeapons_ReadRoster(roster, svError))
@@ -441,20 +588,12 @@ bool DynamicWeapons_PrepareServerGame(const bool bServerDead)
 			return false;
 		}
 
-		// Server classes take IDs the engine assigns between games only.
-		bool bMissing = false;
+		const bool bWasLocked = *g_pbServerClassListLocked;
+		*g_pbServerClassListLocked = false;
+		const bool bSynced = ServerWeapon_SyncRoster(roster, bChanged, svError);
+		*g_pbServerClassListLocked = bWasLocked;
 
-		for (const std::string& svName : roster.m_Names)
-			bMissing |= WeaponRegistry_Find(s_ServerRegistry, svName.c_str()) == -1;
-
-		if (bMissing && !bServerDead)
-		{
-			Warning(eDLL_T::SERVER, "R1Delta dynamic weapons: the enabled addons add weapon classes while a game runs; "
-				"disconnect, then load the map again\n");
-			return false;
-		}
-
-		if (!ServerWeapon_RegisterMissing(roster, nAdded, svError))
+		if (!bSynced)
 		{
 			Warning(eDLL_T::SERVER, "R1Delta dynamic weapons: %s; the map is not loaded\n", svError.c_str());
 			return false;
@@ -477,7 +616,69 @@ bool DynamicWeapons_PrepareServerGame(const bool bServerDead)
 	// shift); CGameServer::SpawnServer copies the count and its bit width
 	// into the new game (0x153695). It calls LockServerClasses, whose hook
 	// takes s_ServerMutex, so it runs after the lock is released.
-	if (nAdded)
+	if (bChanged)
+	{
+		if (*g_ppLocalServerGameDLL)
+			v_CGameServer__AssignClassIds(*g_ppLocalServerGameDLL);
+
+		if (*g_ppMultiServerGameDLL)
+			v_CGameServer__AssignClassIds(*g_ppMultiServerGameDLL);
+
+		ServerWeapon_ReconcileConnectedClients(roster);
+	}
+
+	return true;
+}
+
+//-----------------------------------------------------------------------------
+// Purpose: applies a changed addon selection while no game is running; with
+//          a game running the next game applies it (PrepareServerGame), as
+//          connected clients keep the class table they signed on with.
+//-----------------------------------------------------------------------------
+static void ServerWeapon_OnAddonsChanged()
+{
+	if (!s_bServerRegistered)
+		return;
+
+	if (g_pServer && g_pServer->GetState() != ss_dead)
+	{
+		Msg(eDLL_T::SERVER, "R1Delta dynamic weapons: the addon selection changed; the next game applies the new weapon roster\n");
+		return;
+	}
+
+	bool bChanged = false;
+	DynamicWeaponsRoster_t roster;
+	std::string svError;
+	{
+		std::lock_guard<std::mutex> lock(s_ServerMutex);
+
+		if (!DynamicWeapons_ReadRoster(roster, svError))
+		{
+			Warning(eDLL_T::SERVER, "R1Delta dynamic weapons: %s\n", svError.c_str());
+			return;
+		}
+
+		const bool bWasLocked = *g_pbServerClassListLocked;
+		*g_pbServerClassListLocked = false;
+		const bool bSynced = ServerWeapon_SyncRoster(roster, bChanged, svError);
+		*g_pbServerClassListLocked = bWasLocked;
+
+		if (!bSynced)
+		{
+			Warning(eDLL_T::SERVER, "R1Delta dynamic weapons: %s\n", svError.c_str());
+			return;
+		}
+
+		if (!s_ServerClasses.empty())
+		{
+			ServerWeapon_InstallProxies();
+			ServerWeapon_PublishIdMap(roster);
+		}
+
+		DynamicWeapons_SetServerRoster(roster);
+	}
+
+	if (bChanged)
 	{
 		if (*g_ppLocalServerGameDLL)
 			v_CGameServer__AssignClassIds(*g_ppLocalServerGameDLL);
@@ -485,8 +686,6 @@ bool DynamicWeapons_PrepareServerGame(const bool bServerDead)
 		if (*g_ppMultiServerGameDLL)
 			v_CGameServer__AssignClassIds(*g_ppMultiServerGameDLL);
 	}
-
-	return true;
 }
 
 ON_DLL_LOAD("server_local.dll", DynamicWeaponServerBindings, [](CModule& module)
@@ -507,6 +706,7 @@ ON_DLL_LOAD("server_local.dll", DynamicWeaponServerBindings, [](CModule& module)
 	g_pServerProjectileWeaponIdProp = Module_CheckedRVA(module, 0x59EF1A, "48 8D 0D 8F DB 90 00").ResolveRelativeAddress(3, 7).RCast<SendProp*>();
 	g_pServerProjectileTrailWeaponIdProp = Module_CheckedRVA(module, 0x5A0BAB, "48 8D 0D 56 C4 90 00").ResolveRelativeAddress(3, 7).RCast<SendProp*>();
 	s_ServerRegistry = { "server", g_pServerWeaponRegistry, v_ServerWeaponRegistry__Insert, v_ServerCrt_strdup };
+	FileSystem_AddAddonsChangedCallback(&ServerWeapon_OnAddonsChanged);
 });
 
 ON_DLL_LOAD("engine.dll", DynamicWeaponServerEngineBindings, [](CModule& module)

@@ -8,6 +8,7 @@
 #include "core/stdafx.h"
 #include "core/init.h"
 #include "engine/modelloader.h"
+#include "engine/host_transition_trace.h"
 #include "engine/zone.h"
 #include "public/filesystem.h"
 #include "materialsystem/shaderapidx11/gfx_textures.h"
@@ -38,6 +39,16 @@ CMapLoadHelper::~CMapLoadHelper()
 
 byte* CMapLoadHelper::LumpBase() { return m_pData; }
 int CMapLoadHelper::LumpSize() { return m_nLumpSize; }
+
+//-----------------------------------------------------------------------------
+// Purpose: frees the wide real-time light list and forgets the borrowed
+//          shader pointer; the level's world brush data keeps only Hunk memory
+//-----------------------------------------------------------------------------
+void Mod_ReleaseR2LightmapData()
+{
+	ShaderAPI_SetWideLightLevelData(nullptr, 0);
+	s_pWideData.reset();
+}
 
 //-----------------------------------------------------------------------------
 // Purpose: stock layout, as the engine loads it: 1..4 bytes per texel widened
@@ -110,11 +121,11 @@ static void* RtlLump_LoadWide(const uint8* const pLump, const size_t nTexels)
 DECLARE_HOOK(Mod_LoadLightmapDataRealTimeLights, "engine.dll + 0xE1040 : 48 8B C4 41 56 48 81 EC 70 01 00 00 48 C7 44 24 20 FE FF FF FF 48 89 58",
 	[](auto& /*hook*/) -> void
 {
+	HostTransition_ProfileMark("rtl-lightmap-begin");
 	alignas(16) CMapLoadHelper helper(LUMP_LIGHTMAP_DATA_REAL_TIME_LIGHTS);
 
 	// Neither the previous map's wide data nor its pointer outlives this load.
-	ShaderAPI_SetWideLightLevelData(nullptr, 0);
-	s_pWideData.reset();
+	Mod_ReleaseR2LightmapData();
 
 	worldbrushdata_t* const pBrush = *s_ppLoadWorldBrushData;
 	void*& pRtlData = pBrush->lightmapRealTimeLights;
@@ -152,6 +163,7 @@ DECLARE_HOOK(Mod_LoadLightmapDataRealTimeLights, "engine.dll + 0xE1040 : 48 8B C
 		}
 	}
 
+	HostTransition_ProfileMark("rtl-lightmap-end");
 });
 
 ON_DLL_LOAD("engine.dll", ModelLightmapBindings, [](CModule& module)
@@ -163,6 +175,5 @@ ON_DLL_LOAD("engine.dll", ModelLightmapBindings, [](CModule& module)
 // Forget the borrowed shader data before freeing the owning map allocation.
 ON_DLL_UNLOAD("engine.dll", ModelLightmapCleanup, [](CModule&)
 {
-	ShaderAPI_SetWideLightLevelData(nullptr, 0);
-	s_pWideData.reset();
+	Mod_ReleaseR2LightmapData();
 });

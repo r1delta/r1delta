@@ -14,6 +14,7 @@
 #include "tier0/crash_report_context.h"
 #include "tier0/crash_report_minidump.h"
 #include "tier0/crashhandler_report.h"
+#include "engine/crash_notify.h"
 
 #include <mmsystem.h>
 #include <fstream>
@@ -264,6 +265,23 @@ bool CrashHandler_WriteReport(EXCEPTION_POINTERS* const pExceptionInfo, const DW
 }
 
 //-----------------------------------------------------------------------------
+// Purpose: best-effort peer notification from the exception filter. The
+//          notifier only signals a pre-created thread and waits a bounded
+//          time; any fault in it must not keep the report from being written.
+//-----------------------------------------------------------------------------
+static void CrashHandler_NotifyPeers(EXCEPTION_POINTERS* const pExceptionInfo)
+{
+	__try
+	{
+		CrashNotify_OnFatalException(pExceptionInfo->ExceptionRecord->ExceptionCode,
+			reinterpret_cast<uint64_t>(pExceptionInfo->ExceptionRecord->ExceptionAddress));
+	}
+	__except (EXCEPTION_EXECUTE_HANDLER)
+	{
+	}
+}
+
+//-----------------------------------------------------------------------------
 // Purpose: top-level exception filter
 //-----------------------------------------------------------------------------
 LONG WINAPI CrashHandler_ExceptionFilter(EXCEPTION_POINTERS* pExceptionInfo)
@@ -288,6 +306,10 @@ LONG WINAPI CrashHandler_ExceptionFilter(EXCEPTION_POINTERS* pExceptionInfo)
 
 	if (IsDebuggerPresent())
 		return EXCEPTION_CONTINUE_SEARCH;
+
+	// Let the server or connected clients know why the session ended before
+	// the report work below can delay or fail. Bounded and failure-isolated.
+	CrashHandler_NotifyPeers(pExceptionInfo);
 
 	if (!s_bDedicated)
 		CrashHandler_PlaySound(CRASH_SOUND_BEFORE_REPORT);

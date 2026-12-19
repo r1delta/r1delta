@@ -48,9 +48,12 @@ enum class PhysicsMode {
 
 struct Options {
     // Render meshes, collision bounds and model bounds are clipped to
-    // [-clipLimit, +clipLimit] on every axis. R1 rejects worldspawn bounds
-    // beyond 16384 and clamps rays at 16379.
-    float clipLimit = 16376.0f;
+    // [-clipLimit, +clipLimit] on every axis. The SDK's world-bound patches
+    // raise TFO 2017's positive world bound to +65536 and keep the negative
+    // bound at -32768; the conservative symmetric default leaves 8 units of
+    // margin inside the negative bound (maps needing the full asymmetric box
+    // are built by the offline Apex converter with its own min/max box).
+    float clipLimit = 32760.0f;
 
     // Sky domes, cloud sheets and far water planes (flag SKY, or a sky/cloud material) that reach beyond clipLimit are uniformly scaled
     // about one centre to fit the box instead of being clipped. Clipping leaves a dome with holes where R2 draws it far past the limit.

@@ -4,6 +4,8 @@
 #include "core/stdafx.h"
 #include "game/shared/multiplay_gamerules.h"
 #include "game/shared/voice_gamemgr.h"
+#include "engine/host_transition_trace.h"
+#include <chrono>
 
 static bool(*CMultiplayRules__ClientConnected)(CMultiplayRules* thisptr, edict_t* pEntity, const char* pszName, const char* pszAddress, char* pszReject, int nMaxRejectLen);
 static bool(*CVoiceGameMgrHelper__CanPlayerHearPlayer)(CBaseEntity* pListener, CBaseEntity* pTalker);
@@ -22,7 +24,16 @@ bool CVoiceGameMgrHelper::CanPlayerHearPlayer(CBaseEntity* pListener, CBaseEntit
 bool CMultiplayRules::ClientConnected(CMultiplayRules* /*thisptr*/, edict_t* pEntity, const char* /*pszName*/,
 	const char* /*pszAddress*/, char* /*pszReject*/, int /*nMaxRejectLen*/)
 {
+	if (!HostTransition_ProfileEnabled())
+	{
+		Voice_ResetClientState(pEntity);
+		return true;
+	}
+
+	const auto start = std::chrono::steady_clock::now();
 	Voice_ResetClientState(pEntity);
+	const double flMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+	HostTransition_ProfileMarkMs("client-connected-voice-reset", flMs, nullptr);
 	return true;
 }
 

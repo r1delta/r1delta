@@ -9,6 +9,8 @@
 #include "engine/server/sv_server.h"
 #include "core/init.h"
 #include "engine/playlists.h"
+#include "engine/host_transition_trace.h"
+#include <chrono>
 // SDK-owned replacement for the two proven native per-slot globals.
 // Native instruction operands address these fields directly. The 0x104-byte
 // buffers at RVA 0x2998504 that docs/re/limits.md 1.4.2 first listed here are
@@ -858,4 +860,30 @@ DECLARE_HOOK(CVEngineServer_PlayerTrueTeamSwitch,
 	}
 
 	hook.Original(thisptr, nPlayerIndex);
+});
+
+//-----------------------------------------------------------------------------
+// Join/leave profiling. The hooks below add no work while delta_load_profile
+// is off: the convar test is the only cost.
+//-----------------------------------------------------------------------------
+constexpr double SERVER_SEND_FRAME_HITCH_MS = 4.0;
+
+DECLARE_HOOK(VPerf_CGameServer__SendClientMessages,
+	"engine.dll + 0x151CD0 : 48 89 5C 24 18 48 89 6C 24 20 48 89 4C 24 08 56 41 54 41 55 41 56 41 57 48 83 EC 30 45 33 FF 48 89 7C 24 68 48 8D 99 E0 01 00 00 44 0F B6 E2 41",
+	[](auto& hook, CGameServer* pServer, bool bSendSnapshots) -> int64
+{
+	if (!HostTransition_ProfileEnabled())
+		return hook.Original(pServer, bSendSnapshots);
+
+	const auto start = std::chrono::steady_clock::now();
+	const int64 nResult = hook.Original(pServer, bSendSnapshots);
+	const double flMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+
+	if (flMs >= SERVER_SEND_FRAME_HITCH_MS)
+	{
+		char szDetail[64];
+		snprintf(szDetail, sizeof(szDetail), "clients=%d", SV_GetClientCount());
+		HostTransition_ProfileMarkMs("server-send-client-messages", flMs, szDetail);
+	}
+	return nResult;
 });

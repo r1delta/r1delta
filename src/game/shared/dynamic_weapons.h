@@ -81,4 +81,13 @@ void DynamicWeapons_PublishRosterToken();
 // client's roster token differs from the running level's (delta_weapon_roster_check).
 bool DynamicWeapons_CheckConnect(const char* pszClientToken, char* pszReject, int nRejectLength);
 
+// Client: handles a server connect rejection caused by a weapon roster
+// mismatch. Finds the enabled addons whose scripts/weapon_manifest.txt keeps
+// the local roster from matching the server's token in the reason, disables
+// only those (leaving compatible addons enabled), applies the addon list and
+// publishes the new roster. Returns true when the local roster now matches
+// the server ('bChanged' says whether addons were disabled); false when no
+// enabled addon can resolve the mismatch (the caller shows the reason).
+bool DynamicWeapons_ClientRecoverFromReject(const char* pszRejectReason, bool& bChanged, std::string& svExplanation);
+
 #endif // DYNAMIC_WEAPONS_H

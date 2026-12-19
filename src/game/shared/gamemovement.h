@@ -211,6 +211,28 @@ struct R2WallrunModule_t
 
 bool R2Wallrun_IsOptedOut(void);
 
+// The native same-wall gate in WallrunMove compares the candidate wall normal
+// with the stored last-wall normal and then checks the player position against
+// the previous wallrun start. On a parallel wall in another place that normal
+// match alone triggers the cooldown, so keep it only when the candidate trace
+// plane actually contains the previous wallrun start point (the same wall).
+struct R2WallrunWallHistory_t
+{
+	ptrdiff_t lastNormalOffset;     // stored wall normal (Vector)
+	ptrdiff_t normalCountOffset;    // int count of stored normals
+	ptrdiff_t lastStartPosOffset;   // Vector previous wallrun start origin
+	const void* pSameWallDot;       // ConVar object; value float at +0x60
+};
+
+// Returns the saved stored-normal count (0 when the native gate must stay as
+// is) after hiding the stored wall from the native same-wall gate when the
+// candidate trace is a different wall.
+int R2Wallrun_SuppressSameWallForOtherWall(const R2WallrunWallHistory_t& history, void* pMovement, const void* pTrace);
+void R2Wallrun_RestoreWallHistory(const R2WallrunWallHistory_t& history, void* pMovement, int nSavedCount);
+
+const R2WallrunWallHistory_t& R2Wallrun_ClientWallHistory();
+const R2WallrunWallHistory_t& R2Wallrun_ServerWallHistory();
+
 
 
 #endif // GAMEMOVEMENT_H
