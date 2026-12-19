@@ -14,6 +14,15 @@
 constexpr char SETUP_GEN_ELEMENTS_CALLBACK[] = "UICodeCallback_SetupPlayerListGenElements";
 constexpr char GENERATION_IMAGE_FORMAT[] = "../ui/menu/generation_icons/generation_%d";
 
+// The entry update runs for every entry of every visible list on each frame.
+// What the script decided for an entry is reused while its player's
+// generation, rank and ranked state stay the same, and asked again after this
+// long for what else the script reads (the local player's ranked settings).
+constexpr double GEN_ELEMENTS_REFRESH_SECONDS = 0.5;
+// Entries the cache holds before it starts over (the lists of one lobby hold
+// far fewer; the entries of closed lists are never removed one by one).
+constexpr size_t GEN_ELEMENTS_CACHE_LIMIT = 256;
+
 // PlayerListItem (client.dll; its update at +0x4011A0 fills these).
 constexpr ptrdiff_t PLAYERLISTITEM_PLAYER_HANDLE_OFFSET = 0x4FC;  // EHANDLE of the player
 constexpr ptrdiff_t PLAYERLISTITEM_PENDING_OFFSET = 0x501;        // bool: a connecting or loading placeholder
@@ -35,6 +44,20 @@ constexpr uint32 CLIENT_ENTITY_MAX_INDEX = 0x3FFF;
 constexpr size_t CLIENTUNKNOWN_GET_BASE_ENTITY_SLOT = 0x580 / sizeof(void*);
 
 static const uint8* s_pEntityList = nullptr;
+
+// What a player list entry shows in place of its generation icon.
+struct GenElements_t
+{
+	int m_nGeneration = 0;
+	int m_nRank = 0;
+	bool m_bPlayingRanked = false;
+	double m_flRefreshTime = 0.0;
+	std::string m_svImage;
+	std::string m_svOverlay;
+};
+
+// Player list entry -> its elements; the UI VM's thread only.
+static std::unordered_map<const uint8*, GenElements_t> s_GenElements;
 
 template <typename T>
 static T Field(const void* const pBase, const ptrdiff_t nOffset)
@@ -122,6 +145,54 @@ static void PlayerList_RunGenElementsCallback(const int nGeneration, const int n
 }
 
 //-----------------------------------------------------------------------------
+// Purpose: the stock generation icon; none for a negative generation
+//-----------------------------------------------------------------------------
+static std::string PlayerList_GenerationImage(const int nGeneration)
+{
+	char szGeneration[64] = "";
+
+	if (nGeneration >= 0)
+		snprintf(szGeneration, sizeof(szGeneration), GENERATION_IMAGE_FORMAT, nGeneration);
+
+	return szGeneration;
+}
+
+//-----------------------------------------------------------------------------
+// Purpose: the generation elements of an entry: the stock generation icon, or
+//          what the UI script chose for it. The script is asked again when the
+//          player's values change or its answer is GEN_ELEMENTS_REFRESH_SECONDS
+//          old.
+// Output : null off the UI VM's thread, where the script cannot be asked
+//-----------------------------------------------------------------------------
+static const GenElements_t* PlayerList_GetGenElements(const uint8* const pItem, const int nGeneration, const int nRank, const bool bPlayingRanked)
+{
+	if (!Script_IsOnVMThread(SQCONTEXT::UI))
+		return nullptr;
+
+	if (s_GenElements.size() >= GEN_ELEMENTS_CACHE_LIMIT && !s_GenElements.contains(pItem))
+		s_GenElements.clear();
+
+	const double flNow = Plat_FloatTime();
+	GenElements_t& elements = s_GenElements[pItem];
+
+	if (elements.m_flRefreshTime > flNow && elements.m_nGeneration == nGeneration
+		&& elements.m_nRank == nRank && elements.m_bPlayingRanked == bPlayingRanked)
+	{
+		return &elements;
+	}
+
+	elements.m_nGeneration = nGeneration;
+	elements.m_nRank = nRank;
+	elements.m_bPlayingRanked = bPlayingRanked;
+	elements.m_flRefreshTime = flNow + GEN_ELEMENTS_REFRESH_SECONDS;
+	elements.m_svImage = PlayerList_GenerationImage(nGeneration);
+	elements.m_svOverlay.clear();
+
+	PlayerList_RunGenElementsCallback(nGeneration, nRank, bPlayingRanked, elements.m_svImage, elements.m_svOverlay);
+	return &elements;
+}
+
+//-----------------------------------------------------------------------------
 // Purpose: shows an image, setting it only when it changed
 //-----------------------------------------------------------------------------
 static void PlayerList_SetImage(void* const pImagePanel, const std::string& svImage)
@@ -155,22 +226,21 @@ DECLARE_HOOK(PlayerListItem_Update, "client.dll + 0x4011A0 : 40 55 53 48 8D AC 2
 	if (!pPlayer)
 		return;
 
-	// The stock elements: the update sets them only when the lists are
-	// rebuilt, so an icon the script replaced is put back here.
+	// The stock update sets the elements only when the lists are rebuilt, so
+	// an icon the script replaced is put back here.
 	const int nGeneration = Field<int>(pPlayer, CLIENT_PLAYER_GENERATION_OFFSET);
-	char szGeneration[64] = "";
+	const GenElements_t* const pElements = PlayerList_GetGenElements(pItem, nGeneration,
+		Field<int>(pPlayer, CLIENT_PLAYER_RANK_OFFSET), Field<bool>(pPlayer, CLIENT_PLAYER_PLAYING_RANKED_OFFSET));
 
-	if (nGeneration >= 0)
-		snprintf(szGeneration, sizeof(szGeneration), GENERATION_IMAGE_FORMAT, nGeneration);
+	if (pElements)
+	{
+		PlayerList_SetImage(pGenImage, pElements->m_svImage);
+		PlayerList_SetImage(Field<void*>(pItem, PLAYERLISTITEM_GEN_OVERLAY_OFFSET), pElements->m_svOverlay);
+		return;
+	}
 
-	std::string svImage = szGeneration;
-	std::string svOverlay;
-
-	PlayerList_RunGenElementsCallback(nGeneration, Field<int>(pPlayer, CLIENT_PLAYER_RANK_OFFSET),
-		Field<bool>(pPlayer, CLIENT_PLAYER_PLAYING_RANKED_OFFSET), svImage, svOverlay);
-
-	PlayerList_SetImage(pGenImage, svImage);
-	PlayerList_SetImage(Field<void*>(pItem, PLAYERLISTITEM_GEN_OVERLAY_OFFSET), svOverlay);
+	PlayerList_SetImage(pGenImage, PlayerList_GenerationImage(nGeneration));
+	PlayerList_SetImage(Field<void*>(pItem, PLAYERLISTITEM_GEN_OVERLAY_OFFSET), std::string());
 }, [] { return !IsDedicated(); });
 
 ON_DLL_LOAD_CLIENT("client.dll", PlayerListRankBindings, [](CModule&)
