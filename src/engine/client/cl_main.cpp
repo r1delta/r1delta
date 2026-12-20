@@ -66,6 +66,23 @@ ON_DLL_LOAD_RELIESON("engine.dll", VSendMovePatches, CL_SendMoveClampBindings, [
 	});
 });
 
+static CMemory g_pCL_ReadPacketsEarlierTempEnts;
+ON_DLL_LOAD("engine.dll", CL_ReadPacketsEarlierTempEnts, [](CModule &)
+{
+	g_pCL_ReadPacketsEarlierTempEnts = Module_CheckedRVA(g_EngineDll, 0x85EA2,
+		"74 18 66 0F 6E 05");
+	LogVarAdr("CL_ReadPackets earlier temp ents", g_pCL_ReadPacketsEarlierTempEnts.RCast<void *>());
+});
+
+ON_DLL_LOAD_RELIESON("engine.dll", VReadPacketsPatches, CL_ReadPacketsEarlierTempEnts, [](CModule &)
+{
+	// Patch the jmp (jz      short loc_180085EBC) to skip over not firing temp entities
+	// when net_earliertempents isn't set
+	g_pCL_ReadPacketsEarlierTempEnts.Patch({
+		0x66, 0x90, // nop
+	});
+});
+
 static constexpr const char* FORCE_SENDTABLE_PARM = "-forceSendTable";
 
 //-----------------------------------------------------------------------------
