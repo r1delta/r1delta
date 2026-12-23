@@ -28,10 +28,10 @@ If you want to make a friends-only server and hide it from the server browser yo
 1. Run the following commands in a command prompt (not as Administrator):
 2. git clone --recursive http://github.com/r1delta/r1delta C:\R1DeltaDev\src
 3. git clone http://github.com/r1delta/CORE C:\R1DeltaDev\r1delta
-4. Build C:\R1Delta\src\CMakeLists.txt
-5. Copy binaries from output folder to C:\R1DeltaDev\ and the bin_tfo folder to C:\R1DeltaDev\r1delta
-6. Build C:\R1Delta\src\sdklauncher\sdklauncher.csproj
-7. Copy launcher binary to C:\R1DeltaDev
+4. Build C:\R1DeltaDev\src\CMakeLists.txt
+5. Copy binaries from output folder (C:\R1DeltaDev\src\out) to C:\R1DeltaDev and the bin_tfo folder to C:\R1DeltaDev\r1delta
+6. Build C:\R1DeltaDev\src\sdklauncher\sdklauncher.csproj
+7. Copy launcher binary in C:\R1DeltaDev\src\src\sdklauncher\bin to C:\R1DeltaDev
 8. If you did this right, it should boot properly.
 
 # Credits
