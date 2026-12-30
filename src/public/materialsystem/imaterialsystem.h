@@ -104,7 +104,12 @@ enum MaterialSystemRenderApi : int;
 enum MaterialSystem_AA_Mode_t : int;
 enum VertexStreamIndex_t : int;
 enum TextureGroup_t : int;
-enum DynGeoPool : int;
+// Pools of the per-frame dynamic vertex and index buffers.
+enum DynGeoPool : int
+{
+	DYN_GEO_POOL_DEFAULT = 0,
+	DYN_GEO_POOL_RESERVED, // stays free however much the scene draws
+};
 enum StandardTextureId_t : int;
 
 
