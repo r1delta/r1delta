@@ -1,13 +1,14 @@
 //=============================================================================//
 //
-// Purpose: Engine-free tests of the P2P codecs: R1NX packets, overlay
-//          framing, STUN/TURN (RFC 5769 vectors), UPnP / NAT-PMP, identity
-//          tokens and Discord invites. Exits nonzero when a check fails.
+// Purpose: Engine-free tests of P2P route monitoring and codecs: R1NX
+//          packets, overlay framing, STUN/TURN (RFC 5769 vectors), UPnP /
+//          NAT-PMP, identity tokens and Discord invites.
 //
 //=============================================================================//
 #include "tier0/platform.h"
 #include "core/stdafx.h"
 #include "networksystem/p2p/p2p_protocol.h"
+#include "networksystem/p2p/p2p_route_monitor.h"
 #include "networksystem/p2p/stun.h"
 #include "networksystem/p2p/upnp_codec.h"
 #include "networksystem/p2p/p2p_identity.h"
@@ -34,6 +35,106 @@ void Check(bool condition, const char* what)
 		std::printf("FAIL: %s\n", what);
 		++g_failures;
 	}
+}
+
+void TestRouteMonitor()
+{
+	using namespace std::chrono_literals;
+	using Monitor = p2p::RouteMonitor;
+	using Phase = Monitor::Phase;
+	using Action = Monitor::Action;
+	using Time = std::chrono::steady_clock::time_point;
+	const Time start{ 100s };
+	const auto tick = 500ms;
+
+	Monitor healthy;
+	Monitor filtered;
+	Monitor lossy;
+	Monitor idle;
+	for (int i = 0; i < 80; ++i)
+	{
+		const auto now = start + i * tick;
+		Check(healthy.Update(now, Phase::Gameplay, 1, i, 0, 0.15f, {}) == Action::Probe,
+			"healthy but slower route stays connected");
+		healthy.OnPong(healthy.ProbeStamp(), now + 420ms);
+		Check(filtered.Update(now, Phase::Gameplay, 1, i, 0, 0, {}) == Action::Probe,
+			"missing control replies alone cannot displace flowing gameplay");
+		Check(lossy.Update(now, Phase::Gameplay, 1, i, 0.30f, 0, {}) == Action::Probe,
+			"archived low threshold cannot promote modest probe loss");
+		if (i % 4)
+			lossy.OnPong(lossy.ProbeStamp(), now + 20ms);
+		Check(idle.Update(now, Phase::Idle, 1, 1, 1, 0, {}) == Action::Wait,
+			"idle menu, pause and signon do not trigger probes or retries");
+	}
+
+	Monitor stalled;
+	for (int i = 0; i < 16; ++i)
+		Check(stalled.Update(start + i * tick, Phase::Gameplay, 1, 7, 0, 1, {}) == Action::Probe,
+			"transient blackout does not cause a reconnect");
+	Check(stalled.Update(start + 8s, Phase::Gameplay, 1, 7, 0, 1, {}) == Action::Silence,
+		"eight seconds with neither game nor control traffic can fail over");
+
+	Monitor severe;
+	Monitor recovered;
+	Monitor stricter;
+	for (int i = 0; i <= 23; ++i)
+	{
+		const auto now = start + i * tick;
+		Check(severe.Update(now, Phase::Gameplay, 1, i, 0.4f, 0.15f, {}) ==
+			(i == 23 ? Action::Loss : Action::Probe), "require a mature window then eight seconds of severe loss");
+		Check(recovered.Update(now, Phase::Gameplay, 1, i, i == 20 ? 0.0f : 0.4f, 0.15f, {}) == Action::Probe,
+			"recovered game traffic resets sustained loss even with a bad keepalive window");
+		Check(stricter.Update(now, Phase::Gameplay, 1, i, 0.4f, 0.95f, {}) == Action::Probe,
+			"configured stricter loss threshold still applies");
+		if (i % 3 == 0)
+		{
+			severe.OnPong(severe.ProbeStamp(), now + 60ms);
+			recovered.OnPong(recovered.ProbeStamp(), now + 60ms);
+			stricter.OnPong(stricter.ProbeStamp(), now + 60ms);
+		}
+	}
+
+	Monitor transition;
+	for (int i = 0; i < 7; ++i)
+		Check(transition.Update(start + i * tick, Phase::Lobby, 1, 0, 0, 0.15f, {}) == Action::Probe,
+			"remote lobby waits for enough observations");
+	for (int i = 7; i < 23; ++i)
+		Check(transition.Update(start + i * tick, Phase::Gameplay, 1, 0, 0, 0.15f, {}) == Action::Probe,
+			"lobby silence cannot carry into gameplay");
+	Check(transition.Update(start + 30s, Phase::Gameplay, 1, 0, 0, 0.15f, {}) == Action::Probe,
+		"missing measurements during a frame gap restart observation");
+	Check(transition.Measure(start + 30s).total == 0, "expired samples and in-flight probe do not count as loss");
+	Check(transition.Update(start + 31s, Phase::Idle, 1, 0, 0, 0.15f, {}) == Action::Wait &&
+		!transition.Active(), "leaving the server stops monitoring");
+
+	Monitor burst;
+	for (int i = 0; i < 25; ++i)
+	{
+		const auto now = start + i * tick;
+		Check(burst.Update(now, Phase::Gameplay, 1, i, 0.5f, 0.15f, {}) == Action::Probe,
+			"brief recovery between probes breaks a severe loss streak");
+		if (i == 18)
+			Check(burst.Update(now + 100ms, Phase::Gameplay, 1, i, 0, 0.15f, {}) == Action::Wait,
+				"recovery must not schedule extra probes");
+	}
+	const auto stamp = burst.ProbeStamp();
+	burst.OnPong(stamp, start + 12100ms);
+	burst.OnPong(stamp, start + 12200ms);
+	const auto sample = burst.Measure(start + 13s);
+	Check(sample.answered == 1 && sample.medianMs == 100.0, "duplicate replies do not hide lost probes");
+
+	Monitor lobby;
+	for (int i = 0; i <= 7; ++i)
+		Check(lobby.Update(start + i * tick, Phase::Lobby, 1, 0, 0, 0.15f, {}) ==
+			(i == 7 ? Action::Silence : Action::Probe), "remote lobby can fail over before gameplay");
+
+	Monitor replacement;
+	const auto cooldown = start + Monitor::kCooldown;
+	for (auto now = start; now < cooldown; now += tick)
+		Check(replacement.Update(now, Phase::Gameplay, 1, 0, 1, 0, cooldown) == Action::Probe,
+			"replacement route cannot start a reconnect loop during cooldown");
+	Check(replacement.Update(cooldown, Phase::Gameplay, 2, 0, 1, 0, cooldown) == Action::Probe,
+		"new map on the same server requires fresh evidence");
 }
 
 std::string Hex(const uint8* data, size_t size)
@@ -578,6 +679,7 @@ void TestUpnpHttpResponseCap()
 int main()
 {
 	TestHashes();
+	TestRouteMonitor();
 	TestRfc5769Request();
 	TestRfc5769Response();
 	TestBuilderRoundTrip();
@@ -588,6 +690,6 @@ int main()
 	TestIdentity();
 	TestInvites();
 	TestHostInvites();
-	std::printf("%s\n", g_failures == 0 ? "p2p codec tests passed" : "p2p codec tests FAILED");
+	std::printf("%s\n", g_failures == 0 ? "p2p tests passed" : "p2p tests FAILED");
 	return g_failures == 0 ? 0 : 1;
 }

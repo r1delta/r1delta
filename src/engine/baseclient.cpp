@@ -264,6 +264,15 @@ static bool SV_IsNameCharacterAllowed(const char c)
 //-----------------------------------------------------------------------------
 void CBaseClient::SetName(CBaseClient* const thisptr, const char* pszName)
 {
+	// UpdateUserSettings feeds the accepted userinfo back into SetName. A
+	// collision prefix can take it past 32 bytes; don't truncate that echo
+	// into a different request during changelevel.
+	if (pszName && *pszName && strcmp(pszName, thisptr->m_Name) == 0)
+	{
+		Mute_SetName(thisptr, thisptr->m_Name);
+		return;
+	}
+
 	const size_t nLength = pszName ? strlen(pszName) : 0;
 
 	if (nLength < PLAYER_NAME_MIN_LENGTH)
@@ -369,6 +378,9 @@ void CBaseClient::Clear(IClient* thisptr)
 		if (nOffset % GAMECLIENT_SIZE == 0 && nOffset / GAMECLIENT_SIZE < static_cast<size_t>(PersistentDataSlots::kMaximumSupportedClients))
 			PData_ServerOnClientCleared(static_cast<int>(nOffset / GAMECLIENT_SIZE));
 	}
+
+	if (FromIClient(thisptr)->m_Name[0])
+		Mute_OnNameReleased();
 
 	CBaseClient__Clear(thisptr);
 }

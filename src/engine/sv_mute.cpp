@@ -54,9 +54,15 @@ struct MuteEntry_t
 
 static std::vector<MuteEntry_t> s_Mutes;
 
-// The name the engine took for each client slot's player (CBaseClient::SetName);
-// a muted player gets it back when the mute ends.
+// Keep the name before the engine numbers collisions, not the userinfo
+// "name" that already includes the prefix.
 static char s_szOwnNames[MAX_CLIENTS_SDK][CBaseClient::NAME_CAPACITY];
+static bool s_bRecheckNameCollisions;
+
+void Mute_OnNameReleased()
+{
+	s_bRecheckNameCollisions = true;
+}
 
 // Connecting players whose name is checked on the next frame.
 struct PendingRename_t
@@ -151,13 +157,14 @@ void Mute_SetName(CBaseClient* const pClient, const char* const pszName)
 	// The settings update calls SetName with the userinfo "name", then gives
 	// that name to the player entity: a muted player's stays the mute name.
 	if (bMuted)
-		v_CBaseClient__SetUserCVar(pClient, "name", MUTE_PLAYER_NAME);
+		v_CBaseClient__SetUserCVar(pClient, "name",
+			strcmp(pClient->m_NameBeforeCollisionCheck, MUTE_PLAYER_NAME) == 0 ? pClient->m_Name : MUTE_PLAYER_NAME);
 
 	if (nSlot < 0 || nSlot >= MAX_CLIENTS_SDK)
 		return;
 
 	if (!bMuted)
-		snprintf(s_szOwnNames[nSlot], sizeof(s_szOwnNames[nSlot]), "%s", pClient->m_Name);
+		snprintf(s_szOwnNames[nSlot], sizeof(s_szOwnNames[nSlot]), "%s", pClient->m_NameBeforeCollisionCheck);
 	else if (bFirstName)
 		snprintf(s_szOwnNames[nSlot], sizeof(s_szOwnNames[nSlot]), "%s", pszName);
 }
@@ -175,12 +182,28 @@ static void Mute_RefreshName(IClient* const pClient)
 		return;
 
 	if (!s_szOwnNames[nSlot][0])
-		snprintf(s_szOwnNames[nSlot], sizeof(s_szOwnNames[nSlot]), "%s", pBase->m_Name);
+		snprintf(s_szOwnNames[nSlot], sizeof(s_szOwnNames[nSlot]), "%s", pBase->m_NameBeforeCollisionCheck);
 
 	const char* const pszWanted = Mute_IsClientMuted(pClient) ? MUTE_PLAYER_NAME : s_szOwnNames[nSlot];
 
 	if (strcmp(pBase->m_Name, pszWanted) == 0)
 		return;
+	if (strcmp(pBase->m_NameBeforeCollisionCheck, pszWanted) == 0)
+	{
+		// A route change can leave the old netchannel connected until its
+		// timeout. A rotated platform id or shared IP proves no ownership.
+		// Use the same connected-slot rule as the native name check, even
+		// across changelevel, and only refresh a live player entity.
+		const auto action = SV_CheckNameCollision(pBase->m_Name, pszWanted, pClient->IsActive(),
+			SV_GetClientCount(), [](int i) -> const char* {
+				IClient* const pOther = SV_GetClient(i);
+				return pOther->IsConnected() ? pOther->GetClientName() : nullptr;
+			});
+		if (action == ENameCollisionAction::WaitForActivation)
+			Mute_OnNameReleased();
+		if (action != ENameCollisionAction::Restore)
+			return;
+	}
 
 	// The engine's SetName ignores a new name for a player that has one while
 	// the server is active (engine.dll+0x13D280); without one it takes it,
@@ -188,6 +211,7 @@ static void Mute_RefreshName(IClient* const pClient)
 	// The settings update then renames the player entity.
 	pBase->m_Name[0] = '\0';
 	CBaseClient__SetName(pBase, pszWanted);
+	Mute_OnNameReleased();
 
 	s_bRefreshingName = true;
 	v_CGameClient__UpdateUserSettings(pBase);
@@ -344,6 +368,21 @@ static void SV_Mutes_Frame(const double flRealTime)
 	}
 
 	s_PendingRenames.clear();
+
+	if (s_bRecheckNameCollisions)
+	{
+		s_bRecheckNameCollisions = false;
+		for (int i = 0; i < SV_GetClientCount(); ++i)
+		{
+			IClient* const pClient = SV_GetClient(i);
+			if (!pClient->IsConnected() || pClient->IsFakeClient())
+				continue;
+
+			const CBaseClient* const pBase = CBaseClient::FromIClient(pClient);
+			if (strcmp(pBase->m_Name, pBase->m_NameBeforeCollisionCheck) != 0)
+				Mute_RefreshName(pClient);
+		}
+	}
 
 	for (int i = static_cast<int>(s_Mutes.size()) - 1; i >= 0; i--)
 	{

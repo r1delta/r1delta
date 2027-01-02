@@ -7,6 +7,7 @@
 #include "core/stdafx.h"
 #include "security_tests.h"
 #include "engine/client/cl_accounthold_logic.h"
+#include "engine/sv_mute.h"
 
 namespace
 {
@@ -131,6 +132,38 @@ void TestPendingRetryScope()
 		"accounthold: manual connect to a different address does not inherit a pending rotation");
 }
 
+void TestNameCollisionAcrossReconnect()
+{
+	CAccountHoldEpisode episode;
+	const TestTarget_t first(1), retry(2), nextMap(3);
+	episode.SetServerIdentity("203.0.113.10:37015");
+	episode.BeginConnectAttempt(first.bytes, 0);
+	episode.OnHeldRefusal(kAccount, kSecond);
+	Check(!episode.BeginConnectAttempt(retry.bytes, 2 * kSecond) && episode.DerivedId() == kDerived,
+		"reconnect: new route keeps the rotated id while the old channel is connected");
+
+	using Action = ENameCollisionAction;
+	const char* slots[] = { "PILOT", "(1)Pilot", "(2)Pilot" };
+	const auto nameAt = [&](int i) { return slots[i]; };
+	Check(SV_CheckNameCollision(slots[2], "Pilot", true, 3, nameAt) == Action::Keep,
+		"reconnect: an existing owner reserves its name case-insensitively");
+	Check(!episode.BeginConnectAttempt(nextMap.bytes, 5 * kSecond) && episode.Active(),
+		"reconnect: changing maps and routes does not undo account recovery");
+	slots[1] = nullptr;
+	Check(SV_CheckNameCollision(slots[2], "Pilot", true, 3, nameAt) == Action::Keep,
+		"reconnect: clearing a numbered slot cannot displace the original owner");
+	slots[0] = nullptr;
+	Check(SV_CheckNameCollision(slots[2], "Pilot", false, 3, nameAt) == Action::WaitForActivation,
+		"reconnect: wait for the new map's player entity");
+	Check(SV_CheckNameCollision(slots[2], "Pilot", true, 3, nameAt) == Action::Restore,
+		"reconnect: the last lingering slot cleared, restore the requested name");
+	slots[0] = "Pilot";
+	Check(SV_CheckNameCollision(slots[2], "Pilot", true, 3, nameAt) == Action::Keep,
+		"reconnect: recheck ownership after a slot was reused");
+	Check(SV_CheckNameCollision(slots[2], "(2)Pilot", true, 3, nameAt) == Action::Keep,
+		"reconnect: do not strip a literal prefix");
+}
+
 void TestLogicalServerIdentityAcrossP2PRoutes()
 {
 	const TestTarget_t routeTurn(1);
@@ -214,5 +247,6 @@ void AccountHold_RunTests()
 	TestRepeatedRefusals();
 	TestDirectConnectionRecovery();
 	TestPendingRetryScope();
+	TestNameCollisionAcrossReconnect();
 	TestLogicalServerIdentityAcrossP2PRoutes();
 }

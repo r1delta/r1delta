@@ -340,6 +340,7 @@ static_assert(offsetof(CBaseClient, m_pAttachedTo) == 0x78);
 static_assert(offsetof(CBaseClient, m_nClientSlot) == 0x84);
 static_assert(offsetof(CBaseClient, m_UserID) == 0x98);
 static_assert(offsetof(CBaseClient, m_Name) == 0x9C);
+static_assert(offsetof(CBaseClient, m_NameBeforeCollisionCheck) == 0x19C);
 static_assert(offsetof(CBaseClient, m_nTeamNumber) == 0x300);
 static_assert(offsetof(CBaseClient, m_SteamID) == 0x304);
 static_assert(offsetof(CBaseClient, m_ConVars) == 0x410);

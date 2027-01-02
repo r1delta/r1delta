@@ -5,6 +5,7 @@ start_sources()
 add_sources( SOURCE_GROUP "Studio model cache"
     "mdlcache.cpp"
     "mdlcache.h"
+    "model_sequence_order.h"
 )
 add_sources( SOURCE_GROUP "Studio model conversion"
     "model_convert.cpp"

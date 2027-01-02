@@ -724,6 +724,8 @@ bool NET_SetConVar::ReadFromBuffer(NET_SetConVar* const pMessage, bf_read* pBuff
 		return false;
 	}
 
+	const int nSlot = NetMessage_ServerSlotFromHandler(pMessage->m_pMessageHandler);
+	PersistentDataState::EntryList persistent;
 	std::vector<NET_SetConVar::cvar_t> staged;
 	staged.reserve(nCount);
 	string svPacked;
@@ -776,7 +778,7 @@ bool NET_SetConVar::ReadFromBuffer(NET_SetConVar* const pMessage, bf_read* pBuff
 			continue;
 
 		const ConVar* const pVar = g_pCVar ? g_pCVar->FindVar(entry.name) : nullptr;
-		const bool bServerSide = NetMessage_ServerSlotFromHandler(pMessage->m_pMessageHandler) >= 0;
+		const bool bServerSide = nSlot >= 0;
 
 		// Dedicated servers do not load client.dll, so client-owned FCVAR_USERINFO
 		// convars that server_local.dll reads via GetClientConVarValue (lagcomp,
@@ -831,6 +833,8 @@ bool NET_SetConVar::ReadFromBuffer(NET_SetConVar* const pMessage, bf_read* pBuff
 			return false;
 		}
 
+		if (nSlot >= 0)
+			persistent.reserve(decoded.size());
 		for (const PersistentDataCodec::Entry& decodedEntry : decoded)
 		{
 			NET_SetConVar::cvar_t entry = {};
@@ -850,19 +854,22 @@ bool NET_SetConVar::ReadFromBuffer(NET_SetConVar* const pMessage, bf_read* pBuff
 					rejected.push_back(svName);
 				continue;
 			}
-
-			staged.push_back(entry);
+			// The server reads progression from the connection's mirror. Feeding
+			// it to CBaseClient as userinfo too walks the whole KeyValues sibling
+			// list for every key in a snapshot and every later acknowledgement.
+			if (nSlot >= 0)
+				persistent.emplace_back(entry.name, entry.value);
+			else
+				staged.push_back(entry);
 		}
 	}
 
-	const int nSlot = NetMessage_ServerSlotFromHandler(pMessage->m_pMessageHandler);
-
 	if (nSlot >= 0)
-		PData_ServerReconcileIncoming(nSlot, staged, rejected,
+	{
+		PData_ServerReconcileIncoming(nSlot, persistent, rejected,
 			PersistentDataState::ClassifyReport(bSawFullSnapshot, soundScripts.m_bPresent));
-
-	if (nSlot >= 0)
 		TitanInsignia_ServerReceive(nSlot, insignia, soundScripts.m_bPresent);
+	}
 
 	NetMessage_SetConVars(pMessage, staged);
 

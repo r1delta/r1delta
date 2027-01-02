@@ -43,7 +43,7 @@ void PrepareRetry(const char* pszRetryAddress);
 void OnEngineConnect(const char* pszTarget);
 
 // Per-frame active P2P route keepalive monitor and failover trigger.
-void ClientMonitorFrame(double flRealTime);
+void ClientMonitorFrame(float failoverLoss);
 
 std::string ClientDescribe();
 

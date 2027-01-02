@@ -7,12 +7,11 @@
 #ifndef PERSISTENTDATA_SERVER_H
 #define PERSISTENTDATA_SERVER_H
 
-#include "common/netmessages.h"
 #include "game/shared/persistentdata_state.h"
 
 // Reconciles accepted and schema-rejected client values against pending writes.
 // Only a signon or full snapshot makes the client's persistent data ready.
-void PData_ServerReconcileIncoming(const int nSlot, std::vector<NET_SetConVar::cvar_t>& staged,
+void PData_ServerReconcileIncoming(const int nSlot, PersistentDataState::EntryList& entries,
 	const PersistentDataState::KeyList& rejected, const PersistentDataState::ReportKind kind);
 
 // The slot's connection closed; forget everything about it.

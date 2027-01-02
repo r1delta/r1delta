@@ -14,6 +14,9 @@ int RunEntGlowPolicyTests();
 // Static prop draw request bounds guard. Returns 0 on success.
 int RunR2LookPropDrawTests();
 
+// Network sequence IDs and local lookup aliases across included models.
+int RunModelSequenceOrderTests();
+
 // Native sRGB format conversion and the following 64-bit texture-pool load.
 int RunGfxTextureFormatTests();
 

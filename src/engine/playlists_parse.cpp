@@ -1,5 +1,8 @@
 // Apply playlist documents and server overrides to the engine's playlist state.
 #include "core/stdafx.h"
+#include "engine/baseclientstate.h"
+#include "engine/baseserver.h"
+#include "tier1/cmd.h"
 #include "tier1/KeyValues.h"
 #include "tier1/checksum_crc.h"
 #include "security/message_policy.h"
@@ -47,6 +50,41 @@ DECLARE_HOOK(Playlist_LoadDocument, "engine.dll + 0x1A1E60 : 40 57 48 83 EC 40 4
 		DevMsg(eDLL_T::ENGINE, "Playlist content version: %d (%s)\n", version, suppliedText ? "received" : "local");
 	}
 	return loaded;
+});
+
+// Signon installs the server document and selects its playlist. Local menu and
+// addon commands can run later, even after a deferred reconnect has completed.
+// Guard only the console callbacks: SVC_Playlists and SVC_PlaylistChange must
+// still be able to replace the document and select a new rotation.
+static bool Playlist_RemoteOwnsRotation(const char* command)
+{
+	if (IsDedicated() || g_pServer->GetState() != ss_dead || !g_pClientState->IsConnected())
+		return false;
+
+	DevMsg(eDLL_T::ENGINE, "%s: the remote server controls the playlist while connected\n", command);
+	return true;
+}
+
+// loadPlaylists and downloadPlaylists share this callback.
+DECLARE_HOOK(Playlist_Reload_f, "engine.dll + 0x1A2A90 : 48 83 EC 28 33 D2 48 8D 0D 93 17 B2 02 41 B8 90 04 00 00",
+	[](auto& hook) -> void
+{
+	if (!Playlist_RemoteOwnsRotation("loadPlaylists"))
+		hook.Original();
+});
+
+DECLARE_HOOK(Playlist_Select_f, "engine.dll + 0x1A2AD0 : 48 8B C4 48 81 EC 38 01 00 00 48 89 58 08 33 D2 4C 89 70 F8",
+	[](auto& hook, const CCommand& args) -> void
+{
+	if (!Playlist_RemoteOwnsRotation(args.Arg(0)))
+		hook.Original(args);
+});
+
+DECLARE_HOOK(Playlist_Launch_f, "engine.dll + 0x1A2C20 : 48 8B C4 56 57 41 54 41 56 41 57 48 81 EC 40 02 00 00",
+	[](auto& hook, const CCommand& args) -> void
+{
+	if (!Playlist_RemoteOwnsRotation(args.Arg(0)))
+		hook.Original(args);
 });
 
 //-----------------------------------------------------------------------------

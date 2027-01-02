@@ -181,7 +181,7 @@ static void PData_ServerWrite(const int nSlot, const char* const pszKey, const s
 		Warning(eDLL_T::SERVER, "R1Delta: failed to send persistent data update to player slot %d\n", nSlot);
 }
 
-void PData_ServerReconcileIncoming(const int nSlot, std::vector<NET_SetConVar::cvar_t>& staged,
+void PData_ServerReconcileIncoming(const int nSlot, PersistentDataState::EntryList& entries,
 	const PersistentDataState::KeyList& rejected, const PersistentDataState::ReportKind kind)
 {
 	const bool bProfile = HostTransition_ProfileEnabled();
@@ -220,45 +220,10 @@ void PData_ServerReconcileIncoming(const int nSlot, std::vector<NET_SetConVar::c
 		return;
 	}
 
-	std::vector<size_t> indices;
-	PersistentDataState::EntryList entries;
-	indices.reserve(staged.size());
-	entries.reserve(staged.size());
-
-	for (size_t i = 0; i < staged.size(); ++i)
-	{
-		if (!PData_IsPersistentConVarName(staged[i].name))
-			continue;
-
-		indices.push_back(i);
-		entries.emplace_back(staged[i].name, staged[i].value);
-	}
-
 	if (kind == PersistentDataState::ReportKind::Delta && entries.empty() && rejected.empty() && state.pending.empty())
 		return;
 
 	PersistentDataState::ApplyClientUpdate(state, entries, rejected, kind, true);
-
-	for (size_t i = 0; i < entries.size(); ++i)
-	{
-		const string& svName = entries[i].first;
-		const string& svValue = entries[i].second;
-
-		if (i < indices.size())
-		{
-			NET_SetConVar::cvar_t& entry = staged[indices[i]];
-
-			if (svValue != entry.value)
-				strncpy_s(entry.value, svValue.c_str(), _TRUNCATE);
-
-			continue;
-		}
-
-		NET_SetConVar::cvar_t entry = {};
-
-		if (strcpy_s(entry.name, svName.c_str()) == 0 && strcpy_s(entry.value, svValue.c_str()) == 0)
-			staged.push_back(entry);
-	}
 
 	PData_SendResends(nSlot, state, PData_Now());
 	if (!state.pending.empty())

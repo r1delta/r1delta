@@ -8,6 +8,8 @@
 #ifndef SV_MUTE_H
 #define SV_MUTE_H
 
+#include <cstring>
+
 class IClient;
 class CBaseClient;
 
@@ -19,12 +21,36 @@ bool Mute_IsClientMuted(IClient* pClient);
 bool Mute_IsPlayerMuted(int nEntityIndex);
 
 // Stores 'pszName' (already sanitized) with the engine's CBaseClient::SetName,
-// the mute name instead while the client is muted; the name the engine takes
-// for the player is kept for when the mute ends.
+// the mute name instead while the client is muted. Keep the name before
+// native collision numbering so it can be restored when free.
 void Mute_SetName(CBaseClient* pClient, const char* pszName);
 
 // Notes a connecting client whose platform_user_id was just read; a muted
 // one is renamed on the next frame.
 void Mute_OnPlatformUserIdRead(IClient* pClient);
+
+// Reconsider collisions after the disconnect has finished, not from Clear.
+void Mute_OnNameReleased();
+
+enum class ENameCollisionAction { Keep, WaitForActivation, Restore };
+
+// Only a difference between the engine's pre- and post-collision names
+// identifies a generated prefix. Literal "(1)" names are valid requests.
+template <typename ConnectedNameAt>
+ENameCollisionAction SV_CheckNameCollision(const char* pszShown, const char* pszRequested,
+	bool bActive, int nClients, ConnectedNameAt connectedNameAt)
+{
+	if (!*pszRequested || strcmp(pszShown, pszRequested) == 0)
+		return ENameCollisionAction::Keep;
+
+	for (int i = 0; i < nClients; ++i)
+	{
+		const char* const pszOwner = connectedNameAt(i);
+		if (pszOwner && _stricmp(pszOwner, pszRequested) == 0)
+			return ENameCollisionAction::Keep;
+	}
+
+	return bActive ? ENameCollisionAction::Restore : ENameCollisionAction::WaitForActivation;
+}
 
 #endif // SV_MUTE_H

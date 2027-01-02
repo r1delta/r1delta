@@ -65,6 +65,9 @@ int32_t r1p_connect(const char* remote_addr, uint16_t port, uint64_t* out_peer);
 int32_t r1p_send(uint64_t peer, const uint8_t* data, uint32_t len);
 
 /* Pops one received datagram. Returns R1P_GOT, or R1P_OK when empty. */
+#if defined(_WIN32) && defined(R1P_EXPORT_RECV)
+__declspec(dllexport)
+#endif
 int32_t r1p_recv(uint64_t* out_peer, uint32_t* out_flags, uint8_t* buf, uint32_t cap, uint32_t* out_len);
 
 /*

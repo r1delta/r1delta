@@ -15,8 +15,7 @@
 // write stays *pending* until the client echoes the same value back. While a
 // write is pending:
 //   - reads see the pending value,
-//   - any client report of a different value is rewritten to the pending
-//     value before the engine stores it,
+//   - the mirror keeps the pending value even if a client reports an old one,
 //   - the write is resent after a full snapshot (i.e. after a reconnect) and
 //     on a backoff timer in case it was dropped for any other reason.
 //
@@ -140,8 +139,7 @@ inline bool BeginSession(PlayerState& state, SessionKey incoming)
 }
 
 // Returns the value the server should consider current for `key`, or nullptr
-// when neither a pending or local write nor the mirror knows it (the caller
-// then falls back to the engine's userinfo table).
+// when neither a pending or local write nor the mirror knows it.
 inline const std::string* Find(const PlayerState& state, const std::string& key)
 {
 	if (const auto pending = state.pending.find(key); pending != state.pending.end())
@@ -190,11 +188,8 @@ inline WriteOutcome RecordServerWrite(
 	return WriteOutcome::Send;
 }
 
-// Applies a batch of persistent values reported by the client. `entries` is
-// rewritten in place so that the caller hands the engine the reconciled
-// values; pending keys missing from a full snapshot are appended. `rejected`
-// lists the keys the client reported with values this server's schema
-// rejected (they are not in `entries`).
+// Reconcile the batch before updating the mirror. Pending keys missing from
+// a full snapshot are appended. Rejected values never enter the mirror.
 inline void ApplyClientUpdate(
 	PlayerState& state,
 	EntryList& entries,
@@ -229,18 +224,13 @@ inline void ApplyClientUpdate(
 
 	std::unordered_map<std::string, bool> reported;
 	if (fullSnapshot)
-		reported.reserve(entries.size());
+		reported.reserve(state.pending.size());
 
 	for (auto& [key, value] : entries) {
 		const auto pending = state.pending.find(key);
-		if (pending == state.pending.end()) {
-			if (fullSnapshot)
-				reported.insert_or_assign(key, false);
+		if (pending == state.pending.end())
 			continue;
-		}
-		// A batch may contain the same key more than once. The engine keeps
-		// the last value, so only that report can acknowledge the write.
-		// Keep the pending write alive until every entry has been reconciled.
+		// Only the last report for a key can acknowledge a write.
 		const bool acknowledged = pending->second.value == value;
 		reported.insert_or_assign(key, acknowledged);
 		value = pending->second.value;

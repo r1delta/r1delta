@@ -1,10 +1,14 @@
 //=============================================================================//
 //
-// Purpose: Converted R2 studio-model selection, coherent companion caching and
-//          static-prop claims at the filesystem byte bridge.
+// Purpose: Studio sequence ordering, converted R2 model selection, coherent
+//          companion caching and static-prop claims at the filesystem bridge.
 //
 //=============================================================================//
 #include "core/stdafx.h"
+#include "core/init.h"
+#include "studio.h"
+#include "filesystem/vpkmount.h"
+#include "datacache/model_sequence_order.h"
 #include "datacache/mdlcache.h"
 #include "engine/modelloader.h"
 #include "materialsystem/cmaterialsystem.h"
@@ -22,6 +26,63 @@
 #include <unordered_set>
 
 namespace modelconv = r2port::modelconv;
+
+namespace
+{
+// TFO datacache.dll uses a CRITICAL_SECTION here, not the fast mutex
+// in the public studio.h virtualmodel_t. The group and sequence ABIs match.
+struct NativeVirtualModel_t
+{
+	CRITICAL_SECTION lock;
+	CUtlVector<virtualsequence_t> sequences;
+	CUtlVector<virtualgeneric_t> animations, attachments, poses;
+	CUtlVector<virtualgroup_t> groups;
+	CUtlVector<virtualgeneric_t> nodes, ikLocks;
+	CUtlVector<unsigned short> autoplay;
+};
+static_assert(sizeof(virtualsequence_t) == 16 && sizeof(virtualgroup_t) == 232);
+static_assert(offsetof(virtualgroup_t, masterSeq) == 72);
+static_assert(offsetof(NativeVirtualModel_t, sequences) == 40);
+static_assert(offsetof(NativeVirtualModel_t, groups) == 168);
+static_assert(offsetof(NativeVirtualModel_t, autoplay) == 264);
+static_assert(sizeof(NativeVirtualModel_t) == 296);
+
+static void* s_pModelCache;
+static const char* (*s_GetModelName)(void*, MDLHandle_t);
+}
+
+ON_DLL_LOAD("datacache.dll", VModelSequenceBindings, [](CModule& module)
+{
+	// Use the cache that AppendModels itself passes to FindMDL.
+	s_pModelCache = Module_CheckedRVA(module, 0x126A5, "48 8D 0D 54 AF 06 00 E8").ResolveRelativeAddress(3, 7).RCast<void*>();
+	Module_CheckedRVA(module, 0x9B80, "B8 FF FF 00 00 4C 8B C1 66 3B D0 75 08").GetPtr(s_GetModelName);
+});
+
+// AppendModels recurses for each $includemodel. Only the root sees the
+// complete table. Keep its recursive lock until every mapping agrees, on
+// both client and server, before the first lookup can cache a sequence ID.
+DECLARE_HOOK(VirtualModel_AppendModels,
+	"datacache.dll + 0x12540 : 4C 89 44 24 18 53 55 56 57 48 81 EC 48 04 00 00 48 C7 44 24 28 FE FF FF FF",
+	[](auto& hook, NativeVirtualModel_t* model, int group, const studiohdr_t* header) -> void
+{
+	if (group != 0)
+		return hook.Original(model, group, header);
+
+	EnterCriticalSection(&model->lock);
+	hook.Original(model, group, header);
+	if (const auto base = VPKMount_GetBase())
+	{
+		model_sequence_order::OrderModelSequences(
+			std::span(model->sequences.Base(), model->sequences.Count()),
+			std::span(model->groups.Base(), model->groups.Count()),
+			std::span(model->autoplay.Base(), model->autoplay.Count()),
+			[&](const virtualgroup_t& entry)
+			{
+				return base->HasFile(s_GetModelName(s_pModelCache, VoidPtrToMDLHandle(entry.cache)));
+			});
+	}
+	LeaveCriticalSection(&model->lock);
+});
 
 namespace
 {

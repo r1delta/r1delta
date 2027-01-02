@@ -11,6 +11,7 @@ package main
 
 /*
 #include <stdint.h>
+extern uint32_t tailcat_queue_ready;
 */
 import "C"
 
@@ -22,6 +23,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -111,6 +113,9 @@ func pushPacket(id uint64, flags uint32, data []byte) {
 		queue = queue[1:]
 	}
 	queue = append(queue, packet{peer: id, flags: flags, data: data})
+	if len(queue) == 1 {
+		atomic.StoreUint32((*uint32)(&C.tailcat_queue_ready), 1)
+	}
 	mu.Unlock()
 }
 
@@ -364,8 +369,8 @@ func r1p_send(id C.uint64_t, data *C.uint8_t, length C.uint32_t) C.int32_t {
 	return rOK
 }
 
-//export r1p_recv
-func r1p_recv(outPeer *C.uint64_t, outFlags *C.uint32_t, buf *C.uint8_t, capacity C.uint32_t, outLen *C.uint32_t) C.int32_t {
+//export tailcat_dequeue
+func tailcat_dequeue(outPeer *C.uint64_t, outFlags *C.uint32_t, buf *C.uint8_t, capacity C.uint32_t, outLen *C.uint32_t) C.int32_t {
 	if outPeer == nil || outFlags == nil || outLen == nil || (buf == nil && capacity > 0) {
 		return rErrArg
 	}
@@ -382,6 +387,9 @@ func r1p_recv(outPeer *C.uint64_t, outFlags *C.uint32_t, buf *C.uint8_t, capacit
 	}
 	queue[0] = packet{}
 	queue = queue[1:]
+	if len(queue) == 0 {
+		atomic.StoreUint32((*uint32)(&C.tailcat_queue_ready), 0)
+	}
 	if pkt.flags&flagClosed != 0 {
 		delete(peers, pkt.peer)
 	}

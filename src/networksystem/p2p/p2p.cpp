@@ -87,7 +87,6 @@ static p2p::Settings P2P_ReadSettings()
 	settings.probeMs = std::clamp(s_pProbeMs->GetInt(), P2P_PROBE_MIN_MS, P2P_PROBE_MAX_MS);
 	settings.probeIntervalMs = std::clamp(s_pProbeIntervalMs->GetInt(), P2P_PROBE_INTERVAL_MIN_MS, P2P_PROBE_INTERVAL_MAX_MS);
 	settings.maxLoss = std::clamp(s_pMaxLoss->GetFloat(), 0.0f, 1.0f);
-	settings.failoverLoss = std::clamp(s_pFailoverLoss->GetFloat(), 0.0f, 1.0f);
 	settings.relayPenaltyMs = s_pRelayPenalty->GetInt();
 	settings.prefer = s_pPrefer->GetString();
 	settings.irohRelayUrl = s_pIrohRelay->GetString();
@@ -145,7 +144,6 @@ void RefreshSettingsNumeric()
 	s_Settings.probeMs = std::clamp(s_pProbeMs->GetInt(), P2P_PROBE_MIN_MS, P2P_PROBE_MAX_MS);
 	s_Settings.probeIntervalMs = std::clamp(s_pProbeIntervalMs->GetInt(), P2P_PROBE_INTERVAL_MIN_MS, P2P_PROBE_INTERVAL_MAX_MS);
 	s_Settings.maxLoss = std::clamp(s_pMaxLoss->GetFloat(), 0.0f, 1.0f);
-	s_Settings.failoverLoss = std::clamp(s_pFailoverLoss->GetFloat(), 0.0f, 1.0f);
 	s_Settings.relayPenaltyMs = s_pRelayPenalty->GetInt();
 	s_Settings.requireIdentity = s_pRequireIdentity->GetInt();
 	s_Settings.debug = s_pDebug->GetInt() != 0;
@@ -271,7 +269,7 @@ static void P2P_OnHostInit()
 
 static void P2P_OnHostFrame(const double flRealTime)
 {
-	p2p::ClientMonitorFrame(flRealTime);
+	p2p::ClientMonitorFrame(std::clamp(s_pFailoverLoss->GetFloat(), 0.0f, 1.0f));
 
 	if (flRealTime - s_flSettingsRefreshed < P2P_SETTINGS_REFRESH_INTERVAL)
 		return;
@@ -320,7 +318,7 @@ static void P2P_Init()
 	s_pMaxLoss = new ConVar("delta_p2p_max_loss", "0.25", FCVAR_ARCHIVE,
 		"Maximum packet loss fraction (0..1) for a probed route to be considered healthy");
 	s_pFailoverLoss = new ConVar("delta_p2p_failover_loss", "0.15", FCVAR_ARCHIVE,
-		"Rolling keepalive packet loss fraction (0..1) that triggers active P2P route failover");
+		"Keepalive loss threshold (0..1) for sustained failover; gameplay also requires at least 50% probe and 25% game packet loss for 8 seconds");
 	s_pRelayPenalty = new ConVar("delta_p2p_relay_penalty_ms", "20", FCVAR_ARCHIVE,
 		"Latency handicap applied to relayed routes (TURN, iroh/tailcat relays) when choosing");
 	s_pPrefer = new ConVar("delta_p2p_prefer", "", FCVAR_ARCHIVE,
