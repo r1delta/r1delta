@@ -50,39 +50,46 @@ void TestReasons()
 		&& CL_ReasonIsHeldAccount("Connection rejected: Player's account is ALREADY ON THE SERVER")
 		&& !CL_ReasonIsHeldAccount("Server is full") && !CL_ReasonIsHeldAccount(nullptr),
 		"accounthold: held account reason detection");
-	Check(CL_ReasonIsTimeout("#DISCONNECT_TIMEDOUT") && CL_ReasonIsTimeout("Connection to server timed out")
-		&& !CL_ReasonIsTimeout("Disconnect by user.") && !CL_ReasonIsTimeout(""),
-		"accounthold: timeout reason detection");
-	Check(CL_ReasonIsUserDisconnect("Disconnect by user.")
-		&& CL_ReasonIsUserDisconnect("Disconnect: DISCONNECT BY USER.\n")
-		&& !CL_ReasonIsUserDisconnect("Server is full")
-		&& !CL_ReasonIsUserDisconnect(nullptr),
-		"accounthold: user disconnect reason detection");
+	Check(CL_ReasonIsHeldAccount("#AccountAlreadyOnServer")
+		&& !CL_ReasonIsHeldAccount("#DISCONNECT_TIMEDOUT")
+		&& !CL_ReasonIsHeldAccount("Disconnect by user.")
+		&& !CL_ReasonIsHeldAccount("Kicked and banned"),
+		"accounthold: only a duplicate-account refusal triggers rotation");
 }
 
-void TestFirstJoinKeepsIdentity()
+void TestRepeatedRefusals()
 {
 	CAccountHoldEpisode episode;
-	Check(episode.OnHeldRefusal(kAccount, 10 * kSecond) == CAccountHoldEpisode::EVerdict::NoEarlierConnection,
-		"accounthold: refusal on first join does not recover");
-	Check(!episode.Active() && episode.Attempts() == 0,
-		"accounthold: nothing changed on first join");
-
-	// Timeout at SIGNONSTATE_CHALLENGE (1) leaves nothing held on the server.
-	episode.NoteTimeout(1, 20 * kSecond);
-	Check(episode.OnHeldRefusal(kAccount, 21 * kSecond) == CAccountHoldEpisode::EVerdict::NoEarlierConnection,
-		"accounthold: timeout at challenge stage is not our hold");
+	const TestTarget_t server(1);
+	const TestTarget_t other(2);
+	episode.BeginConnectAttempt(server.bytes, 0);
+	std::string current = kAccount;
+	for (int attempt = 1; attempt <= CAccountHoldEpisode::AUTO_RETRY_LIMIT + 2; ++attempt)
+	{
+		const auto verdict = episode.OnHeldRefusal(current.c_str(), kSecond);
+		Check(verdict == (attempt <= CAccountHoldEpisode::AUTO_RETRY_LIMIT
+				? CAccountHoldEpisode::EVerdict::Recover : CAccountHoldEpisode::EVerdict::RotateOnly),
+			"accounthold: only automatic retries stop at the limit");
+		Check(episode.OriginalId() == kAccount && episode.DerivedId() == std::to_string(-1234567890123456789LL - (attempt - 1)),
+			"accounthold: every refusal rotates, including first join and immediate repeats");
+		current = episode.DerivedId();
+		Check(!episode.BeginConnectAttempt(server.bytes, kSecond),
+			"accounthold: the new id is used on the next packet");
+	}
+	Check(episode.BeginConnectAttempt(other.bytes, 2 * kSecond)
+		&& episode.OnHeldRefusal(kAccount, 2 * kSecond) == CAccountHoldEpisode::EVerdict::Recover,
+		"accounthold: another server has its own retry budget");
 }
 
-void TestRecoveryAfterOwnTimeout()
+void TestDirectConnectionRecovery()
 {
 	CAccountHoldEpisode episode;
 	const TestTarget_t server(7);
 	const TestTarget_t other(9);
 
-	episode.NoteTimeout(8, 100 * kSecond);
+	episode.BeginConnectAttempt(server.bytes, 100 * kSecond);
 	Check(episode.OnHeldRefusal(kAccount, 105 * kSecond) == CAccountHoldEpisode::EVerdict::Recover,
-		"accounthold: own timeout then refusal recovers");
+		"accounthold: direct join refusal recovers without timeout history");
 	Check(episode.Active() && episode.DerivedId() == kDerived && episode.OriginalId() == kAccount,
 		"accounthold: derived and original ids preserved");
 
@@ -101,132 +108,27 @@ void TestRecoveryAfterOwnTimeout()
 		"accounthold: inactive episode does not restore again");
 
 	CAccountHoldEpisode second;
-	second.NoteTimeout(6, 0);
+	second.BeginConnectAttempt(server.bytes, 0);
 	Check(second.OnHeldRefusal(kAccount, kSecond) == CAccountHoldEpisode::EVerdict::Recover,
 		"accounthold: second episode recovers");
 	Check(!second.BeginConnectAttempt(server.bytes, 2 * kSecond),
 		"accounthold: second episode retry keeps derived id");
-	Check(second.BeginConnectAttempt(server.bytes, 2 * kSecond + CAccountHoldEpisode::ATTEMPT_GAP_MS + 1),
-		"accounthold: connect after resend cadence gap ends episode");
+	Check(second.BeginConnectAttempt(server.bytes, 2 * kSecond + CAccountHoldEpisode::HOLD_WINDOW_MS + 1),
+		"accounthold: direct connect after hold expiry restores original id");
 }
 
-void TestStalenessAndLimits()
+void TestPendingRetryScope()
 {
-	{
-		CAccountHoldEpisode episode;
-		episode.NoteTimeout(8, 0);
-		Check(CAccountHoldEpisode::OWN_TIMEOUT_WINDOW_MS == 180000,
-			"accounthold: hold window covers 3 minutes for server timeout + P2P reprobe");
-		Check(episode.OnHeldRefusal(kAccount, 150 * kSecond) == CAccountHoldEpisode::EVerdict::Recover,
-			"accounthold: refusal within 3-minute window recovers");
-	}
-	{
-		CAccountHoldEpisode episode;
-		episode.NoteTimeout(8, 0);
-		Check(episode.OnHeldRefusal(kAccount, CAccountHoldEpisode::OWN_TIMEOUT_WINDOW_MS + 1)
-			== CAccountHoldEpisode::EVerdict::NoEarlierConnection,
-			"accounthold: stale timeout no longer explains refusal");
-	}
-	{
-		CAccountHoldEpisode episode;
-		episode.NoteTimeout(8, 0);
-		uint64 nNow = kSecond;
-		Check(episode.OnHeldRefusal(kAccount, nNow) == CAccountHoldEpisode::EVerdict::Recover,
-			"accounthold: attempt 1");
-		Check(episode.OnHeldRefusal(kDerived, nNow + kSecond) == CAccountHoldEpisode::EVerdict::Exhausted,
-			"accounthold: cooldown blocks immediate repeat");
-		nNow += CAccountHoldEpisode::COOLDOWN_MS;
-		Check(episode.OnHeldRefusal(kDerived, nNow) == CAccountHoldEpisode::EVerdict::Recover
-			&& episode.DerivedId() == "-1234567890123456790",
-			"accounthold: attempt 2 steps further");
-		Check(episode.OriginalId() == kAccount,
-			"accounthold: original id stays first id across attempts");
-		nNow += CAccountHoldEpisode::COOLDOWN_MS;
-		Check(episode.OnHeldRefusal("-1234567890123456790", nNow) == CAccountHoldEpisode::EVerdict::Recover,
-			"accounthold: attempt 3");
-		nNow += CAccountHoldEpisode::COOLDOWN_MS;
-		Check(episode.OnHeldRefusal("-1234567890123456791", nNow) == CAccountHoldEpisode::EVerdict::Exhausted,
-			"accounthold: attempt limit enforced");
-	}
-	{
-		CAccountHoldEpisode episode;
-		episode.NoteTimeout(8, 0);
-		Check(episode.OnHeldRefusal("not-a-number", kSecond) == CAccountHoldEpisode::EVerdict::NotNumeric
-			&& !episode.Active(),
-			"accounthold: non-numeric id is never rewritten");
-	}
-}
-
-void TestChallengeTimeoutAfterConnectPacket()
-{
-	const TestTarget_t server(3);
-
-	// Timeout at SIGNONSTATE_CHALLENGE (1) after C2S_CONNECT went out rotates:
-	// server marks the slot CONNECTED on C2S_CONNECT even if S2C_CONNACCEPT is lost.
-	{
-		CAccountHoldEpisode episode;
-		Check(!episode.BeginConnectAttempt(server.bytes, 10 * kSecond) && episode.ConnectPacketSent(),
-			"accounthold: connect packet marks attempt in flight");
-		episode.NoteTimeout(CAccountHoldEpisode::SIGNON_CHALLENGE, 25 * kSecond);
-		Check(!episode.ConnectPacketSent(),
-			"accounthold: timeout clears in-flight connect packet flag");
-		Check(episode.OnHeldRefusal(kAccount, 26 * kSecond) == CAccountHoldEpisode::EVerdict::Recover
-			&& episode.DerivedId() == kDerived,
-			"accounthold: signon-1 timeout after connect packet rotates");
-	}
-
-	// Timeout at SIGNONSTATE_NONE (0) never rotates even after a connect packet.
-	{
-		CAccountHoldEpisode episode;
-		episode.BeginConnectAttempt(server.bytes, 10 * kSecond);
-		episode.NoteTimeout(0, 20 * kSecond);
-		Check(episode.OnHeldRefusal(kAccount, 21 * kSecond) == CAccountHoldEpisode::EVerdict::NoEarlierConnection,
-			"accounthold: signon-0 timeout does not rotate");
-	}
-
-	// Explicit server reject clears in-flight flag so immediate cleanup cannot arm rotation.
-	{
-		CAccountHoldEpisode episode;
-		episode.BeginConnectAttempt(server.bytes, 10 * kSecond);
-		episode.NoteConnectRejected();
-		Check(!episode.ConnectPacketSent(),
-			"accounthold: connect rejection clears in-flight connect packet flag");
-		episode.NoteTimeout(CAccountHoldEpisode::SIGNON_CHALLENGE, 12 * kSecond);
-		Check(episode.OnHeldRefusal(kAccount, 13 * kSecond) == CAccountHoldEpisode::EVerdict::NoEarlierConnection,
-			"accounthold: signon-1 timeout after connect rejection does not rotate");
-	}
-
-	// After a stale timeout, another signon-1 timeout with NO new connect packet does not re-arm.
-	{
-		CAccountHoldEpisode episode;
-		episode.BeginConnectAttempt(server.bytes, 10 * kSecond);
-		episode.NoteTimeout(CAccountHoldEpisode::SIGNON_CHALLENGE, 20 * kSecond);
-		const uint64 nAfterWindow = 20 * kSecond + CAccountHoldEpisode::OWN_TIMEOUT_WINDOW_MS + 10 * kSecond;
-		episode.NoteTimeout(CAccountHoldEpisode::SIGNON_CHALLENGE, nAfterWindow);
-		Check(episode.OnHeldRefusal(kAccount, nAfterWindow + kSecond) == CAccountHoldEpisode::EVerdict::NoEarlierConnection,
-			"accounthold: signon-1 timeout without a new connect packet does not re-arm");
-	}
-}
-
-void TestVoluntaryDisconnectRecovery()
-{
-	const TestTarget_t server(5);
-
 	CAccountHoldEpisode episode;
-	episode.BeginConnectAttempt(server.bytes, 10 * kSecond);
-	episode.NoteLostConnection(12 * kSecond);
-	Check(!episode.ConnectPacketSent(),
-		"accounthold: lost connection clears in-flight connect packet flag");
-	Check(episode.OnHeldRefusal(kAccount, 15 * kSecond) == CAccountHoldEpisode::EVerdict::Recover
-		&& episode.DerivedId() == kDerived,
-		"accounthold: voluntary disconnect after connect allows rotation");
-
-	// Voluntary disconnect window also expires after OWN_TIMEOUT_WINDOW_MS.
-	CAccountHoldEpisode stale;
-	stale.NoteLostConnection(0);
-	Check(stale.OnHeldRefusal(kAccount, CAccountHoldEpisode::OWN_TIMEOUT_WINDOW_MS + 1)
-		== CAccountHoldEpisode::EVerdict::NoEarlierConnection,
-		"accounthold: stale voluntary disconnect does not rotate");
+	const TestTarget_t server(1);
+	const TestTarget_t other(2);
+	episode.BeginConnectAttempt(server.bytes, kSecond);
+	Check(episode.OnHeldRefusal("not-a-number", kSecond) == CAccountHoldEpisode::EVerdict::NotNumeric
+		&& !episode.Active(), "accounthold: non-numeric id is not a valid account");
+	Check(episode.OnHeldRefusal(kAccount, 600 * kSecond) == CAccountHoldEpisode::EVerdict::Recover
+		&& episode.DerivedId() == kDerived, "accounthold: a late refusal still rotates");
+	Check(episode.BeginConnectAttempt(other.bytes, 601 * kSecond) && !episode.Active(),
+		"accounthold: manual connect to a different address does not inherit a pending rotation");
 }
 
 void TestLogicalServerIdentityAcrossP2PRoutes()
@@ -241,7 +143,6 @@ void TestLogicalServerIdentityAcrossP2PRoutes()
 		CAccountHoldEpisode episode;
 		episode.SetServerIdentity("203.0.113.10:37015");
 		episode.BeginConnectAttempt(routeTurn.bytes, 10 * kSecond);
-		episode.NoteTimeout(CAccountHoldEpisode::SIGNON_CHALLENGE, 20 * kSecond);
 		Check(episode.OnHeldRefusal(kAccount, 22 * kSecond) == CAccountHoldEpisode::EVerdict::Recover
 			&& episode.RetryPending(),
 			"accounthold: P2P server refusal arms pending retry");
@@ -268,7 +169,6 @@ void TestLogicalServerIdentityAcrossP2PRoutes()
 	{
 		CAccountHoldEpisode episode;
 		episode.SetServerIdentity("server-a");
-		episode.NoteLostConnection(10 * kSecond);
 		Check(episode.OnHeldRefusal(kAccount, 12 * kSecond) == CAccountHoldEpisode::EVerdict::Recover,
 			"accounthold: armed episode on server-a");
 		episode.SetServerIdentity("server-b");
@@ -281,7 +181,6 @@ void TestLogicalServerIdentityAcrossP2PRoutes()
 	{
 		CAccountHoldEpisode episode;
 		episode.SetServerIdentity("server-a");
-		episode.NoteTimeout(8, 10 * kSecond);
 		Check(episode.OnHeldRefusal(kAccount, 12 * kSecond) == CAccountHoldEpisode::EVerdict::Recover,
 			"accounthold: armed episode before direct connect switch");
 		Check(!episode.BeginConnectAttempt(routeTurn.bytes, 13 * kSecond),
@@ -292,17 +191,15 @@ void TestLogicalServerIdentityAcrossP2PRoutes()
 			"accounthold: cleared server identity with different target restores original id");
 	}
 
-	// Same server key restores original id once the hold window expires (even after a later disconnect).
+	// A completed match must not leave a derived ID on the next session.
 	{
 		CAccountHoldEpisode episode;
 		episode.SetServerIdentity("server-a");
-		episode.NoteTimeout(8, 10 * kSecond);
 		Check(episode.OnHeldRefusal(kAccount, 12 * kSecond) == CAccountHoldEpisode::EVerdict::Recover,
-			"accounthold: episode starts at t=10s hold");
+			"accounthold: episode starts at the refusal");
 		Check(!episode.BeginConnectAttempt(routeTurn.bytes, 13 * kSecond),
 			"accounthold: retry connects with derived id");
-		const uint64 nAfterMatch = 10 * kSecond + CAccountHoldEpisode::OWN_TIMEOUT_WINDOW_MS + 60 * kSecond;
-		episode.NoteLostConnection(nAfterMatch);
+		const uint64 nAfterMatch = 12 * kSecond + CAccountHoldEpisode::HOLD_WINDOW_MS + 60 * kSecond;
 		Check(episode.BeginConnectAttempt(routeIroh.bytes, nAfterMatch + 2 * kSecond)
 			&& !episode.Active() && episode.OriginalId() == kAccount,
 			"accounthold: reconnect to same server after hold window expires restores original id");
@@ -314,10 +211,8 @@ void AccountHold_RunTests()
 {
 	TestDerivation();
 	TestReasons();
-	TestFirstJoinKeepsIdentity();
-	TestRecoveryAfterOwnTimeout();
-	TestStalenessAndLimits();
-	TestChallengeTimeoutAfterConnectPacket();
-	TestVoluntaryDisconnectRecovery();
+	TestRepeatedRefusals();
+	TestDirectConnectionRecovery();
+	TestPendingRetryScope();
 	TestLogicalServerIdentityAcrossP2PRoutes();
 }

@@ -13,6 +13,7 @@ add_sources( SOURCE_GROUP "Private"
 add_sources( SOURCE_GROUP "Tested"
     "${ENGINE_SOURCE_DIR}/tier0/crash_report_memory_capture.cpp"
     "${ENGINE_SOURCE_DIR}/tier0/crash_report_minidump.cpp"
+    "${ENGINE_SOURCE_DIR}/tier0/crashhandler_heap.cpp"
 )
 
 end_sources( "${R1D_BINARY_DIR}/tests/" )

@@ -198,7 +198,6 @@ extern bool cl_takesnapshot;
 extern ConVar cl_language;
 
 
-bool CL_IsPlatformUserIdProcessUnique();
 void CL_SetPlatformUserId(uint64 nId);
 void CL_PlatformUserId_Init();
 void CL_IsAdult_Init();

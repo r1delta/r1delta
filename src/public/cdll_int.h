@@ -97,9 +97,17 @@ typedef struct player_info_s
 	uint64			m_nVersion;
 	// scoreboard information
 	char			szName[MAX_PLAYER_NAME_LENGTH];
-	char			m_Unknown[0x228];
+	char			m_NamePadding[0x100 - MAX_PLAYER_NAME_LENGTH];
+	int				userID;
+	char			m_Unknown010C[0x128];
+	bool			fakeplayer;
+	bool			isreplay;
+	char			m_Unknown0236[0x1A];
 } player_info_t;
 static_assert(offsetof(player_info_t, szName) == 0x08);
+static_assert(offsetof(player_info_t, userID) == 0x108);
+static_assert(offsetof(player_info_t, fakeplayer) == 0x234);
+static_assert(offsetof(player_info_t, isreplay) == 0x235);
 static_assert(sizeof(player_info_t) == 0x250);
 
 

@@ -60,6 +60,8 @@ struct ServerState
 	std::string status[4];      // eos, iroh, tailcat, rendezvous (for delta_p2p_status)
 
 	std::string publicIp; // as seen by the master server
+	bool reachDirect = false; // master validated plain UDP to publicIp:port
+	bool reachPunch = false;  // master validated the rendezvous NAT mapping
 	Ipv4Endpoint rendezvous;
 	Id16 token{};
 	bool haveToken = false;
@@ -371,6 +373,19 @@ void ServerHandleHeartbeatResponse(const std::string& body)
 		st.lastHeartbeat = Clock::now();
 		if (r.contains("public_ip") && r["public_ip"].is_string())
 			st.publicIp = r["public_ip"].get<std::string>();
+		else
+			st.publicIp.clear();
+		if (r.contains("reach") && r["reach"].is_object())
+		{
+			const json& reach = r["reach"];
+			st.reachDirect = reach.value("direct", false);
+			st.reachPunch = reach.value("punch", false);
+		}
+		else
+		{
+			st.reachDirect = false;
+			st.reachPunch = false;
+		}
 
 		// Every name a client may have been given for this server; identity
 		// tokens must name one of them.
@@ -445,6 +460,19 @@ void ServerHandleHeartbeatResponse(const std::string& body)
 			Turn().Permit(rendezvousIp);
 		}
 	}
+}
+
+std::string ServerPublicAddress()
+{
+	auto& st = State();
+	std::lock_guard lock(st.mutex);
+	if (st.observedMapping.port != 0 && IsPublicIpv4(st.observedMapping.ip))
+		return st.observedMapping.ToString();
+	if (st.publicIp.empty() || st.port == 0 || !(st.reachDirect || st.reachPunch))
+		return {};
+	if (!Ipv4Endpoint::Parse(st.publicIp + ":1"))
+		return {};
+	return st.publicIp + ":" + std::to_string(st.port);
 }
 
 void ServerOnRegisterAck(const RegisterAck& ack, const Ipv4Endpoint& from)

@@ -1340,7 +1340,7 @@ void ConnectOverlay(Backend backend, const std::string& address, uint16 port)
 {
 	Settings settings = GetSettings();
 	if (port == 0)
-		port = 37015;
+		port = kDefaultServerPort;
 	PluginBackend& plugin = backend == Backend::Iroh ? IrohPlugin() : TailcatPlugin();
 	if (!plugin.IsAvailable())
 	{

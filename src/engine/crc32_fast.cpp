@@ -10,6 +10,7 @@
 //=============================================================================//
 #include "core/stdafx.h"
 #include "tier0/hooks.h"
+#include "tier1/checksum_crc.h"
 
 #include <array>
 #include <cstring>
@@ -85,6 +86,21 @@ namespace Crc32FastDetail
 
 		return crc;
 	}
+}
+
+void CRC32_Init(CRC32_t* const crc)
+{
+	*crc = ~CRC32_t{0};
+}
+
+void CRC32_ProcessBuffer(CRC32_t* const crc, const void* const data, const int length)
+{
+	*crc = Crc32FastDetail::Update(*crc, static_cast<const uint8*>(data), length);
+}
+
+void CRC32_Final(CRC32_t* const crc)
+{
+	*crc = ~*crc;
 }
 
 DECLARE_HOOK(Engine_Crc32_ProcessBuffer,

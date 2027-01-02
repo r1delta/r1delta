@@ -10,6 +10,7 @@
 // component that lives outside tier0.
 //===========================================================================//
 #include "tier0/crash_report_minidump.h"
+#include "tier0/crashhandler_heap.h"
 
 #include <Windows.h>
 #include <DbgHelp.h>
@@ -19,7 +20,9 @@
 #include <cctype>
 #include "tier0/platform.h"
 #include <cstring>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <string>
 #include <string_view>
@@ -784,6 +787,144 @@ void TestUnavailableSectionAndCleanup()
 		"failure does not replace caller capture data");
 }
 
+bool ReadFileBytes(const std::string& path, std::string& text)
+{
+	std::ifstream file(path, std::ios::binary);
+	if (!file.is_open())
+		return false;
+	text.assign(
+		std::istreambuf_iterator<char>(file),
+		std::istreambuf_iterator<char>());
+	return true;
+}
+
+struct HeapSafeCaptureResult
+{
+	std::string logPath;
+	std::string dumpPath;
+	bool ok = false;
+};
+
+HeapSafeCaptureResult* g_heapSafeCapture = nullptr;
+
+LONG CaptureHeapSafeReport(EXCEPTION_POINTERS* exceptionPointers)
+{
+	g_heapSafeCapture->ok = CrashHandler_WriteHeapSafeReport(
+		exceptionPointers,
+		g_heapSafeCapture->logPath.c_str(),
+		g_heapSafeCapture->dumpPath.c_str(),
+		"test",
+		true,
+		0);
+	return EXCEPTION_EXECUTE_HANDLER;
+}
+
+void RunHeapSafeReportCapture(HeapSafeCaptureResult& result)
+{
+	g_heapSafeCapture = &result;
+	__try
+	{
+		RaiseException(0xC0000374, EXCEPTION_NONCONTINUABLE, 0, nullptr);
+	}
+	__except (CaptureHeapSafeReport(GetExceptionInformation()))
+	{
+	}
+	g_heapSafeCapture = nullptr;
+}
+
+void TestHeapSafeReportRoundTrip()
+{
+	char temporaryDirectory[MAX_PATH];
+	const DWORD length = GetTempPathA(
+		static_cast<DWORD>(sizeof(temporaryDirectory)),
+		temporaryDirectory);
+	Check(length != 0 && length < sizeof(temporaryDirectory),
+		"heap-safe test temporary directory is available");
+	if (length == 0 || length >= sizeof(temporaryDirectory))
+		return;
+
+	char basePath[MAX_PATH];
+	_snprintf_s(
+		basePath,
+		sizeof(basePath),
+		_TRUNCATE,
+		"%sr1delta_heap_safe_report_test_%lu_%llu",
+		temporaryDirectory,
+		GetCurrentProcessId(),
+		static_cast<unsigned long long>(GetTickCount64()));
+
+	HeapSafeCaptureResult result;
+	result.logPath = std::string(basePath) + ".log";
+	result.dumpPath = std::string(basePath) + ".dmp";
+	DeleteFileA(result.logPath.c_str());
+	DeleteFileA(result.dumpPath.c_str());
+
+	RunHeapSafeReportCapture(result);
+	Check(result.ok, "heap-safe report writes successfully");
+
+	std::string report;
+	Check(ReadFileBytes(result.logPath, report), "heap-safe report file is readable");
+	Check(report.find("=== Crash Report ===") != std::string::npos,
+		"heap-safe report has the crash report header");
+	Check(report.find("Exception Code: 0xC0000374") != std::string::npos,
+		"heap-safe report records the heap corruption exception");
+	Check(report.find("=== Register Values ===") != std::string::npos,
+		"heap-safe report includes register values");
+	Check(report.find("=== Stack Memory Dump ===") != std::string::npos,
+		"heap-safe report includes stack memory");
+	Check(report.find("=== Call Stack ===") != std::string::npos,
+		"heap-safe report includes the call stack");
+	Check(report.find("Frame 00:") != std::string::npos,
+		"heap-safe call stack has at least one frame");
+	Check(report.find(std::string("\n") + kSectionHeader) != std::string::npos,
+		"heap-safe report embeds the minidump section");
+	Check(report.find("\nStatus: available\n") != std::string::npos,
+		"heap-safe minidump section reports available status");
+	Check(EndsWith(report, kEndMarker),
+		"heap-safe minidump END marker is at EOF");
+
+	uint64 rawSize = 0;
+	uint64 compressedSize = 0;
+	uint64 encodedSize = 0;
+	Check(ParseSize(report, "Raw-Size", rawSize), "heap-safe raw size parses");
+	Check(ParseSize(report, "Compressed-Size", compressedSize),
+		"heap-safe compressed size parses");
+	Check(ParseSize(report, "Encoded-Size", encodedSize),
+		"heap-safe encoded size parses");
+
+	std::string payload;
+	Check(ExtractPayload(report, payload), "heap-safe embedded payload parses");
+	Check(encodedSize == payload.size(), "heap-safe encoded size matches payload");
+
+	std::vector<uint8> compressed;
+	Check(DecodeAscii85(payload, compressed), "heap-safe ASCII85 decodes");
+	Check(compressedSize == compressed.size(),
+		"heap-safe compressed size matches frame");
+
+	std::vector<uint8> decoded(static_cast<size_t>(rawSize));
+	const size_t decompressedSize = ZSTD_decompress(
+		decoded.data(),
+		decoded.size(),
+		compressed.data(),
+		compressed.size());
+	Check(!ZSTD_isError(decompressedSize),
+		"heap-safe Zstandard frame decompresses");
+	Check(decompressedSize == decoded.size(),
+		"heap-safe decompressed size matches metadata");
+	Check(decoded.size() >= 4 && memcmp(decoded.data(), "MDMP", 4) == 0,
+		"heap-safe minidump has the MDMP signature");
+
+	std::string dumpBytes;
+	Check(ReadFileBytes(result.dumpPath, dumpBytes),
+		"heap-safe minidump file is readable");
+	Check(dumpBytes.size() == decoded.size()
+		&& memcmp(dumpBytes.data(), decoded.data(), decoded.size()) == 0,
+		"heap-safe embedded minidump matches the written dump file");
+
+	DeleteFileA(result.logPath.c_str());
+	DeleteFileA(result.dumpPath.c_str());
+}
+
 } // namespace
 
 int main()
@@ -794,6 +935,7 @@ int main()
 	TestRegisterMemoryPreviews();
 	TestCurrentProcessMinidumpRoundTrip();
 	TestUnavailableSectionAndCleanup();
+	TestHeapSafeReportRoundTrip();
 
 	if (g_failures != 0)
 	{

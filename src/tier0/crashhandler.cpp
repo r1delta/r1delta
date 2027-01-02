@@ -4,13 +4,22 @@
 //          terminates the process.
 //
 // -----------------------------------------------------------------------------
-// The handler is the process' top-level exception filter and nothing else. It
-// is deliberately not a first-chance vectored handler: those run before
-// frame-based SEH, and this handler reports and terminates, so a vectored
-// registration would kill the process before any __try/__except guard could
-// recover a fault it expects.
+// The handler is the process' top-level exception filter. It is deliberately
+// not a general first-chance vectored handler: those run before frame-based
+// SEH, and this handler reports and terminates, so a vectored registration
+// would kill the process before any __try/__except guard could recover a fault
+// it expects.
+//
+// The one exception is STATUS_HEAP_CORRUPTION. ntdll raises it through
+// RtlReportCriticalFailure -> RtlReportFatalFailure -> RtlRaiseException inside
+// an SEH frame whose handler calls RtlReportException and NtTerminateProcess.
+// That frame runs before the top-level filter, so the process dies without a
+// report. A narrow vectored handler catches only that code, writes a heap-safe
+// report (the CRT heap may be the corrupt heap) and then tries the regular
+// report before terminating.
 //===========================================================================//
 #include "tier0/crashhandler.h"
+#include "tier0/crashhandler_heap.h"
 #include "tier0/crash_report_context.h"
 #include "tier0/crash_report_minidump.h"
 #include "tier0/crashhandler_report.h"
@@ -192,22 +201,11 @@ static bool CrashHandler_IsFatalException(const DWORD nExceptionCode)
 }
 
 //-----------------------------------------------------------------------------
-// Purpose: writes '<exe dir>\crashes\r1delta_crash_<unix time>_<pid>.log' for
-//          an exception
-// Input  : *pExceptionInfo - the exception to report
-//          nLastError - GetLastError() of the faulting thread at handler entry
-//          *pszFilePath - receives the path of the report, MAX_PATH chars
-// Output : true when the report file was written
+// Purpose: builds the report and minidump paths of this crash:
+//          '<exe dir>\crashes\r1delta_crash_<unix time>_<pid>.log/.dmp'
 //-----------------------------------------------------------------------------
-bool CrashHandler_WriteReport(EXCEPTION_POINTERS* const pExceptionInfo, const DWORD nLastError, char* const pszFilePath)
+static void CrashHandler_GetReportPaths(char* const pszLogPath, char* const pszDumpPath)
 {
-	CrashReportInput_t input;
-	input.m_pExceptionInfo = pExceptionInfo;
-	input.m_nLastError = nLastError;
-	input.m_bDedicated = s_bDedicated;
-	input.m_nCurrentTime = time(nullptr);
-	input.m_nProcessId = GetCurrentProcessId();
-
 	char szExeDir[MAX_PATH];
 	CrashHandler_GetExeDir(szExeDir, MAX_PATH);
 
@@ -216,8 +214,30 @@ bool CrashHandler_WriteReport(EXCEPTION_POINTERS* const pExceptionInfo, const DW
 	sprintf_s(szCrashesDir, "%scrashes", szExeDir);
 	CreateDirectoryA(szCrashesDir, NULL);
 
-	sprintf_s(pszFilePath, MAX_PATH, "%s\\r1delta_crash_%lld_%lu.log", szCrashesDir,
-		static_cast<long long>(input.m_nCurrentTime), input.m_nProcessId);
+	const long long nCurrentTime = static_cast<long long>(time(nullptr));
+	const DWORD nProcessId = GetCurrentProcessId();
+
+	if (pszLogPath)
+		sprintf_s(pszLogPath, MAX_PATH, "%s\\r1delta_crash_%lld_%lu.log", szCrashesDir, nCurrentTime, nProcessId);
+	if (pszDumpPath)
+		sprintf_s(pszDumpPath, MAX_PATH, "%s\\r1delta_crash_%lld_%lu.dmp", szCrashesDir, nCurrentTime, nProcessId);
+}
+
+//-----------------------------------------------------------------------------
+// Purpose: writes the regular report and minidump section to a path
+// Input  : *pExceptionInfo - the exception to report
+//          nLastError - GetLastError() of the faulting thread at handler entry
+//          *pszFilePath - the report path
+// Output : true when the report file was written
+//-----------------------------------------------------------------------------
+static bool CrashHandler_WriteReportToPath(EXCEPTION_POINTERS* const pExceptionInfo, const DWORD nLastError, const char* const pszFilePath)
+{
+	CrashReportInput_t input;
+	input.m_pExceptionInfo = pExceptionInfo;
+	input.m_nLastError = nLastError;
+	input.m_bDedicated = s_bDedicated;
+	input.m_nCurrentTime = time(nullptr);
+	input.m_nProcessId = GetCurrentProcessId();
 
 	std::string svMinidumpSection;
 	CrashHandler_TraceStage("minidump build start");
@@ -266,6 +286,20 @@ bool CrashHandler_WriteReport(EXCEPTION_POINTERS* const pExceptionInfo, const DW
 }
 
 //-----------------------------------------------------------------------------
+// Purpose: writes '<exe dir>\crashes\r1delta_crash_<unix time>_<pid>.log' for
+//          an exception
+// Input  : *pExceptionInfo - the exception to report
+//          nLastError - GetLastError() of the faulting thread at handler entry
+//          *pszFilePath - receives the path of the report, MAX_PATH chars
+// Output : true when the report file was written
+//-----------------------------------------------------------------------------
+bool CrashHandler_WriteReport(EXCEPTION_POINTERS* const pExceptionInfo, const DWORD nLastError, char* const pszFilePath)
+{
+	CrashHandler_GetReportPaths(pszFilePath, nullptr);
+	return CrashHandler_WriteReportToPath(pExceptionInfo, nLastError, pszFilePath);
+}
+
+//-----------------------------------------------------------------------------
 // Purpose: best-effort peer notification from the exception filter. The
 //          notifier only signals a pre-created thread and waits a bounded
 //          time; any fault in it must not keep the report from being written.
@@ -282,6 +316,97 @@ static void CrashHandler_NotifyPeers(EXCEPTION_POINTERS* const pExceptionInfo)
 	}
 }
 
+// Shared by the top-level filter and the heap-corruption vectored handler: a
+// second entry (a fault inside the handler itself) must not recurse.
+static std::atomic<bool> s_bHandling{ false };
+
+//-----------------------------------------------------------------------------
+// Purpose: narrow first-chance handler for STATUS_HEAP_CORRUPTION.
+//
+// ntdll's RtlReportFatalFailure catches its own exception in an SEH frame that
+// calls RtlReportException and NtTerminateProcess before the top-level filter
+// runs. Vectored handlers run earlier, in RtlDispatchException, so this is the
+// only place the crash can be reported. Everything except heap corruption is
+// passed through untouched, preserving __try/__except recovery for the codes
+// the top-level filter deliberately does not intercept.
+//-----------------------------------------------------------------------------
+static LONG CALLBACK CrashHandler_HeapCorruptionHandler(EXCEPTION_POINTERS* pExceptionInfo)
+{
+	if (!pExceptionInfo || !pExceptionInfo->ExceptionRecord
+		|| pExceptionInfo->ExceptionRecord->ExceptionCode != EXCEPTION_HEAP_CORRUPTION)
+	{
+		return EXCEPTION_CONTINUE_SEARCH;
+	}
+
+	const DWORD nLastError = GetLastError(); // Captured as early as possible.
+
+	if (s_bHandling.exchange(true, std::memory_order_acq_rel))
+		return EXCEPTION_CONTINUE_SEARCH;
+
+	if (IsDebuggerPresent())
+	{
+		s_bHandling.store(false, std::memory_order_release);
+		return EXCEPTION_CONTINUE_SEARCH;
+	}
+
+	SetCrashHandlerActive();
+	RunCrashReportPreCaptureCallbacks();
+	CrashHandler_TraceStage("heap corruption handler entry");
+
+	CrashHandler_NotifyPeers(pExceptionInfo);
+
+	if (!s_bDedicated)
+		CrashHandler_PlaySound(CRASH_SOUND_BEFORE_REPORT);
+
+	char szLogPath[MAX_PATH];
+	char szDumpPath[MAX_PATH];
+	CrashHandler_GetReportPaths(szLogPath, szDumpPath);
+
+	// The CRT heap may be the corrupt heap, so the guaranteed report and
+	// minidump use no heap allocation.
+	CrashHandler_TraceStage("heap-safe report start");
+	bool bReported = CrashHandler_WriteHeapSafeReport(pExceptionInfo, szLogPath, szDumpPath,
+		R1D_DISPLAY_VERSION, s_bDedicated, nLastError);
+	CrashHandler_TraceStage("heap-safe report done");
+
+	// A corrupt heap in another module's CRT (the usual case) leaves this
+	// process' heap usable. Try the regular report into a temporary path so a
+	// fault cannot truncate the heap-safe report, and keep it only on success.
+	char szFullPath[MAX_PATH];
+	sprintf_s(szFullPath, "%s.full.tmp", szLogPath);
+	if (CrashHandler_WriteReportToPath(pExceptionInfo, nLastError, szFullPath))
+	{
+		if (MoveFileExA(szFullPath, szLogPath, MOVEFILE_REPLACE_EXISTING))
+		{
+			DeleteFileA(szDumpPath);
+			bReported = true;
+			CrashHandler_TraceStage("regular report done");
+		}
+		else
+		{
+			DeleteFileA(szFullPath);
+		}
+	}
+	else
+	{
+		DeleteFileA(szFullPath);
+	}
+
+	if (bReported && !s_bDedicated)
+	{
+		if (CrashHandler_ShowReport(szLogPath))
+			Sleep(CRASH_VIEWER_START_DELAY_MS);
+
+		CrashHandler_PlaySound(CRASH_SOUND_AFTER_REPORT);
+		Sleep(CRASH_SOUND_END_DELAY_MS);
+	}
+
+	Logger_Flush();
+	TerminateProcess(GetCurrentProcess(), CRASH_HANDLER_EXIT_CODE);
+	CrashHandler_TraceStage("heap corruption handler exit");
+	return EXCEPTION_CONTINUE_SEARCH;
+}
+
 //-----------------------------------------------------------------------------
 // Purpose: top-level exception filter
 //-----------------------------------------------------------------------------
@@ -296,8 +421,6 @@ LONG WINAPI CrashHandler_ExceptionFilter(EXCEPTION_POINTERS* pExceptionInfo)
 	// teardown has to stand down, or one crash turns into a storm of work that
 	// hangs the handler. A second entry (a fault inside the handler itself)
 	// returns immediately rather than recursing.
-	static std::atomic<bool> s_bHandling{ false };
-
 	if (s_bHandling.exchange(true, std::memory_order_acq_rel))
 		return EXCEPTION_EXECUTE_HANDLER;
 
@@ -350,6 +473,12 @@ void CrashHandler_Init(const bool bDedicated)
 	// The thread that loads the SDK is the process' primary thread; every
 	// other named thread registers itself on entry.
 	RegisterR1DeltaThread("MainThread");
+
+	// First-chance, ahead of the regular handler, for the one code ntdll's
+	// fatal-failure frame would otherwise swallow.
+	static PVOID s_hHeapCorruptionHandler = nullptr;
+	if (!s_hHeapCorruptionHandler)
+		s_hHeapCorruptionHandler = AddVectoredExceptionHandler(1, &CrashHandler_HeapCorruptionHandler);
 
 	SetUnhandledExceptionFilter(&CrashHandler_ExceptionFilter);
 }

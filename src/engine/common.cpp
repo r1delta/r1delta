@@ -10,7 +10,6 @@
 #include "engine/common.h"
 #include "engine/baseclientstate.h"
 #include "engine/baseserver.h"
-#include "engine/client/cl_main.h"
 #include "engine/client/cl_accounthold_logic.h"
 #include "engine/fastdl.h"
 #include "game/shared/dlc_ownership.h"
@@ -158,21 +157,10 @@ static void CL_AppendUnansweredConnectDiagnostic(const int nEventKind, const int
 }
 
 //-----------------------------------------------------------------------------
-// Purpose: rejoins as a derived id when our own recent timeout left the
-//          server holding our account id
+// Purpose: rotate the rejected ID even on a first join or a manual retry
 //-----------------------------------------------------------------------------
 static void CL_RecoverFromHeldAccount(const char* const pszReason)
 {
-	if (!CL_AccountHold_IsEnabled())
-		return;
-
-	if (CL_IsPlatformUserIdProcessUnique())
-	{
-		Msg(eDLL_T::CLIENT, "R1Delta: the server holds this account (%s), but -multiple/-allowmultiple gives every process its own id; nothing to recover.\n",
-			pszReason ? pszReason : "");
-		return;
-	}
-
 	ConVar* const pPlatformUserId = g_pCVar ? g_pCVar->FindVar("platform_user_id") : nullptr;
 	const char* const pszCurrent = pPlatformUserId ? pPlatformUserId->GetString() : nullptr;
 
@@ -181,50 +169,23 @@ static void CL_RecoverFromHeldAccount(const char* const pszReason)
 	{
 		std::lock_guard<std::mutex> lock(s_AccountHoldMutex);
 		eVerdict = s_AccountHold.OnHeldRefusal(pszCurrent, GetTickCount64());
-		if (eVerdict == CAccountHoldEpisode::EVerdict::Recover)
+		if (eVerdict != CAccountHoldEpisode::EVerdict::NotNumeric)
 			svDerived = s_AccountHold.DerivedId();
 	}
 
-	switch (eVerdict)
+	if (eVerdict == CAccountHoldEpisode::EVerdict::NotNumeric)
 	{
-	case CAccountHoldEpisode::EVerdict::Recover:
-		Msg(eDLL_T::CLIENT, "R1Delta: server still holds account \"%s\" after our previous connection dropped (%s); retrying as \"%s\".\n",
-			pszCurrent ? pszCurrent : "", pszReason ? pszReason : "", svDerived.c_str());
-		pPlatformUserId->SetValue(svDerived.c_str());
-		Cbuf_AddDeferredText(ECommandTarget_t::CBUF_FIRST_PLAYER, "retry\n");
-		break;
-
-	case CAccountHoldEpisode::EVerdict::NoEarlierConnection:
-		Msg(eDLL_T::CLIENT, "R1Delta: the server says account \"%s\" is already on it (%s), but no accepted connection of this game timed out recently, "
-			"so the account id is left unchanged. The account may be in use elsewhere, or the server has not released an earlier session yet.\n",
-			pszCurrent ? pszCurrent : "", pszReason ? pszReason : "");
-		break;
-
-	case CAccountHoldEpisode::EVerdict::Exhausted:
-		Msg(eDLL_T::CLIENT, "R1Delta: account id is still held by the server (%s); not retrying again yet.\n",
-			pszReason ? pszReason : "");
-		break;
-
-	case CAccountHoldEpisode::EVerdict::NotNumeric:
 		Warning(eDLL_T::CLIENT, "R1Delta: account hold recovery skipped: platform_user_id is \"%s\", not a numeric id.\n",
 			pszCurrent ? pszCurrent : "<null>");
-		break;
-	}
-}
-
-//-----------------------------------------------------------------------------
-// Purpose: called right before a connect packet is built; remembers the target
-//          and restores the original platform_user_id when an episode ends
-//-----------------------------------------------------------------------------
-void CL_AccountHold_NoteVoluntaryDisconnect()
-{
-	if (IsDedicated() || !g_pClientState)
 		return;
+	}
 
-	const int nSignonState = static_cast<int>(g_pClientState->GetSignonState());
-	std::lock_guard<std::mutex> lock(s_AccountHoldMutex);
-	if (nSignonState >= CAccountHoldEpisode::SIGNON_CONNECTED || s_AccountHold.ConnectPacketSent())
-		s_AccountHold.NoteLostConnection(GetTickCount64());
+	const bool bRetry = CL_AccountHold_IsEnabled() && eVerdict == CAccountHoldEpisode::EVerdict::Recover;
+	Msg(eDLL_T::CLIENT, "R1Delta: server holds account \"%s\" (%s); rotating to \"%s\"%s.\n",
+		pszCurrent, pszReason, svDerived.c_str(), bRetry ? " and retrying" : " for manual retry");
+	pPlatformUserId->SetValue(svDerived.c_str());
+	if (bRetry)
+		Cbuf_AddDeferredText(ECommandTarget_t::CBUF_FIRST_PLAYER, "retry\n");
 }
 
 void CL_AccountHold_SetServerIdentity(const char* const pszServerKey)
@@ -337,24 +298,11 @@ void COM_ExplainDisconnection(bool bPrint, const char* pszFormat, ...)
 		if (nSignonState >= 0 && nSignonState <= 1)
 			CL_AppendUnansweredConnectDiagnostic(bPrint, nSignonState);
 
-		if (CL_ReasonIsTimeout(szReason))
-		{
-			std::lock_guard<std::mutex> lock(s_AccountHoldMutex);
-			s_AccountHold.NoteTimeout(nSignonState, GetTickCount64());
-		}
-
-		if (!COM_IsConnRejectCaller(pRetAddr) && CL_ReasonIsUserDisconnect(szReason))
-			CL_AccountHold_NoteVoluntaryDisconnect();
-
 		if (CL_ReasonIsHeldAccount(szReason))
 			CL_RecoverFromHeldAccount(szReason);
 
 		if (COM_IsConnRejectCaller(pRetAddr))
 		{
-			{
-				std::lock_guard<std::mutex> lock(s_AccountHoldMutex);
-				s_AccountHold.NoteConnectRejected();
-			}
 			bool bDownloading = false;
 			std::string svExplanation;
 
@@ -392,7 +340,7 @@ static void CL_AccountStatus_f(const CCommand& /*args*/)
 		svServerKey = s_AccountHold.ServerKey();
 	}
 
-	Msg(eDLL_T::CLIENT, "R1Delta account hold: enabled=%d hook=1 attempts=%d lastAttemptMs=%llu derived=%d platform_user_id=%s original=%s server=%s\n",
+	Msg(eDLL_T::CLIENT, "R1Delta account hold: autoRetry=%d hook=1 attempts=%d lastAttemptMs=%llu derived=%d platform_user_id=%s original=%s server=%s\n",
 		CL_AccountHold_IsEnabled() ? 1 : 0,
 		nAttempts,
 		nLastAttemptMs,
@@ -408,7 +356,7 @@ void CL_AccountHold_Init(void)
 		return;
 
 	s_pAccountHoldFix = new ConVar("delta_account_hold_fix", "1", FCVAR_ARCHIVE,
-		"When the server refuses a join because it still holds our account id after a P2P timeout, rejoin with a derived id and retry (0 disables)");
+		"Automatically retry after rotating a duplicate account ID (0 leaves retry to the player)");
 	s_pAccountStatus = new ConCommand("delta_account_status", &CL_AccountStatus_f, "Account-hold recovery state", FCVAR_NONE);
 }
 

@@ -82,12 +82,14 @@ namespace R1Delta
 
             if (!string.IsNullOrWhiteSpace(startMenuProgramsDirectory))
             {
-                bool hadLegacyStartMenuShortcut = RemoveLegacyStartMenuShortcuts(startMenuProgramsDirectory);
+                // Velopack only manages shortcuts for the main launcher executable and runs no
+                // callback for Squirrel -> Velopack upgrades (--squirrel-updated is a fast-exit
+                // hook), so the documented Start Menu entry for the dedicated server must be
+                // (re)created on install and on every update; this also repairs missing or stale
+                // shortcuts left behind by older Squirrel installs.
+                RemoveLegacyStartMenuShortcuts(startMenuProgramsDirectory);
                 string startMenuLink = Path.Combine(startMenuProgramsDirectory, DedicatedServerShortcutFileName);
-                if (!updateOnly || hadLegacyStartMenuShortcut || File.Exists(startMenuLink))
-                {
-                    TryWriteShortcut(startMenuLink, targetExe, trimmedAppDir, DedicatedServerDescription);
-                }
+                TryWriteShortcut(startMenuLink, targetExe, trimmedAppDir, DedicatedServerDescription);
             }
 
             if (!string.IsNullOrWhiteSpace(desktopDirectory))

@@ -105,7 +105,6 @@ const char *COM_GetModDirectory(); // return the mod dir (rather than the comple
 void CL_AccountHold_Init(void);
 const char* CL_AccountHold_GetLastConnectTarget();
 void CL_AccountHold_OnConnectPacket(const netadr_s& target);
-void CL_AccountHold_NoteVoluntaryDisconnect();
 void CL_AccountHold_SetServerIdentity(const char* pszServerKey);
 
 // Native callers that pass externally supplied text as the format string.

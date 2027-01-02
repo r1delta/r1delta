@@ -45,7 +45,9 @@ namespace MimallocRedirectImpl
 	};
 
 	// TFO April 2017 CRT entry RVAs (docs/survey/load.md section 3, plus
-	// vstdlib.dll and tier0.dll from their IDA databases).
+	// vstdlib.dll, tier0.dll and AdminServer.dll from their IDA databases).
+	// AdminServer.dll must be here: vstdlib allocates ICvar iterators on the
+	// mimalloc heap and AdminServer deletes them through its static UCRT.
 	const ModuleEntry s_modules[] =
 	{
 		{ "engine.dll",            { 0x487868, 0x48509C, 0x4850FC, 0x496CC4, 0x48AA78, 0x492CDC, 0x492BEC } },
@@ -66,6 +68,7 @@ namespace MimallocRedirectImpl
 		{ "server.dll",            { 0x71E0BC, 0x71E99C, 0x71E9FC, 0x72B480, 0x721000, 0x724A6C, 0 } },
 		{ "vstdlib.dll",           { 0x026550, 0x0264F0, 0x0265C8, 0x02A308, 0x0264B0, 0x01E950, 0 } },
 		{ "tier0.dll",             { 0x02DB78, 0x02B424, 0x02B484, 0x036B08, 0x02DD68, 0x033894, 0 } },
+		{ "AdminServer.dll",       { 0x0D5058, 0x0D4FF8, 0x0D50D0, 0x0DC464, 0x0D4FB8, 0x0E3918, 0 } },
 	};
 
 	// First 8 bytes of each UCRT entry (docs/survey/load.md).
@@ -267,6 +270,7 @@ void MimallocRedirect_Init(const char* pszCmdLine)
 ON_DLL_LOAD("engine.dll", ZZMimallocEngine, MimallocRedirectImpl::HookModule);
 ON_DLL_LOAD("client.dll", ZZMimallocClient, MimallocRedirectImpl::HookModule);
 ON_DLL_LOAD("vgui2.dll", ZZMimallocVgui2, MimallocRedirectImpl::HookModule);
+ON_DLL_LOAD("AdminServer.dll", ZZMimallocAdminServer, MimallocRedirectImpl::HookModule);
 ON_DLL_LOAD("valve_avi.dll", ZZMimallocValveAvi, MimallocRedirectImpl::HookModule);
 ON_DLL_LOAD("vaudio_speex.dll", ZZMimallocVaudioSpeex, MimallocRedirectImpl::HookModule);
 ON_DLL_LOAD("inputsystem.dll", ZZMimallocInputsystem, MimallocRedirectImpl::HookModule);

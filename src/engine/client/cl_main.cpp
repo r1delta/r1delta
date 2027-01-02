@@ -413,7 +413,6 @@ static void CL_Connect_f(const CCommand& args)
 		{
 			Msg(eDLL_T::ENGINE, "connect: disconnecting from the current server first\n");
 			PData_Flush(false);
-			CL_AccountHold_NoteVoluntaryDisconnect();
 			Host_Disconnect(false, nullptr);
 		}
 	}
@@ -508,9 +507,6 @@ static bool CL_IsUsablePlatformUserId(const char* const pszValue)
 	if (!pszValue)
 		return false;
 
-	if (CL_IsDerivedAccountId(pszValue))
-		return true;
-
 	size_t nDigits = 0;
 
 	for (const char* p = pszValue; *p; p++, nDigits++)
@@ -522,7 +518,7 @@ static bool CL_IsUsablePlatformUserId(const char* const pszValue)
 	return nDigits >= PLATFORM_USER_ID_MIN_DIGITS;
 }
 
-bool CL_IsPlatformUserIdProcessUnique(void)
+static bool CL_IsPlatformUserIdProcessUnique(void)
 {
 	return CommandLine()->FindParm("-multiple") || CommandLine()->FindParm("-allowmultiple");
 }
@@ -535,7 +531,7 @@ static void CL_EnsurePlatformUserId()
 	const char* const pszCurrent = s_pPlatformUserId->GetString();
 	const bool bProcessUnique = CL_IsPlatformUserIdProcessUnique();
 
-	if (!bProcessUnique && CL_IsUsablePlatformUserId(pszCurrent))
+	if (CL_IsDerivedAccountId(pszCurrent) || (!bProcessUnique && CL_IsUsablePlatformUserId(pszCurrent)))
 		return;
 
 	static const uint64 s_nProcessUserId = CL_GenerateSyntheticPlatformUserId();
@@ -558,7 +554,7 @@ static void CL_PlatformUserId_Changed(IConVar* /*pVar*/, const char* /*pszOldVal
 
 void CL_SetPlatformUserId(const uint64 nId)
 {
-	if (!s_pPlatformUserId || CL_IsPlatformUserIdProcessUnique())
+	if (!s_pPlatformUserId || CL_IsPlatformUserIdProcessUnique() || CL_IsDerivedAccountId(s_pPlatformUserId->GetString()))
 		return;
 
 	char szValue[32];

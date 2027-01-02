@@ -6,6 +6,7 @@
 #include "core/stdafx.h"
 #include "engine/cmd.h"
 #include "tier1/convar.h"
+#include "game/client/cdll_client_int.h"
 #include "game/client/vscript_ui.h"
 #include "game/client/delta_version.h"
 #include "game/client/loadingprogress.h"
@@ -254,8 +255,41 @@ static void TrainingScript_RegisterUIFunctions(CSquirrelVM* const s)
 	DEFINE_UI_SCRIPTFUNC_NAMED(s, SetPlayerTrainingResumeChoice, "Set the local player's 'training_resumeChoice' convar setting.", "void", "int resumeChoice", ".i", 2);
 }
 
+// The UI VM cannot access client entities. Keep the connection ID alongside
+// the slot so a menu left open across a reconnect cannot target a new player.
+static SQInteger UIScript_GetVoteKickTargets(HSQUIRRELVM v)
+{
+	sq_newarray(v, 0);
+	IVEngineClient* const pEngineClient = *g_ppEngineClient;
+	if (!pEngineClient || !pEngineClient->IsConnected())
+		return 1;
+
+	const int local = pEngineClient->GetLocalClientPlayer();
+	const int maxClients = pEngineClient->GetMaxClients();
+	for (int index = 1; index <= maxClients; ++index)
+	{
+		player_info_t info;
+		if (index == local || !pEngineClient->GetPlayerInfo(index, &info) || info.fakeplayer || info.isreplay)
+			continue;
+		info.szName[MAX_PLAYER_NAME_LENGTH - 1] = '\0';
+		sq_newtable(v);
+		sq_pushstring_lit(v, "name");
+		sq_pushstring(v, info.szName, -1);
+		sq_newslot(v, -3, false);
+		sq_pushstring_lit(v, "index");
+		sq_pushinteger(v, index);
+		sq_newslot(v, -3, false);
+		sq_pushstring_lit(v, "userId");
+		sq_pushinteger(v, info.userID);
+		sq_newslot(v, -3, false);
+		sq_arrayappend(v, -2);
+	}
+	return 1;
+}
+
 static void ScriptUI_RegisterFunctions(CSquirrelVM* const s)
 {
+	DEFINE_UI_SCRIPTFUNC_NAMED(s, GetVoteKickTargets, "Other human players on the current server", "array", "()", ".", 1);
 	DEFINE_UI_SCRIPTFUNC_NAMED(s, GetR1DVersion, "Get R1Delta version", "string", "", ".", 1);
 	DEFINE_UI_SCRIPTFUNC_NAMED(s, GetR1DDisplayVersion, "Get the human-readable R1Delta release label", "string", "", ".", 1);
 	DEFINE_UI_SCRIPTFUNC_NAMED(s, GetMinimumR1DVersion, "Get r1d minimum server for filtering", "string", "", ".", 1);

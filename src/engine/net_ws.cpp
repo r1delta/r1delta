@@ -39,6 +39,8 @@ constexpr ptrdiff_t TIMEOUT_DEFAULT_SLOT_RVA = 0x6D6578;
 static CMemory g_pTimeoutDefaultSlot;
 // engine.dll's import address table slot of wsock32!recvfrom.
 static CMemory g_pRecvFromImport;
+// engine.dll's net_local_adr (engine.dll+0x2A731D8).
+static netadr_t* g_pNetLocalAdr;
 
 //=============================================================================//
 //
@@ -229,6 +231,115 @@ static int NET_ApplyClientPortOverride(const int nSetPort)
 }
 
 //-----------------------------------------------------------------------------
+// Purpose: resolves the local machine's IPv4 address for net_local_adr.
+//          TF1's botched IPv6 port resolves the default hostname to an
+//          IPv6 link-local address, which AdminServer and status cannot use.
+//-----------------------------------------------------------------------------
+// A UDP connect does not send a packet; it only asks the routing table which
+// local interface address would reach the internet.
+constexpr uint32 NET_ROUTE_PROBE_IPV4 = 0x08080808; // 8.8.8.8
+constexpr uint16 NET_ROUTE_PROBE_PORT = 53;
+
+static bool NET_GetRouteIPv4(netadr_t& out)
+{
+	const SOCKET hSocket = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+	if (hSocket == INVALID_SOCKET)
+		return false;
+
+	sockaddr_in destination{};
+	destination.sin_family = AF_INET;
+	destination.sin_port = htons(NET_ROUTE_PROBE_PORT);
+	destination.sin_addr.s_addr = htonl(NET_ROUTE_PROBE_IPV4);
+
+	bool bFound = false;
+	if (connect(hSocket, reinterpret_cast<const sockaddr*>(&destination), sizeof(destination)) == 0)
+	{
+		sockaddr_in local{};
+		int nLocalSize = sizeof(local);
+		if (getsockname(hSocket, reinterpret_cast<sockaddr*>(&local), &nLocalSize) == 0 && local.sin_family == AF_INET)
+		{
+			const uint32 nAddress = ntohl(local.sin_addr.s_addr);
+			if ((nAddress >> 24) != 127 && nAddress != 0)
+			{
+				out.SetIP((nAddress >> 24) & 0xFF, (nAddress >> 16) & 0xFF, (nAddress >> 8) & 0xFF, nAddress & 0xFF);
+				out.SetPort(0);
+				out.SetType(NA_IP);
+				bFound = true;
+			}
+		}
+	}
+	closesocket(hSocket);
+	return bFound;
+}
+
+static bool NET_ResolveLocalIPv4(netadr_t& out)
+{
+	const ConVar* const pIpName = g_pCVar ? g_pCVar->FindVar("ipname") : nullptr;
+	const char* const pszIpName = pIpName ? pIpName->GetString() : nullptr;
+	const bool bDefaultHost = !pszIpName || !*pszIpName || _stricmp(pszIpName, "localhost") == 0;
+	if (bDefaultHost && NET_GetRouteIPv4(out))
+		return true;
+
+	char szHost[256] = {};
+	if (!bDefaultHost)
+		snprintf(szHost, sizeof(szHost), "%s", pszIpName);
+	else if (gethostname(szHost, sizeof(szHost)) != 0)
+		return false;
+	szHost[sizeof(szHost) - 1] = '\0';
+
+	// ipname may carry a :port; gethostbyname takes the host alone.
+	char* const pszColon = strrchr(szHost, ':');
+	if (pszColon && strchr(szHost, ':') == pszColon)
+		*pszColon = '\0';
+
+	const hostent* const pHost = gethostbyname(szHost);
+	if (!pHost || pHost->h_addrtype != AF_INET)
+		return false;
+
+	const uint8* pszFallback = nullptr;
+	for (int i = 0; pHost->h_addr_list[i]; ++i)
+	{
+		const uint8* const pszIp = reinterpret_cast<const uint8*>(pHost->h_addr_list[i]);
+		if (pszIp[0] == 127 || (pszIp[0] == 169 && pszIp[1] == 254))
+		{
+			if (!pszFallback)
+				pszFallback = pszIp;
+			continue;
+		}
+		out.SetIP(pszIp[0], pszIp[1], pszIp[2], pszIp[3]);
+		out.SetPort(0);
+		out.SetType(NA_IP);
+		return true;
+	}
+	if (!pszFallback)
+		return false;
+	out.SetIP(pszFallback[0], pszFallback[1], pszFallback[2], pszFallback[3]);
+	out.SetPort(0);
+	out.SetType(NA_IP);
+	return true;
+}
+
+DECLARE_HOOK(NET_GetLocalAddress, "engine.dll + 0x202C40 : 4C 8B DC 55 48 81 EC C0 02 00 00 33 C0 33 ED", [](auto& hook) -> void
+{
+	hook.Original();
+	if (!g_pNetLocalAdr || g_pNetLocalAdr->GetType() != NA_IP || g_pNetLocalAdr->IsIPv4Mapped())
+		return;
+	netadr_t ipv4;
+	if (NET_ResolveLocalIPv4(ipv4))
+		*g_pNetLocalAdr = ipv4;
+});
+
+std::string NET_GetLocalIPv4String(void)
+{
+	if (!g_pNetLocalAdr || g_pNetLocalAdr->GetType() != NA_IP || !g_pNetLocalAdr->IsIPv4Mapped())
+		return {};
+	char szAddress[32];
+	snprintf(szAddress, sizeof(szAddress), "%u.%u.%u.%u",
+		g_pNetLocalAdr->ip[12], g_pNetLocalAdr->ip[13], g_pNetLocalAdr->ip[14], g_pNetLocalAdr->ip[15]);
+	return szAddress;
+}
+
+//-----------------------------------------------------------------------------
 // Purpose: opens the UDP socket of one module
 // Input  : nModule - NS_CLIENT, NS_SERVER, ...
 //          nSetPort - the module's port variable, 0 for 'nDefaultPort'
@@ -269,6 +380,7 @@ ON_DLL_LOAD("engine.dll", VNetListenBindings, [](CModule&)
 
 	g_pNetSockets = g_EngineDll.Offset(0x2A73EB8).RCast<CUtlVector<netsocket_t>*>();
 	g_pNetError = g_EngineDll.Offset(0x22FB5A4).RCast<int*>();
+	g_pNetLocalAdr = g_EngineDll.Offset(0x2A731D8).RCast<netadr_t*>();
 
 	g_pVEngineServerNetConfig = Module_CheckedRVA(g_EngineDll, 0x15C940, "48 8D 05 59 66 0A 00 48 89 02 C3");
 	g_pVEngineServerNetGetPacket = Module_CheckedRVA(g_EngineDll, 0x15C970, "48 8D 05 A9 3E 0A 00 48 89 02 C3");

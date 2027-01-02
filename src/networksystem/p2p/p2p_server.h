@@ -24,6 +24,10 @@ void ServerAddHeartbeatFields(nlohmann::json& heartbeat, uint16 port);
 // credentials).
 void ServerHandleHeartbeatResponse(const std::string& body);
 
+// The server's public "ip:port" when the master server validated it as
+// directly open or NAT-punchable; empty otherwise.
+std::string ServerPublicAddress();
+
 // Starts the services without touching a heartbeat (no-op when p2p is off).
 // The master server worker calls it while the server is hidden, where no
 // heartbeat is sent but p2p joins must still work. Idempotent.

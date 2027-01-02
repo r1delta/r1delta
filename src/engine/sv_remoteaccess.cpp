@@ -14,6 +14,8 @@
 #include "engine/server/sv_rcon.h"
 #include "engine/sv_filter.h"
 #include "engine/playlists.h"
+#include "engine/net_ws.h"
+#include "networksystem/p2p/p2p_server.h"
 #include <chrono>
 #include <map>
 
@@ -249,6 +251,26 @@ static void SV_RCon_PutValue(CUtlBuffer* const pValue, const int nValue)
 //-----------------------------------------------------------------------------
 bool CServerRemoteAccess::LookupStringValue(const char* pszVariable, CUtlBuffer* pValue)
 {
+	// AdminServer's IP Address field predates NAT and expects the address
+	// clients use. When the master server has validated the public mapping as
+	// open or punchable, show that instead of the local interface address.
+	if (!_stricmp(pszVariable, "ipaddress"))
+	{
+		std::string svAddress = p2p::ServerPublicAddress();
+		if (svAddress.empty())
+		{
+			const std::string svLocal = NET_GetLocalIPv4String();
+			const int nPort = NET_GetBoundServerPort();
+			if (!svLocal.empty() && nPort > 0)
+				svAddress = svLocal + ":" + std::to_string(nPort);
+		}
+		if (!svAddress.empty())
+		{
+			SV_RCon_PutValue(pValue, svAddress.c_str());
+			return true;
+		}
+	}
+
 	if (!_stricmp(pszVariable, "launchplaylist"))
 	{
 		const char* const pszPlaylist = SV_RCon_GetCurrentPlaylist();

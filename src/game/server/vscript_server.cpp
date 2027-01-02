@@ -14,6 +14,7 @@
 #include "game/server/recipientfilter.h"
 #include "game/server/vscript_server_util.h"
 #include "game/shared/ffa_targeting.h"
+#include "engine/server/sv_client.h"
 #include "inetchannelinfo.h"
 
 //-----------------------------------------------------------------------------
@@ -144,6 +145,28 @@ static SQInteger ServerScript_GetPlayerUserId(HSQUIRRELVM v)
 }
 
 //-----------------------------------------------------------------------------
+// Purpose: returns whether a player is the host of this listen server
+//-----------------------------------------------------------------------------
+static SQInteger ServerScript_IsListenServerHost(HSQUIRRELVM v)
+{
+	CBaseEntity* const pPlayer = Script_GetServerEntity(v, 2);
+
+	if (!pPlayer)
+		return sq_throwerror(v, "player is null");
+
+	if (IsDedicated())
+	{
+		sq_pushbool(v, false);
+		return 1;
+	}
+
+	IClient* const pHostClient = SV_GetHostClient();
+	const int nSlot = UTIL_GetPlayerSlot(pPlayer);
+	sq_pushbool(v, pHostClient && nSlot >= 0 && pHostClient->GetPlayerSlot() == nSlot);
+	return 1;
+}
+
+//-----------------------------------------------------------------------------
 // Purpose: returns whether this is a dedicated server
 //-----------------------------------------------------------------------------
 static SQInteger ServerScript_IsDedicated(HSQUIRRELVM v)
@@ -181,6 +204,7 @@ static void PlayerNetInfo_RegisterServerFunctions(CSquirrelVM* const s)
 {
 	DEFINE_SERVER_SCRIPTFUNC_NAMED(s, GetPlayerIP, "Returns the address of a player's connection", "string", "entity player", ".I", 2);
 	DEFINE_SERVER_SCRIPTFUNC_NAMED(s, GetPlayerUserId, "Returns the engine user id of a player", "int", "entity player", ".I", 2);
+	DEFINE_SERVER_SCRIPTFUNC_NAMED(s, IsListenServerHost, "Returns whether a player is the host of this listen server", "bool", "entity player", ".I", 2);
 	DEFINE_SERVER_SCRIPTFUNC_NAMED(s, IsDedicated, "Returns whether this is a dedicated server", "bool", "", "..ss", 0);
 	DEFINE_SERVER_SCRIPTFUNC_NAMED(s, GetEnabledAddonCount, "Returns the number of enabled addons of the server", "int", "", ".", 1);
 }

@@ -246,13 +246,16 @@ void* DedicatedGui_CompositeFactory(const char* const pszName, int* const pRetur
 // Start Dedicated Server launch dialog (shown when neither +map nor
 // +launchplaylist is supplied on the command line)
 //-----------------------------------------------------------------------------
+constexpr int DEDI_GUI_DEFAULT_PORT = 27015;
+constexpr int DEDI_GUI_LEGACY_DEFAULT_PORT = 37015;
+
 struct DedicatedStartConfig_t
 {
 	std::string m_svServerName = "R1Delta Dedicated Server";
 	std::string m_svPlaylist = "tdm";
 	std::string m_svMap = "(Playlist Default)";
 	int m_nMaxPlayers = 16;
-	int m_nPort = 37015;
+	int m_nPort = DEDI_GUI_DEFAULT_PORT;
 	std::string m_svRconPassword;
 	bool m_bHideServer = false;
 	std::vector<std::string> m_vPlaylists;
@@ -302,8 +305,9 @@ void Gui_LoadStartConfig(DedicatedStartConfig_t& cfg)
 		static_cast<int>(GetPrivateProfileIntA("Server", "MaxPlayers", cfg.m_nMaxPlayers, svIni.c_str())),
 		2, 64);
 
+	const int nStoredPort = static_cast<int>(GetPrivateProfileIntA("Server", "Port", cfg.m_nPort, svIni.c_str()));
 	cfg.m_nPort = std::clamp(
-		static_cast<int>(GetPrivateProfileIntA("Server", "Port", cfg.m_nPort, svIni.c_str())),
+		nStoredPort == DEDI_GUI_LEGACY_DEFAULT_PORT ? DEDI_GUI_DEFAULT_PORT : nStoredPort,
 		1, 65535);
 
 	if (GetPrivateProfileStringA("Server", "RconPassword", "", szBuf, sizeof(szBuf), svIni.c_str()) >= 0)
@@ -693,7 +697,7 @@ INT_PTR CALLBACK Gui_StartDialogProc(const HWND hDlg, const UINT uMsg, const WPA
 			pCfg->m_nMaxPlayers = std::clamp(nMaxP > 0 ? nMaxP : 16, 2, 64);
 
 			const int nPort = atoi(Gui_GetDlgItemUtf8(hDlg, IDC_DEDI_PORT).c_str());
-			pCfg->m_nPort = std::clamp(nPort > 0 ? nPort : 37015, 1, 65535);
+			pCfg->m_nPort = std::clamp(nPort > 0 ? nPort : DEDI_GUI_DEFAULT_PORT, 1, 65535);
 
 			pCfg->m_svRconPassword = Gui_GetDlgItemUtf8(hDlg, IDC_DEDI_RCON);
 

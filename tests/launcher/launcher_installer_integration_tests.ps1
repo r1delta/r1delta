@@ -423,6 +423,11 @@ try {
     Assert-True ((Test-Path -LiteralPath $deskLnk) -and (Test-Path -LiteralPath $menuLnk)) 'initial install creates Desktop and Start Menu shortcuts for R1Delta_DS.exe'
     Assert-True (([string]$readShortcut.Invoke($null, [object[]]@([string]$menuLnk))) -eq (Join-Path $scAppV1 'R1Delta_DS.exe')) 'dedicated server shortcut points to R1Delta_DS.exe'
 
+    # An update must recreate a missing Start Menu shortcut (Squirrel -> Velopack upgrades skip AfterInstall)
+    Remove-Item -LiteralPath $menuLnk -Force
+    $createShortcuts.Invoke($null, [object[]]@([string]$scAppV2, [string]$scDesktop, [string]$scPrograms, $true)) | Out-Null
+    Assert-True ((Test-Path -LiteralPath $menuLnk) -and (([string]$readShortcut.Invoke($null, [object[]]@([string]$menuLnk))) -eq (Join-Path $scAppV2 'R1Delta_DS.exe'))) 'update recreates a missing Start Menu dedicated server shortcut'
+
     # Simulate legacy Squirrel Start Menu subfolder shortcut migration on updateOnly=true
     Remove-Item -LiteralPath $menuLnk -Force
     $legacySub = Join-Path $scPrograms 'Interstellar Modding Corporation'

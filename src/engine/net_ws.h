@@ -263,6 +263,8 @@ extern ISteamSocketMgr *g_pSteamSocketMgr;
 #define NETSTRING( val ) NET_MAKESTRING( NET_STRINGIZE, val )
 
 int NET_GetBoundServerPort(void);
+// Dotted IPv4 of net_local_adr, or empty when it is not an IPv4-mapped address.
+std::string NET_GetLocalIPv4String(void);
 // Engine thread only; actual bound UDP port of NS_CLIENT/NS_SERVER, or zero.
 int NET_GetOpenSocketPort(int nModule);
 

@@ -20,8 +20,6 @@
 #include "engine/crash_notify.h"
 #include "game/shared/persistentdata.h"
 #include "engine/baseserver.h"
-#include "engine/baseclientstate.h"
-#include "engine/common.h"
 #include "game/shared/dlc_ownership.h"
 #include "engine/host_transition_trace.h"
 #include "security/command_policy.h"
@@ -333,8 +331,6 @@ void Host_Disconnect(const bool bShowMainMenu, const char* const pszReason)
 	// A null reason therefore left the server to time the client out.
 	const char* const pszActualReason = (pszReason && *pszReason) ? pszReason : "Disconnect by user.";
 	HostTransition_LogDisconnect(bShowMainMenu, pszActualReason);
-	if (!IsDedicated() && g_pClientState && g_pClientState->GetSignonState() >= SIGNONSTATE::SIGNONSTATE_CHALLENGE)
-		CL_AccountHold_NoteVoluntaryDisconnect();
 	v_Host_Disconnect(bShowMainMenu, pszActualReason);
 }
 

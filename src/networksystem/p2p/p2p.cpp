@@ -22,8 +22,6 @@
 
 #include <nlohmann/json.hpp>
 
-// Game port used when an overlay address comes without one.
-static constexpr uint16 P2P_DEFAULT_GAME_PORT = 37015;
 // delta_p2p_connect_timeout_ms, probe_ms, probe_interval_ms clamp ranges.
 static constexpr int P2P_CONNECT_TIMEOUT_MIN_MS = 300;
 static constexpr int P2P_CONNECT_TIMEOUT_MAX_MS = 15000;
@@ -212,7 +210,7 @@ static void P2P_ConnectIroh_f(const CCommand& args)
 		Msg(eDLL_T::ENGINE, "usage: delta_connect_iroh <iroh address> [game port]\n");
 		return;
 	}
-	p2p::ConnectOverlay(p2p::Backend::Iroh, args.Arg(1), P2P_ParsePort(args.ArgC() > 2 ? args.Arg(2) : nullptr, P2P_DEFAULT_GAME_PORT));
+	p2p::ConnectOverlay(p2p::Backend::Iroh, args.Arg(1), P2P_ParsePort(args.ArgC() > 2 ? args.Arg(2) : nullptr, p2p::kDefaultServerPort));
 }
 
 static void P2P_ConnectTailcat_f(const CCommand& args)
@@ -223,7 +221,7 @@ static void P2P_ConnectTailcat_f(const CCommand& args)
 		Msg(eDLL_T::ENGINE, "usage: delta_connect_tailcat <tailcat address> [game port]\n");
 		return;
 	}
-	p2p::ConnectOverlay(p2p::Backend::Tailcat, args.Arg(1), P2P_ParsePort(args.ArgC() > 2 ? args.Arg(2) : nullptr, P2P_DEFAULT_GAME_PORT));
+	p2p::ConnectOverlay(p2p::Backend::Tailcat, args.Arg(1), P2P_ParsePort(args.ArgC() > 2 ? args.Arg(2) : nullptr, p2p::kDefaultServerPort));
 }
 
 static void P2P_Status_f(const CCommand& /*args*/)
