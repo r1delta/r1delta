@@ -207,6 +207,24 @@ static void Sound_Probe_f(const CCommand& args)
 		ReadRange("end", nTotal - nWindow, nWindow);
 }
 
+static bool s_bPendingAddonSoundRebuild = false;
+
+//-----------------------------------------------------------------------------
+// Purpose: rebuilds sounds once the client is disconnected if the addon set
+//          changed while a server's sound alias indices were still in use
+//-----------------------------------------------------------------------------
+static void Sound_OnHostFrame(double)
+{
+	if (!s_bPendingAddonSoundRebuild)
+		return;
+	if (!g_pClientState || g_pClientState->GetSignonState() != SIGNONSTATE::SIGNONSTATE_NONE)
+		return;
+
+	s_bPendingAddonSoundRebuild = false;
+	Sound_Rebuild(false);
+	Msg(eDLL_T::AUDIO, "R1Delta audio: rebuilt sounds for the new addon set\n");
+}
+
 //-----------------------------------------------------------------------------
 // Purpose: the sound scripts and the generated records describe the addon
 //          set they were loaded with; rebuild them for the new one while no
@@ -221,7 +239,8 @@ static void Sound_OnAddonsChanged()
 
 	if (g_pClientState->GetSignonState() != SIGNONSTATE::SIGNONSTATE_NONE)
 	{
-		Warning(eDLL_T::AUDIO, "R1Delta audio: addon search paths changed while connected; sounds keep the previous addon set until sound_reboot runs after disconnecting\n");
+		s_bPendingAddonSoundRebuild = true;
+		Warning(eDLL_T::AUDIO, "R1Delta audio: addon search paths changed while connected; sounds keep the previous addon set until the client disconnects\n");
 		return;
 	}
 
@@ -242,5 +261,6 @@ static void SoundCommands_OnHostInit()
 void SoundCommands_Init()
 {
 	Host_AddInitCallback(&SoundCommands_OnHostInit);
+	Host_AddFrameCallback(&Sound_OnHostFrame);
 	FileSystem_AddAddonsChangedCallback(&Sound_OnAddonsChanged);
 }

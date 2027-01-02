@@ -11,6 +11,7 @@
 class ConCommandBase;
 
 void Cbuf_AddText(ECommandTarget_t eTarget, const char* pText);
+void Cbuf_AddDeferredText(ECommandTarget_t eTarget, const char* pText);
 void Cbuf_Execute(void);
 
 inline void(*v_Cbuf_AddText)(ECommandTarget_t, const char*);

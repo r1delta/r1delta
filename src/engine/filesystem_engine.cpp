@@ -138,10 +138,10 @@ static void FileSystem_ReloadAddonScripts()
 	if (IsDedicated())
 		return;
 
-	Cbuf_AddText(ECommandTarget_t::CBUF_FIRST_PLAYER, "uiscript_reset\n");
-	Cbuf_AddText(ECommandTarget_t::CBUF_FIRST_PLAYER, "reload_localization\n");
-	Cbuf_AddText(ECommandTarget_t::CBUF_FIRST_PLAYER, "loadPlaylists\n");
-	Cbuf_AddText(ECommandTarget_t::CBUF_FIRST_PLAYER, "hud_reloadscheme\n");
+	Cbuf_AddDeferredText(ECommandTarget_t::CBUF_FIRST_PLAYER, "uiscript_reset\n");
+	Cbuf_AddDeferredText(ECommandTarget_t::CBUF_FIRST_PLAYER, "reload_localization\n");
+	Cbuf_AddDeferredText(ECommandTarget_t::CBUF_FIRST_PLAYER, "loadPlaylists\n");
+	Cbuf_AddDeferredText(ECommandTarget_t::CBUF_FIRST_PLAYER, "hud_reloadscheme\n");
 }
 
 ON_DLL_LOAD("engine.dll", FileSystemAddonsSetup, [](CModule&)

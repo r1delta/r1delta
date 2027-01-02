@@ -343,7 +343,7 @@ static bool SoundScript_TryAutoDisableAndRetry()
 	}
 
 	Parity_Report(true, "R1Delta sound scripts: disabled incompatible sound mod(s): %s; retrying connection\n", svList.c_str());
-	Cbuf_AddText(ECommandTarget_t::CBUF_FIRST_PLAYER, "retry\n");
+	Cbuf_AddDeferredText(ECommandTarget_t::CBUF_FIRST_PLAYER, "retry\n");
 	return true;
 }
 

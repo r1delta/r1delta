@@ -191,7 +191,7 @@ static void CL_RecoverFromHeldAccount(const char* const pszReason)
 		Msg(eDLL_T::CLIENT, "R1Delta: server still holds account \"%s\" after our previous connection dropped (%s); retrying as \"%s\".\n",
 			pszCurrent ? pszCurrent : "", pszReason ? pszReason : "", svDerived.c_str());
 		pPlatformUserId->SetValue(svDerived.c_str());
-		Cbuf_AddText(ECommandTarget_t::CBUF_FIRST_PLAYER, "retry\n");
+		Cbuf_AddDeferredText(ECommandTarget_t::CBUF_FIRST_PLAYER, "retry\n");
 		break;
 
 	case CAccountHoldEpisode::EVerdict::NoEarlierConnection:

@@ -514,7 +514,7 @@ bool FastDL_ClientOnConnReject(const char* const pszRejectReason, bool& bDownloa
 
 				++s_nWeaponRecoveryRetryCount;
 				s_bIssuingFastDlRetry = true;
-				Cbuf_AddText(ECommandTarget_t::CBUF_FIRST_PLAYER, "retry\n");
+				Cbuf_AddDeferredText(ECommandTarget_t::CBUF_FIRST_PLAYER, "retry\n");
 				return true;
 			}
 
@@ -709,7 +709,7 @@ static void FastDL_OnHostFrame(double /*flRealTime*/)
 	{
 		Msg(eDLL_T::FS, "[FastDL] All required signed addons installed and mounted; reconnecting to server...\n");
 		s_bIssuingFastDlRetry = true;
-		Cbuf_AddText(ECommandTarget_t::CBUF_FIRST_PLAYER, "retry\n");
+		Cbuf_AddDeferredText(ECommandTarget_t::CBUF_FIRST_PLAYER, "retry\n");
 	}
 	else
 	{
