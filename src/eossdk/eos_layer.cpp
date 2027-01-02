@@ -89,18 +89,34 @@ std::string BuildDisplayName()
 
 void OnCreateDeviceIdCallback(const EOS_Connect_CreateDeviceIdCallbackInfo* data)
 {
-	auto* promise = static_cast<std::promise<EOS_EResult>*>(data->ClientData);
-	PromiseCleanup::SetValue(promise, data->ResultCode);
+	if (!data || !data->ClientData)
+		return;
+	if (const eos::EosApi_t* api = eos::Api(); api && api->EResult_IsOperationComplete &&
+		api->EResult_IsOperationComplete(data->ResultCode) == 0)
+	{
+		return;
+	}
+	std::unique_ptr<std::shared_ptr<std::promise<EOS_EResult>>> holder(
+		static_cast<std::shared_ptr<std::promise<EOS_EResult>>*>(data->ClientData));
+	PromiseCleanup::SetValue(holder->get(), data->ResultCode);
 }
 
 void OnConnectLoginCallback(const EOS_Connect_LoginCallbackInfo* data)
 {
-	auto* promise = static_cast<std::promise<eos::LoginCallbackPayload>*>(data->ClientData);
+	if (!data || !data->ClientData)
+		return;
+	if (const eos::EosApi_t* api = eos::Api(); api && api->EResult_IsOperationComplete &&
+		api->EResult_IsOperationComplete(data->ResultCode) == 0)
+	{
+		return;
+	}
+	std::unique_ptr<std::shared_ptr<std::promise<eos::LoginCallbackPayload>>> holder(
+		static_cast<std::shared_ptr<std::promise<eos::LoginCallbackPayload>>*>(data->ClientData));
 	eos::LoginCallbackPayload payload{};
 	payload.result = data->ResultCode;
 	payload.user = data->LocalUserId;
 	payload.continuanceToken = data->ContinuanceToken;
-	PromiseCleanup::SetValue(promise, payload);
+	PromiseCleanup::SetValue(holder->get(), payload);
 }
 
 void OnIncomingConnectionRequest(const EOS_P2P_OnIncomingConnectionRequestInfo* data)
@@ -322,9 +338,10 @@ bool EosLayer::CreateDeviceId()
 	options.ApiVersion = EOS_CONNECT_CREATEDEVICEID_API_LATEST;
 	options.DeviceModel = "PC Windows";
 
+	auto* callbackPromise = new std::shared_ptr<std::promise<EOS_EResult>>(promise);
 	{
 		SdkLock lock(GetSdkMutex());
-		Api()->Connect_CreateDeviceId(m_connectHandle, &options, promise.get(), &OnCreateDeviceIdCallback);
+		Api()->Connect_CreateDeviceId(m_connectHandle, &options, callbackPromise, &OnCreateDeviceIdCallback);
 	}
 
 	EOS_EResult result = EOS_EResult::EOS_UnexpectedError;
@@ -365,9 +382,10 @@ bool EosLayer::LoginWithDeviceId()
 	loginOptions.Credentials = &credentials;
 	loginOptions.UserLoginInfo = &userInfo;
 
+	auto* callbackPromise = new std::shared_ptr<std::promise<LoginCallbackPayload>>(promise);
 	{
 		SdkLock lock(GetSdkMutex());
-		Api()->Connect_Login(m_connectHandle, &loginOptions, promise.get(), &OnConnectLoginCallback);
+		Api()->Connect_Login(m_connectHandle, &loginOptions, callbackPromise, &OnConnectLoginCallback);
 	}
 
 	LoginCallbackPayload payload{};

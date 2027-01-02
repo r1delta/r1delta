@@ -59,7 +59,8 @@ const EosApi_t* LoadApi(void)
 		Resolve(hModule, "EOS_P2P_AddNotifyPeerConnectionEstablished", api.P2P_AddNotifyPeerConnectionEstablished) &&
 		Resolve(hModule, "EOS_P2P_RemoveNotifyPeerConnectionEstablished", api.P2P_RemoveNotifyPeerConnectionEstablished) &&
 		Resolve(hModule, "EOS_P2P_AcceptConnection", api.P2P_AcceptConnection) &&
-		Resolve(hModule, "EOS_P2P_SetRelayControl", api.P2P_SetRelayControl);
+		Resolve(hModule, "EOS_P2P_SetRelayControl", api.P2P_SetRelayControl) &&
+		Resolve(hModule, "EOS_EResult_IsOperationComplete", api.EResult_IsOperationComplete);
 
 	if (!bResolved)
 	{

@@ -341,6 +341,7 @@ struct EosApi_t
 	void(*P2P_RemoveNotifyPeerConnectionEstablished)(EOS_HP2P Handle, EOS_NotificationId NotificationId);
 	EOS_EResult(*P2P_AcceptConnection)(EOS_HP2P Handle, const EOS_P2P_AcceptConnectionOptions* Options);
 	EOS_EResult(*P2P_SetRelayControl)(EOS_HP2P Handle, const EOS_P2P_SetRelayControlOptions* Options);
+	EOS_Bool(*EResult_IsOperationComplete)(EOS_EResult Result);
 };
 
 // Name of the runtime DLL, looked up next to r1delta.dll.

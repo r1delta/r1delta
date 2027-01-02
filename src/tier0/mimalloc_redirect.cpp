@@ -65,7 +65,7 @@ namespace MimallocRedirectImpl
 		{ "server_local.dll",      { 0x71E0BC, 0x71E99C, 0x71E9FC, 0x72B480, 0x721000, 0x724A6C, 0 } },
 		{ "server.dll",            { 0x71E0BC, 0x71E99C, 0x71E9FC, 0x72B480, 0x721000, 0x724A6C, 0 } },
 		{ "vstdlib.dll",           { 0x026550, 0x0264F0, 0x0265C8, 0x02A308, 0x0264B0, 0x01E950, 0 } },
-		{ "tier0.dll",             { 0x02DB78, 0x02B424, 0x02B484, 0x036B08, 0x02DD68, 0x030FB8, 0 } },
+		{ "tier0.dll",             { 0x02DB78, 0x02B424, 0x02B484, 0x036B08, 0x02DD68, 0x033894, 0 } },
 	};
 
 	// First 8 bytes of each UCRT entry (docs/survey/load.md).
@@ -79,6 +79,11 @@ namespace MimallocRedirectImpl
 		{ 0x48, 0x83, 0xEC, 0x28, 0x48, 0x85, 0xC9, 0x75 }, // msize
 		{ 0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x74 }, // expand
 	};
+
+	// _msize shares its 8-byte null-check prologue with CRT helpers such as
+	// _fileno; verify the HeapSize argument setup at +0x22 (mov r8, rcx; xor edx, edx).
+	constexpr size_t MSIZE_TAIL_OFFSET = 0x22;
+	const uint8 s_msizeTail[5] = { 0x4C, 0x8B, 0xC1, 0x33, 0xD2 };
 
 	void* s_targets[ARRAYSIZE(s_modules)][ENTRY_COUNT] = {};
 	HANDLE s_processHeap = nullptr;
@@ -202,8 +207,10 @@ namespace MimallocRedirectImpl
 			{
 				if (!entry.rva[i])
 					continue;
-				void* const pTarget = pBase + entry.rva[i];
-				if (memcmp(pTarget, s_prologues[i], sizeof(s_prologues[i])) != 0)
+				const uint8* const pTarget = pBase + entry.rva[i];
+				const bool bTailMismatch = (i == ENTRY_MSIZE) &&
+					memcmp(pTarget + MSIZE_TAIL_OFFSET, s_msizeTail, sizeof(s_msizeTail)) != 0;
+				if (memcmp(pTarget, s_prologues[i], sizeof(s_prologues[i])) != 0 || bTailMismatch)
 				{
 					Error(eDLL_T::COMMON, SDK_FATAL_EXIT_CODE,
 						"Mimalloc redirect: %s %s at +0x%X does not match the supported TFO build\n",
