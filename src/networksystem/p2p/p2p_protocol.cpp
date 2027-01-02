@@ -151,13 +151,16 @@ std::vector<uint8> BuildPing(uint64 probeId, uint64 timestampUs, size_t padBytes
 	return b;
 }
 
-std::vector<uint8> BuildPong(uint64 probeId, uint64 timestampUs, uint8 flags, uint64 serverTag)
+std::vector<uint8> BuildPong(uint64 probeId, uint64 timestampUs, uint8 flags, uint64 serverTag, size_t requestPayloadSize)
 {
 	auto b = Header(PacketType::Pong);
 	AppendU64(b, probeId);
 	AppendU64(b, timestampUs);
 	b.push_back(flags);
 	AppendU64(b, serverTag);
+	// Only a full-size request earns a full-size reply. Keepalives stay small.
+	if (requestPayloadSize >= kRouteProbeBytes - kNatHeaderSize)
+		b.resize(kRouteProbeBytes, 0);
 	return b;
 }
 

@@ -32,8 +32,8 @@ class RouteMonitor
 	};
 
 public:
-	enum class Phase { Idle, Lobby, Gameplay };
-	enum class Action { Wait, Probe, Silence, Loss };
+	enum class Phase { Idle, Lobby, Gameplay, Signon };
+	enum class Action { Wait, Probe, Silence, Loss, Stall };
 	static constexpr auto kCooldown = std::chrono::seconds(60);
 
 	struct Window
@@ -85,7 +85,7 @@ public:
 	}
 
 	Action Update(Time now, Phase current, int serverCount, int incomingSequence, float gameLoss,
-		float configuredLoss, Time allowFailoverAfter)
+		float configuredLoss, Time allowFailoverAfter, int signonState = 0)
 	{
 		// Level loads, paused frames and a suspended client are not packet loss.
 		if (current == Phase::Idle)
@@ -98,43 +98,61 @@ public:
 		{
 			phase = current;
 			level = serverCount;
+			stage = signonState;
 			lastProgress = lastPong = now;
-			highLossSince.reset();
+			jointLossSince.reset();
+			gameLossSince.reset();
 			head = count = 0;
+		}
+		if (phase == Phase::Signon && signonState > stage)
+		{
+			stage = signonState;
+			lastProgress = now;
 		}
 		if (incomingSequence != sequence)
 		{
 			sequence = incomingSequence;
 			lastProgress = now;
 		}
-		const bool gameLossSevere = gameLoss >= 0.25f;
-		if (!gameLossSevere)
-			highLossSince.reset();
-		if (count && now - lastProbe < kInterval)
-			return Action::Wait;
-
-		// R1NX replies can be rate-limited independently of real game packets.
-		// Never interrupt a flowing, playable netchannel for keepalives or RTT.
 		const bool gameplay = phase == Phase::Gameplay;
-		const auto silence = std::chrono::seconds(gameplay ? 8 : 3);
-		const auto sustained = std::chrono::seconds(gameplay ? 8 : 4);
-		const bool silent = now - lastPong >= silence && now - lastProgress >= silence;
-		const Window window = (silent || gameLossSevere) && now >= allowFailoverAfter ? Measure(now) : Window{};
-		const bool enough = window.total >= kMinSamples;
-		if (enough && silent)
-			return Action::Silence;
-
-		// Archived low thresholds must not turn a single missed PONG into a
-		// gameplay reconnect. Require severe loss on both independent streams.
-		if (enough && gameLossSevere && window.loss > configuredLoss && (!gameplay || window.loss >= 0.5))
+		const bool severe = gameLoss >= 0.25f;
+		const bool unplayable = gameplay && gameLoss >= 0.5f && gameLoss > configuredLoss;
+		if (count && now - lastProbe < kInterval)
 		{
-			if (!highLossSince)
-				highLossSince = now;
-			if (now - *highLossSince >= sustained)
-				return Action::Loss;
+			// Recovery between probes still breaks the corresponding streak.
+			if (!severe)
+				jointLossSince.reset();
+			if (!unplayable)
+				gameLossSince.reset();
+			return Action::Wait;
+		}
+
+		if (phase == Phase::Signon)
+		{
+			// Control replies do not mean the netchannel is advancing signon.
+			if (now >= allowFailoverAfter && now - lastProgress >= std::chrono::seconds(12))
+				return Action::Stall;
 		}
 		else
-			highLossSince.reset();
+		{
+			// R1NX replies can be rate-limited independently of real game packets.
+			// Never interrupt a flowing, playable netchannel for keepalives or RTT.
+			const auto silence = std::chrono::seconds(gameplay ? 8 : 3);
+			const auto sustained = std::chrono::seconds(gameplay ? 8 : 4);
+			const bool silent = now - lastPong >= silence && now - lastProgress >= silence;
+			const Window window = (silent || severe) && now >= allowFailoverAfter ? Measure(now) : Window{};
+			const bool enough = window.total >= kMinSamples;
+			if (enough && silent)
+				return Action::Silence;
+
+			// Moderate game loss needs corroboration. Count the independent
+			// game-only streak separately so it cannot inherit earlier probe loss.
+			const bool badProbes = window.loss > configuredLoss && (!gameplay || window.loss >= 0.5);
+			if (Sustained(jointLossSince, enough && severe && badProbes, now, sustained))
+				return Action::Loss;
+			if (Sustained(gameLossSince, enough && unplayable, now, sustained))
+				return Action::Loss;
+		}
 
 		lastProbe = now;
 		probes[head] = { now, static_cast<std::uint64_t>(
@@ -146,11 +164,24 @@ public:
 	}
 
 private:
+	static bool Sustained(std::optional<Time>& since, bool losing, Time now, Clock::duration minimum)
+	{
+		if (!losing)
+		{
+			since.reset();
+			return false;
+		}
+		if (!since)
+			since = now;
+		return now - *since >= minimum;
+	}
+
 	Phase phase = Phase::Idle;
 	int level = 0;
+	int stage = 0;
 	int sequence = 0;
 	Time lastProgress{}, lastPong{}, lastProbe{};
-	std::optional<Time> highLossSince;
+	std::optional<Time> jointLossSince, gameLossSince;
 	Ping probes[kCapacity];
 	int head = 0;
 	int count = 0;

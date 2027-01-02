@@ -38,6 +38,9 @@ constexpr uint16 kDefaultServerPort = 27015;
 constexpr uint8 kNatMagic[8] = { 0xFF, 0xFF, 0xFF, 0xFF, 'R', '1', 'N', 'X' };
 constexpr uint8 kNatVersion = 1;
 constexpr size_t kNatHeaderSize = sizeof(kNatMagic) + 2;
+// Stay below the smallest overlay datagram limit (1170 bytes on EOS).
+constexpr size_t kRouteProbeBytes = 1100;
+constexpr size_t kRouteProbePadding = kRouteProbeBytes - kNatHeaderSize - 2 * sizeof(uint64);
 
 enum class PacketType : uint8
 {
@@ -91,7 +94,8 @@ std::vector<uint8> BuildPunchReqAck(const Id16& ticket, const Ipv4Endpoint& clie
 std::vector<uint8> BuildPing(uint64 probeId, uint64 timestampUs, size_t padBytes = 0);
 // serverTag: first 8 bytes of SHA-256 of the server's list key ("ip:port"),
 // so a client can tell which server answered (0 = unknown).
-std::vector<uint8> BuildPong(uint64 probeId, uint64 timestampUs, uint8 flags, uint64 serverTag = 0);
+std::vector<uint8> BuildPong(uint64 probeId, uint64 timestampUs, uint8 flags, uint64 serverTag = 0,
+							 size_t requestPayloadSize = 0);
 uint64 ServerTagFor(const std::string& listKey);
 
 struct RegisterAck

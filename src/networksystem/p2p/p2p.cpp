@@ -314,12 +314,12 @@ static void P2P_Init()
 	s_pProbeMs = new ConVar("delta_p2p_probe_ms", "1400", FCVAR_ARCHIVE,
 		"Per-route probe measurement window in milliseconds");
 	s_pProbeIntervalMs = new ConVar("delta_p2p_probe_interval_ms", "50", FCVAR_ARCHIVE,
-		"Interval between probe pings in milliseconds");
+		"Interval between pairs of 1100-byte route probes in milliseconds");
 	s_pMaxLoss = new ConVar("delta_p2p_max_loss", "0.25", FCVAR_ARCHIVE,
 		"Maximum packet loss fraction (0..1) for a probed route to be considered healthy");
 	s_pFailoverLoss = new ConVar("delta_p2p_failover_loss", "0.15", FCVAR_ARCHIVE,
-		"Keepalive loss threshold (0..1) for sustained failover; gameplay also requires at least 50% probe and 25% game packet loss for 8 seconds");
-	s_pRelayPenalty = new ConVar("delta_p2p_relay_penalty_ms", "20", FCVAR_ARCHIVE,
+		"Loss threshold for failover. Gameplay requires 8 seconds of at least 50% game loss or 25% game loss with 50% keepalive loss");
+	s_pRelayPenalty = new ConVar("delta_p2p_relay_penalty_ms", "60", FCVAR_ARCHIVE,
 		"Latency handicap applied to relayed routes (TURN, iroh/tailcat relays) when choosing");
 	s_pPrefer = new ConVar("delta_p2p_prefer", "", FCVAR_ARCHIVE,
 		"Force a route when it answers: direct, punch, lan, tailscale, eos, iroh, tailcat or turn");

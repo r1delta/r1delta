@@ -27,7 +27,7 @@ std::string ClientInviteTarget(const Ipv6Bytes& address, uint16 port);
 
 // Control packets for the client route.
 void ClientOnPong(uint64 probeId, uint64 timestampUs, const char* via, uint64 serverTag,
-				  bool viaEngineUdp, const Ipv4Endpoint& udpFrom);
+				  bool viaEngineUdp, const Ipv4Endpoint& udpFrom, size_t replyBytes);
 void ClientOnRegisterAck(const RegisterAck& ack, const Ipv4Endpoint& from);
 void ClientOnPunch(const Id16& ticket, const Ipv4Endpoint& from);
 void ClientOnIdentifyAck(const Id16& nonce, uint8 verdict);

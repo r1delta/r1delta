@@ -70,14 +70,15 @@ void HandleControl(const ParsedControl& pkt, const ControlContext& ctx)
 		PingPong pp;
 		if (ctx.route == Route::Server && ctx.reply && ParsePingPong(pkt, pp) &&
 			(!ctx.viaEngineUdp || AllowPong(ctx.udpFrom.ip)))
-			ctx.reply(BuildPong(pp.probeId, pp.timestampUs, 0, ServerPongTag()));
+			ctx.reply(BuildPong(pp.probeId, pp.timestampUs, 0, ServerPongTag(), pkt.payloadSize));
 		break;
 	}
 	case PacketType::Pong:
 	{
 		PingPong pp;
 		if (ctx.route == Route::Client && ParsePingPong(pkt, pp))
-			ClientOnPong(pp.probeId, pp.timestampUs, ctx.via, pp.serverTag, ctx.viaEngineUdp, ctx.udpFrom);
+			ClientOnPong(pp.probeId, pp.timestampUs, ctx.via, pp.serverTag, ctx.viaEngineUdp, ctx.udpFrom,
+						 kNatHeaderSize + pkt.payloadSize);
 		break;
 	}
 	case PacketType::RegisterAck:

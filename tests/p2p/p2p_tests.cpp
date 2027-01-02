@@ -24,6 +24,8 @@
 #include "thirdparty/httplib/httplib.h"
 #pragma warning(pop)
 
+void TestRouteProbe(int& failures);
+
 namespace
 {
 int g_failures = 0;
@@ -64,7 +66,7 @@ void TestRouteMonitor()
 		if (i % 4)
 			lossy.OnPong(lossy.ProbeStamp(), now + 20ms);
 		Check(idle.Update(now, Phase::Idle, 1, 1, 1, 0, {}) == Action::Wait,
-			"idle menu, pause and signon do not trigger probes or retries");
+			"idle menu and pause do not trigger probes or retries");
 	}
 
 	Monitor stalled;
@@ -93,6 +95,56 @@ void TestRouteMonitor()
 			stricter.OnPong(stricter.ProbeStamp(), now + 60ms);
 		}
 	}
+
+	Monitor gameOnly;
+	Monitor belowFloor;
+	Monitor strictGame;
+	Monitor dip;
+	for (int i = 0; i <= 23; ++i)
+	{
+		const auto now = start + i * tick;
+		Check(gameOnly.Update(now, Phase::Gameplay, 1, i, 0.5f, 0.15f, {}) ==
+			(i == 23 ? Action::Loss : Action::Probe), "sustained 50% game loss fails over despite perfect PONGs");
+		gameOnly.OnPong(gameOnly.ProbeStamp(), now + 20ms);
+		Check(belowFloor.Update(now, Phase::Gameplay, 1, i, i == 23 ? 1.0f : 0.49f, 0, {}) == Action::Probe,
+			"one spike after sub-threshold game loss does not trigger failover");
+		belowFloor.OnPong(belowFloor.ProbeStamp(), now + 20ms);
+		Check(strictGame.Update(now, Phase::Gameplay, 1, i, 0.6f, 0.75f, {}) == Action::Probe,
+			"stricter configured threshold applies to game loss alone");
+		strictGame.OnPong(strictGame.ProbeStamp(), now + 20ms);
+		Check(dip.Update(now, Phase::Gameplay, 1, i, 0.6f, 0.15f, {}) == Action::Probe,
+			"even a partial recovery interrupts the game-only streak");
+		dip.OnPong(dip.ProbeStamp(), now + 20ms);
+		if (i == 20)
+			Check(dip.Update(now + 100ms, Phase::Gameplay, 1, i, 0.4f, 0.15f, {}) == Action::Wait,
+				"game-only loss is sampled between probes");
+	}
+
+	Monitor signingOn;
+	Monitor flowing;
+	for (int i = 0; i <= 64; ++i)
+	{
+		const auto now = start + i * tick;
+		Check(signingOn.Update(now, Phase::Signon, 1, i < 40 ? 7 : 8, 1, 0, {}, i <= 20 ? 2 : 3) ==
+			(i == 64 ? Action::Stall : Action::Probe),
+			"signon stalls after twelve seconds without stage or sequence progress despite PONGs");
+		signingOn.OnPong(signingOn.ProbeStamp(), now + 20ms);
+		if (i == 20)
+			Check(signingOn.Update(now + 100ms, Phase::Signon, 1, 7, 1, 0, {}, 3) == Action::Wait,
+				"signon advancement between probes does not send another probe");
+		Check(flowing.Update(now, Phase::Signon, 1, i, 1, 0, {}, 2) == Action::Probe,
+			"progressing signon ignores game loss and filtered keepalives");
+	}
+
+	Monitor loading;
+	for (int i = 0; i < 48; ++i)
+	{
+		const auto now = start + i * tick + (i < 24 ? 0s : 5s);
+		Check(loading.Update(now, Phase::Signon, 1, 7, 1, 0, {}, 2) == Action::Probe,
+			"loading gap restarts signon timeout and missing PONGs cannot shorten it");
+	}
+	Check(loading.Update(start + 29s, Phase::Gameplay, 1, 7, 1, 0, {}) == Action::Probe,
+		"signon inactivity cannot carry into gameplay");
 
 	Monitor transition;
 	for (int i = 0; i < 7; ++i)
@@ -129,10 +181,17 @@ void TestRouteMonitor()
 			(i == 7 ? Action::Silence : Action::Probe), "remote lobby can fail over before gameplay");
 
 	Monitor replacement;
+	Monitor joining;
 	const auto cooldown = start + Monitor::kCooldown;
 	for (auto now = start; now < cooldown; now += tick)
+	{
 		Check(replacement.Update(now, Phase::Gameplay, 1, 0, 1, 0, cooldown) == Action::Probe,
 			"replacement route cannot start a reconnect loop during cooldown");
+		Check(joining.Update(now, Phase::Signon, 1, 0, 1, 0, cooldown, 2) == Action::Probe,
+			"signon stall respects replacement cooldown");
+	}
+	Check(joining.Update(cooldown, Phase::Signon, 1, 0, 1, 0, cooldown, 2) == Action::Stall,
+		"ongoing signon stall can fail over when cooldown expires");
 	Check(replacement.Update(cooldown, Phase::Gameplay, 2, 0, 1, 0, cooldown) == Action::Probe,
 		"new map on the same server requires fresh evidence");
 }
@@ -680,6 +739,7 @@ int main()
 {
 	TestHashes();
 	TestRouteMonitor();
+	TestRouteProbe(g_failures);
 	TestRfc5769Request();
 	TestRfc5769Response();
 	TestBuilderRoundTrip();

@@ -30,7 +30,7 @@ struct Settings
 	int probeMs = 1400;
 	int probeIntervalMs = 50;
 	float maxLoss = 0.25f;
-	int relayPenaltyMs = 20;
+	int relayPenaltyMs = 60;
 	std::string prefer;
 
 	// 0 = never, 1 = when the master server issues identities, 2 = always.

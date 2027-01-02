@@ -6,7 +6,7 @@
 #include "core/stdafx.h"
 #include <algorithm>
 #include <charconv>
-#include <climits>
+#include <optional>
 #include "game/server/player.h"
 #include "game/shared/persistentdata.h"
 #include "game/server/server_usercmd.h"
@@ -129,6 +129,7 @@ void CBasePlayer::PhysicsSimulate(CBasePlayer* thisptr)
 constexpr ptrdiff_t PLAYER_RANK_OFFSET = 0x15A0;              // SendProp "m_iBonusProgress"; the client reads it as the rank
 constexpr ptrdiff_t PLAYER_PLATFORM_USER_ID_OFFSET = 0x1448;  // uint64
 constexpr ptrdiff_t PLAYER_XP_OFFSET = 0x1834;                // SendProp "m_xp"
+constexpr ptrdiff_t PLAYER_LEVEL_OFFSET = 0x1838;             // SendProp "m_level"
 constexpr ptrdiff_t PLAYER_GENERATION_OFFSET = 0x183C;        // SendProp "m_generation"
 constexpr ptrdiff_t PLAYER_RANKED_OFFSET = 0x1844;            // bool
 constexpr ptrdiff_t PLAYER_BURN_CARD_INDEX_OFFSET = 0x1A14;   // SendProp "m_ladderSurfaceProps"; the client reads it as the active burn card
@@ -231,8 +232,7 @@ void CBasePlayer::SetRank(int nRank)
 }
 
 //-----------------------------------------------------------------------------
-// Purpose: replaces CBasePlayer::GetLevel, which reads the level field the game
-//          never sets; the level follows from the xp
+// Purpose: scripts can query the level before the first profile update
 //-----------------------------------------------------------------------------
 int CBasePlayer::GetLevel()
 {
@@ -245,39 +245,38 @@ int CBasePlayer::GetLevel()
 //-----------------------------------------------------------------------------
 void CBasePlayer::AddXP(int nXP)
 {
-	auto* const thisptr = this;
-	UTIL_NetworkStateChanged(thisptr);
-	PlayerField<int>(thisptr, PLAYER_XP_OFFSET) = nXP;
+	// The lobby reads m_level directly, not the script's GetLevel().
+	int& xp = PlayerField<int>(this, PLAYER_XP_OFFSET);
+	int& level = PlayerField<int>(this, PLAYER_LEVEL_OFFSET);
+	const int nLevel = v_GetLevelFromXP(nXP);
+	if (xp == nXP && level == nLevel)
+		return;
+
+	UTIL_NetworkStateChanged(this);
+	xp = nXP;
+	level = nLevel;
 }
 
-//-----------------------------------------------------------------------------
-// Purpose: sets a networked int of a player from its persistent data
-// Input  : pszKey - persistent data key
-//          nOffset - field offset
-//          nMin, nMax - range the value is clamped to
-//-----------------------------------------------------------------------------
-static void Player_ApplyPersistentInt(CBaseEntity* const pPlayer, const char* const pszKey,
-	const ptrdiff_t nOffset, const int nMin, const int nMax)
+static std::optional<int> Player_ReadPersistentInt(const CBaseEntity* const pPlayer, const char* const pszKey)
 {
 	const int nSlot = UTIL_GetPlayerSlot(pPlayer);
 
 	if (nSlot < 0)
-		return;
+		return std::nullopt;
 
 	string svValue;
 
 	if (!PData_ServerGetValue(nSlot, pszKey, svValue) || svValue.empty())
-		return;
+		return std::nullopt;
 
 	int nValue = 0;
 	const char* const pszEnd = svValue.data() + svValue.size();
 	const std::from_chars_result result = std::from_chars(svValue.data(), pszEnd, nValue);
 
 	if (result.ec != std::errc() || result.ptr != pszEnd)
-		return;
+		return std::nullopt;
 
-	UTIL_NetworkStateChanged(pPlayer);
-	PlayerField<int>(pPlayer, nOffset) = std::clamp(nValue, nMin, nMax);
+	return nValue;
 }
 
 //-----------------------------------------------------------------------------
@@ -286,8 +285,9 @@ static void Player_ApplyPersistentInt(CBaseEntity* const pPlayer, const char* co
 //-----------------------------------------------------------------------------
 void CBasePlayer::Script_XPChanged()
 {
-	auto* const thisptr = this;
-	Player_ApplyPersistentInt(thisptr, "xp", PLAYER_XP_OFFSET, INT_MIN, INT_MAX);
+	// A new profile may have no saved XP yet. Its initial XP still has a level.
+	const auto xp = Player_ReadPersistentInt(this, "xp");
+	AddXP(xp.value_or(PlayerField<int>(this, PLAYER_XP_OFFSET)));
 }
 
 //-----------------------------------------------------------------------------
@@ -296,8 +296,8 @@ void CBasePlayer::Script_XPChanged()
 //-----------------------------------------------------------------------------
 void CBasePlayer::Script_GenChanged()
 {
-	auto* const thisptr = this;
-	Player_ApplyPersistentInt(thisptr, "gen", PLAYER_GENERATION_OFFSET, PLAYER_MIN_GENERATION, PLAYER_MAX_GENERATION);
+	if (const auto gen = Player_ReadPersistentInt(this, "gen"))
+		SetGeneration(*gen);
 }
 
 

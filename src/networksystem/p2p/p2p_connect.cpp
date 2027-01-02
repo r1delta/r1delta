@@ -41,6 +41,7 @@
 #include "networksystem/p2p/p2p_netinfo.h"
 #include "networksystem/p2p/p2p_plugin.h"
 #include "networksystem/p2p/p2p_route_monitor.h"
+#include "networksystem/p2p/p2p_route_probe.h"
 #include "networksystem/p2p/p2p_settings.h"
 
 namespace p2p
@@ -52,12 +53,6 @@ using Clock = std::chrono::steady_clock;
 using json = nlohmann::json;
 
 constexpr auto kLoopStep = std::chrono::milliseconds(10);
-constexpr int kMaxProbeSamples = 32;
-// 26-byte Ping header+payload + 1074 zero padding = 1100 bytes (< 1170 EOS max, < 1472 UDP MTU).
-constexpr size_t kPaddedPingBytes = 1074;
-constexpr double kLossScoreWeightMs = 800.0;
-constexpr int kMinHealthyAnswers = 5;
-constexpr int kMinLateHealthyAnswers = 3;
 constexpr size_t kMaxCandidates = 64; // probe ids carry the index in 8 bits
 
 // Post-connect active P2P route keepalive monitor constants.
@@ -130,11 +125,8 @@ struct Candidate
 
 	CandState state = CandState::Preparing;
 	bool relay = false;
-	uint64 sentStamps[kMaxProbeSamples] = {};
-	bool answered[kMaxProbeSamples] = {};
-	double samples[kMaxProbeSamples] = {};
-	int sent = 0;
-	int answers = 0;
+	RouteProbe probe;
+	RouteMeasurement measurement;
 	bool windowClosed = false;
 	Clock::time_point firstPing{};
 	Clock::time_point lastPing{};
@@ -157,54 +149,19 @@ struct Candidate
 	}
 };
 
-struct RttStats
+struct FailedPath
 {
-	double p50 = -1.0;
-	double p90 = -1.0;
-	double effRtt = -1.0;
+	Kind kind;
+	Ipv4Endpoint udp;
+	bool relay;
+
+	bool Matches(const Candidate& candidate) const
+	{
+		if (IsUdpKind(kind))
+			return IsUdpKind(candidate.kind) && udp == candidate.udp;
+		return kind == candidate.kind && relay == candidate.relay;
+	}
 };
-
-double CandidateLoss(const Candidate& c)
-{
-	return c.sent > 0 ? static_cast<double>(c.sent - c.answers) / static_cast<double>(c.sent) : 1.0;
-}
-
-double Percentile(const double* sorted, int n, double q)
-{
-	if (n <= 0)
-		return -1.0;
-	if (n == 1)
-		return sorted[0];
-	const double pos = q * static_cast<double>(n - 1);
-	const int lo = static_cast<int>(pos);
-	const int hi = std::min(lo + 1, n - 1);
-	const double frac = pos - static_cast<double>(lo);
-	return sorted[lo] + frac * (sorted[hi] - sorted[lo]);
-}
-
-RttStats ComputeRttStats(const Candidate& c)
-{
-	RttStats st;
-	if (c.answers <= 0)
-		return st;
-	double sorted[kMaxProbeSamples];
-	std::copy_n(c.samples, c.answers, sorted);
-	std::sort(sorted, sorted + c.answers);
-	st.p50 = Percentile(sorted, c.answers, 0.50);
-	st.p90 = Percentile(sorted, c.answers, 0.90);
-	st.effRtt = st.p50 + 0.5 * (st.p90 - st.p50);
-	return st;
-}
-
-bool IsCandidateHealthy(const Candidate& c, const Settings& settings)
-{
-	if (c.state != CandState::Answered || c.sent <= 0)
-		return false;
-	if (CandidateLoss(c) > static_cast<double>(settings.maxLoss))
-		return false;
-	const int minAnswers = c.sent < kMinHealthyAnswers ? kMinLateHealthyAnswers : kMinHealthyAnswers;
-	return c.answers >= minAnswers;
-}
 
 struct Session
 {
@@ -216,6 +173,7 @@ struct Session
 	bool haveTicket = false;
 	Ipv4Endpoint rendezvous;
 	Ipv4Endpoint directServer;
+	std::optional<FailedPath> avoid;
 	std::vector<Candidate> candidates;
 	SOCKET socket = INVALID_SOCKET;
 	bool ownsSocket = false;
@@ -249,6 +207,7 @@ struct ActiveRoute
 	std::string label;
 	Ipv4Endpoint udp;
 	uint64 muxId = 0;
+	bool failed = false;
 	Ipv6Bytes eosAddress{};
 	uint64 expectedTag = 0;
 	bool relay = false;
@@ -685,14 +644,13 @@ struct PendingPing
 	uint64 muxId = 0;
 	Ipv6Bytes eosAddress{};
 	uint64 timestampUs = 0;
-	size_t padBytes = 0;
 };
 
-void SendPendingPing(Session& s, const PendingPing& p)
+void SendPendingPing(Session& s, const PendingPing& p, int burstIndex)
 {
-	if (p.kind == Kind::Punch && s.haveTicket)
+	if (p.kind == Kind::Punch && s.haveTicket && burstIndex == 0)
 		RealSendTo(s.socket, BuildPunch(s.ticket, 0), p.udp);
-	const auto pkt = BuildPing(p.probeId, p.timestampUs, p.padBytes);
+	const auto pkt = BuildPing(p.probeId, p.timestampUs + burstIndex, kRouteProbePadding);
 	switch (p.kind)
 	{
 	case Kind::Eos:
@@ -745,13 +703,12 @@ std::string FormatSummary(const Session& s, const Candidate* chosen, double elap
 		std::string result;
 		if (c.state == CandState::Answered)
 		{
-			const RttStats rtt = ComputeRttStats(c);
-			const double lossPct = CandidateLoss(c) * 100.0;
-			char rttBuf[128];
-			std::snprintf(rttBuf, sizeof(rttBuf), "p50 %.1f / p90 %.1f ms, %d/%d (%.0f%% loss)%s%s",
-						  rtt.p50, rtt.p90, c.answers, c.sent, lossPct,
-						  c.relay ? " (relayed)" : "",
-						  IsCandidateHealthy(c, settings) ? "" : " [lossy]");
+			const auto& resultStats = c.measurement;
+			char rttBuf[160];
+			std::snprintf(rttBuf, sizeof(rttBuf), "p50 %.1f / p90 %.1f ms, %d/%d (%.0f%% loss), %zu B received, %d setup%s%s",
+						  resultStats.p50, resultStats.p90, resultStats.answers, resultStats.sent, resultStats.Loss() * 100.0,
+						  resultStats.receivedBytes, resultStats.setup, c.relay ? " (relayed)" : "",
+						  resultStats.Healthy(settings.maxLoss) ? "" : " [lossy]");
 			result = rttBuf;
 		}
 		else if (c.state == CandState::Failed)
@@ -764,6 +721,29 @@ std::string FormatSummary(const Session& s, const Candidate* chosen, double elap
 	}
 	return out;
 }
+
+const Candidate* SelectRoute(Session& session, const Settings& settings)
+{
+	const Candidate* best = nullptr;
+	RouteRank bestRank{};
+	for (auto& candidate : session.candidates)
+	{
+		candidate.windowClosed = true;
+		if (candidate.state != CandState::Answered)
+			continue;
+		candidate.measurement = candidate.probe.Measure(candidate.kind == Kind::Punch);
+		const double cost = KindBiasMs(candidate.kind) + (candidate.relay ? settings.relayPenaltyMs : 0);
+		const auto rank = candidate.measurement.Rank(settings.maxLoss, cost, settings.prefer == KindName(candidate.kind),
+			session.avoid && session.avoid->Matches(candidate));
+		if (!best || rank < bestRank)
+		{
+			best = &candidate;
+			bestRank = rank;
+		}
+	}
+	return best;
+}
+
 void RunSession(std::shared_ptr<Session> s, Settings settings, std::string fallbackTarget)
 {
 	bool plainFallback = false;
@@ -902,32 +882,24 @@ void RunSession(std::shared_ptr<Session> s, Settings settings, std::string fallb
 				if (c.kind == Kind::Eos)
 					eosCandidate = true;
 				if ((c.state == CandState::Probing || c.state == CandState::Answered) && !c.windowClosed &&
-					c.sent < kMaxProbeSamples)
+					!c.probe.Full())
 				{
 					const bool punchWaiting = c.kind == Kind::Punch && s->haveTicket && s->rendezvous.Valid() &&
 											  registerSends == 0;
 					const bool inSendWindow =
 						c.firstPing.time_since_epoch().count() == 0 || now - c.firstPing < sendWindow;
-					if (!punchWaiting && inSendWindow && (c.sent == 0 || now - c.lastPing >= pingInterval))
+					if (!punchWaiting && inSendWindow && now - c.lastPing >= pingInterval)
 					{
 						if (c.firstPing.time_since_epoch().count() == 0)
 							c.firstPing = now;
 						c.lastPing = now;
-						const int pingIndex = c.sent++;
-						uint64 ts = NowMicros();
-						if (pingIndex > 0 && ts <= c.sentStamps[pingIndex - 1])
-							ts = c.sentStamps[pingIndex - 1] + 1;
-						c.sentStamps[pingIndex] = ts;
-						c.answered[pingIndex] = false;
-
 						PendingPing p;
 						p.kind = c.kind;
 						p.udp = c.udp;
 						p.probeId = c.probeId;
 						p.muxId = c.muxId;
 						p.eosAddress = c.eosAddress;
-						p.timestampUs = ts;
-						p.padBytes = (pingIndex % 3 == 2) ? kPaddedPingBytes : 0;
+						p.timestampUs = c.probe.RecordBurst(NowMicros());
 						toPing.push_back(p);
 					}
 				}
@@ -943,7 +915,8 @@ void RunSession(std::shared_ptr<Session> s, Settings settings, std::string fallb
 		if (sendRegister)
 			RealSendTo(s->socket, BuildCliRegister(s->ticket), s->rendezvous);
 		for (const auto& p : toPing)
-			SendPendingPing(*s, p);
+			for (int i = 0; i < RouteProbe::kBurst; ++i)
+				SendPendingPing(*s, p, i);
 		if (finished)
 			break;
 	}
@@ -977,47 +950,7 @@ void RunSession(std::shared_ptr<Session> s, Settings settings, std::string fallb
 	ActiveRoute nextActiveRoute;
 	{
 		std::lock_guard lock(s->mutex);
-		for (auto& c : s->candidates)
-			c.windowClosed = true;
-
-		const Candidate* bestHealthy = nullptr;
-		double bestHealthyScore = 1e18;
-		const Candidate* bestFallback = nullptr;
-		double bestFallbackScore = 1e18;
-		const Candidate* preferred = nullptr;
-		double preferredScore = 1e18;
-
-		for (const auto& c : s->candidates)
-		{
-			if (c.state != CandState::Answered)
-				continue;
-			const double loss = CandidateLoss(c);
-			const RttStats rtt = ComputeRttStats(c);
-			const double score = rtt.effRtt + loss * kLossScoreWeightMs + KindBiasMs(c.kind) +
-								 (c.relay ? settings.relayPenaltyMs : 0);
-			if (!settings.prefer.empty() && settings.prefer == KindName(c.kind))
-			{
-				if (score < preferredScore)
-				{
-					preferredScore = score;
-					preferred = &c;
-				}
-			}
-			if (IsCandidateHealthy(c, settings))
-			{
-				if (score < bestHealthyScore)
-				{
-					bestHealthyScore = score;
-					bestHealthy = &c;
-				}
-			}
-			if (score < bestFallbackScore)
-			{
-				bestFallbackScore = score;
-				bestFallback = &c;
-			}
-		}
-		const Candidate* best = preferred ? preferred : (bestHealthy ? bestHealthy : bestFallback);
+		const Candidate* best = SelectRoute(*s, settings);
 		const double elapsed = std::chrono::duration<double, std::milli>(Clock::now() - s->started).count();
 		summary = FormatSummary(*s, best, elapsed, settings);
 		if (best)
@@ -1186,6 +1119,8 @@ std::shared_ptr<Session> NewSession(const std::string& target, uint16 port)
 		s->ownsSocket = s->socket != INVALID_SOCKET;
 	}
 	std::lock_guard lock(g_mutex);
+	if (g_activeRoute.failed && g_activeRoute.target == target && Clock::now() < g_nextFailover)
+		s->avoid = FailedPath{ g_activeRoute.kind, g_activeRoute.udp, g_activeRoute.relay };
 	ClearActiveRouteLocked();
 	g_pendingConnectKind = PendingConnectKind::None;
 	g_pendingConnectAddress.clear();
@@ -1355,7 +1290,7 @@ std::string ClientInviteTarget(const Ipv6Bytes& address, uint16 port)
 }
 
 void ClientOnPong(uint64 probeId, uint64 timestampUs, const char* via, uint64 serverTag,
-				  bool viaEngineUdp, const Ipv4Endpoint& udpFrom)
+				  bool viaEngineUdp, const Ipv4Endpoint& udpFrom, size_t replyBytes)
 {
 	const uint64 nowUs = NowMicros();
 	if (timestampUs > nowUs)
@@ -1406,20 +1341,9 @@ void ClientOnPong(uint64 probeId, uint64 timestampUs, const char* via, uint64 se
 		return;
 	// Match against recorded probe timestamps so duplicate, forged, or
 	// unsolicited PONGs cannot inflate answers.
-	int slotIndex = -1;
-	for (int i = 0; i < c.sent; ++i)
-	{
-		if (c.sentStamps[i] == timestampUs)
-		{
-			slotIndex = i;
-			break;
-		}
-	}
-	if (slotIndex < 0 || c.answered[slotIndex] || c.answers >= kMaxProbeSamples)
+	if (!c.probe.Answer(timestampUs, rtt, replyBytes))
 		return;
-	c.answered[slotIndex] = true;
 	c.state = CandState::Answered;
-	c.samples[c.answers++] = rtt;
 	Debug("pong from %s via %s: %.1f ms\n", KindName(c.kind), via, rtt);
 }
 
@@ -1623,17 +1547,23 @@ void ClientMonitorFrame(float failoverLoss)
 		if (g_pendingConnectKind != PendingConnectKind::None)
 			return;
 
-		const CNetChan* channel = g_pClientState && g_pClientState->IsActive() && !g_pClientState->m_bPaused
+		const CNetChan* channel = g_pClientState && g_pClientState->IsConnected() && !g_pClientState->m_bPaused
 			? g_pClientState->GetNetChannel() : nullptr;
 		auto phase = RouteMonitor::Phase::Idle;
 		if (channel && !channel->remote_address.IsLoopback() &&
 			(!IsUdpKind(g_activeRoute.kind) || GetEngineSocket(Route::Client) != INVALID_SOCKET))
-			phase = g_pClientState->m_nLevelType == 1 ? RouteMonitor::Phase::Lobby : RouteMonitor::Phase::Gameplay;
+		{
+			if (g_pClientState->IsActive())
+				phase = g_pClientState->m_nLevelType == 1 ? RouteMonitor::Phase::Lobby : RouteMonitor::Phase::Gameplay;
+			else if (g_pClientState->GetSignonState() < SIGNONSTATE::SIGNONSTATE_FULL)
+				phase = RouteMonitor::Phase::Signon;
+		}
 
 		const float gameLoss = channel ? channel->m_DataFlow[FLOW_INCOMING].avgloss : 0.0f;
 		auto& monitor = g_activeRoute.monitor;
 		const auto action = monitor.Update(now, phase, channel ? g_pClientState->m_nServerCount : 0,
-			channel ? channel->GetIncomingSequenceNr() : 0, gameLoss, failoverLoss, g_nextFailover);
+			channel ? channel->GetIncomingSequenceNr() : 0, gameLoss, failoverLoss, g_nextFailover,
+			channel ? static_cast<int>(g_pClientState->GetSignonState()) : 0);
 		if (action == RouteMonitor::Action::Wait)
 			return;
 		if (action != RouteMonitor::Action::Probe)
@@ -1642,11 +1572,16 @@ void ClientMonitorFrame(float failoverLoss)
 			std::snprintf(failoverReason, sizeof(failoverReason),
 				"Active P2P route (%s %s): %s (%d/%d PONGs, %.0f%% incoming game loss); re-probing via %s",
 				KindName(g_activeRoute.kind), g_activeRoute.label.c_str(),
+				action == RouteMonitor::Action::Stall ? "signon stopped progressing" :
 				action == RouteMonitor::Action::Silence ? "no game traffic or keepalives" : "sustained packet loss",
 				window.answered, window.total, gameLoss * 100.0, g_activeRoute.joinCommand.c_str());
 			failoverCommand = g_activeRoute.joinCommand;
 			g_nextFailover = now + RouteMonitor::kCooldown;
-			ClearActiveRouteLocked();
+			// The next session consumes this one-shot hint. Retire the actual
+			// peer only once the engine has sent its disconnect over it.
+			g_activeRoute.failed = true;
+			g_activeRoute.active = false;
+			g_hasActiveRoute.store(false, std::memory_order_release);
 		}
 		else
 		{

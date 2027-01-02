@@ -11,6 +11,7 @@ start_sources()
 
 add_sources( SOURCE_GROUP "Private"
     "p2p_tests.cpp"
+    "route_probe_tests.cpp"
 )
 
 add_sources( SOURCE_GROUP "Tested"
