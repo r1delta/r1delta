@@ -162,14 +162,8 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } finally { Pop-Location }
 
-          Push-Location sdk\src\networksystem\p2p\plugins\tailcat
-          try {
-            $env:CGO_ENABLED = '1'
-            $env:GOOS = 'windows'
-            $env:GOARCH = 'amd64'
-            go build -buildmode=c-shared -ldflags='-s -w' -o r1delta_tailcat.dll .
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } finally { Pop-Location }
+          pwsh -NoProfile -ExecutionPolicy Bypass -File sdk\ci\build_tailcat.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build GUI launcher (sdklauncher, .NET 4.7.2 + Velopack)
         run: |

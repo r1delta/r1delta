@@ -201,13 +201,7 @@ try {
         }
 
         Invoke-Checked 'Build r1delta_tailcat.dll (Go)' {
-            Push-Location (Join-Path $sdkRoot 'src\networksystem\p2p\plugins\tailcat')
-            try {
-                $env:CGO_ENABLED = '1'
-                $env:GOOS = 'windows'
-                $env:GOARCH = 'amd64'
-                go build -buildmode=c-shared -ldflags='-s -w' -o r1delta_tailcat.dll .
-            } finally { Pop-Location }
+            pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'build_tailcat.ps1')
         }
     }
 
