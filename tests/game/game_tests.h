@@ -17,5 +17,6 @@ int VehicleSoundState_RunTests(); // returns its own failure count
 void VehicleViewClamp_RunTests(); // Check() counts its failures
 void WorldBorder_RunTests(); // Check() counts its failures
 void MilesBank_RunTests(); // Check() counts its failures
+void SoundStreamGate_RunTests(); // Check() counts its failures
 
 #endif // GAME_TESTS_H

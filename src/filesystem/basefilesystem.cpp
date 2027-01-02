@@ -31,11 +31,13 @@
 #include "filesystem/kv_merge.h"
 #include "filesystem/r2cache.h"
 #include "filesystem/titanfall2_install.h"
+#include "filesystem/r5provider.h"
 #include "engine/modelloader.h"
 #include "datacache/mdlcache.h"
 #include "materialsystem/cmaterialsystem.h"
 #include "particles/particles.h"
 #include "game/client/mapoverview.h"
+#include "game/client/cockpit_screen_fix.h"
 #include "game/client/soundscape_system.h"
 #include "tier1/cmd.h"
 #include "tier1/convar.h"
@@ -389,25 +391,10 @@ static bool FileSystem_ReadPackedText(const CPackedStoreFile* const pFile, const
 	return const_cast<CPackedStoreFile*>(pFile)->Read(svText.data(), static_cast<int64>(nSize)) == static_cast<int64>(nSize);
 }
 
-// Reads the target content without applying the override layer.
-static bool FileSystem_ReadKvBase(CBaseFileSystem* const thisp, const std::string& svTarget,
+// Reads the non-addon base target content without applying the override layer.
+static bool FileSystem_ReadKvNonAddonBase(CBaseFileSystem* const thisp, const std::string& svTarget,
 	const char* const pszPathID, std::string& svText)
 {
-	FileSystemResolvedFile_t file;
-	const FileSystemFileSource_t source = FileSystem_ResolveRead(svTarget.c_str(), file, true);
-
-	if (source == FileSystemFileSource_t::LOOSE)
-	{
-		IFileHandle* const pFile = v_CBaseFileSystem__OpenEx(thisp, file.m_Path, "rb", 0, nullptr, nullptr);
-		if (FileSystem_ReadHandleText(pFile, FILESYSTEM_KV_OVERRIDE_MAX_BASE_SIZE, svText))
-			return true;
-	}
-	else if (source == FileSystemFileSource_t::ADDON_ARCHIVE)
-	{
-		if (FileSystem_ReadPackedText(file.m_pPackedFile.get(), FILESYSTEM_KV_OVERRIDE_MAX_BASE_SIZE, svText))
-			return true;
-	}
-
 	IFileHandle* const pNative = v_CBaseFileSystem__OpenEx(thisp, svTarget.c_str(), "rb", 0, pszPathID, nullptr);
 	if (FileSystem_ReadHandleText(pNative, FILESYSTEM_KV_OVERRIDE_MAX_BASE_SIZE, svText))
 		return true;
@@ -437,10 +424,21 @@ static FileBytes_t FileSystem_GetKvOverrideBytes(CBaseFileSystem* const thisp, c
 	if (s_bResolvingKvOverride)
 		return nullptr;
 
+	const uint64 nRevBefore = Addons_GetRevision();
+	std::string svCacheKey;
+	if (pszPathID && *pszPathID)
+	{
+		svCacheKey.assign(pszPathID);
+		for (char& c : svCacheKey)
+			c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+	}
+	svCacheKey.push_back('\n');
+	svCacheKey += svTarget;
+
 	{
 		std::lock_guard<std::mutex> lock(s_KvOverrideMutex);
-		const auto it = s_KvOverrideCache.find(svTarget);
-		if (it != s_KvOverrideCache.end() && it->second.m_bKnown && it->second.m_nRevision == Addons_GetRevision())
+		const auto it = s_KvOverrideCache.find(svCacheKey);
+		if (it != s_KvOverrideCache.end() && it->second.m_bKnown && it->second.m_nRevision == nRevBefore)
 			return it->second.m_pBytes;
 	}
 
@@ -451,13 +449,18 @@ static FileBytes_t FileSystem_GetKvOverrideBytes(CBaseFileSystem* const thisp, c
 		bool m_bPrevious;
 	} resolveGuard;
 
+	std::string svAddonFullBase;
+	bool bHasAddonFullBase = false;
 	std::vector<std::string> vecPatches;
 	FileBytes_t pBytes;
 
-	if (Addons_GetOverrides(svTarget.c_str(), vecPatches))
+	if (Addons_CollectKvLayers(svTarget.c_str(), svAddonFullBase, bHasAddonFullBase, vecPatches))
 	{
 		std::string svBase;
-		FileSystem_ReadKvBase(thisp, svTarget, pszPathID, svBase);
+		if (bHasAddonFullBase)
+			svBase = std::move(svAddonFullBase);
+		else
+			FileSystem_ReadKvNonAddonBase(thisp, svTarget, pszPathID, svBase);
 
 		std::string svMerged;
 		std::string svError;
@@ -469,11 +472,15 @@ static FileBytes_t FileSystem_GetKvOverrideBytes(CBaseFileSystem* const thisp, c
 				svTarget.c_str(), svError.c_str());
 	}
 
-	std::lock_guard<std::mutex> lock(s_KvOverrideMutex);
-	KvOverrideCacheEntry_t& entry = s_KvOverrideCache[svTarget];
-	entry.m_nRevision = Addons_GetRevision();
-	entry.m_bKnown = true;
-	entry.m_pBytes = pBytes;
+	// Only cache if the addon revision did not advance while we were reading/merging.
+	if (Addons_GetRevision() == nRevBefore)
+	{
+		std::lock_guard<std::mutex> lock(s_KvOverrideMutex);
+		KvOverrideCacheEntry_t& entry = s_KvOverrideCache[svCacheKey];
+		entry.m_nRevision = nRevBefore;
+		entry.m_bKnown = true;
+		entry.m_pBytes = pBytes;
+	}
 	return pBytes;
 }
 
@@ -486,6 +493,73 @@ static IFileHandle* FileSystem_OpenKvOverrideFile(CBaseFileSystem* const thisp, 
 
 	const int nType = pszOptions && strchr(pszOptions, 'b') ? FT_PACK_BINARY : FT_PACK_TEXT;
 	return new CMemoryFileHandle(pBytes, nType);
+}
+
+//-----------------------------------------------------------------------------
+// Purpose: runtime patch for stock Ogre cockpit assets (no CORE binary edits)
+//-----------------------------------------------------------------------------
+static IFileHandle* FileSystem_OpenCockpitPatchedAsset(CBaseFileSystem* const thisp,
+	const char* const pszFileName, const char* const pszRelative,
+	const char* const pszOptions, const char* const pszPathID)
+{
+	if (IsDedicated() || !pszRelative || !CockpitScreen_IsPatchedStockAsset(pszRelative))
+		return nullptr;
+
+	char szNorm[MODFILE_MAX_PATH];
+	const size_t nNormLen = CModFileCache::NormalizePath(pszRelative, szNorm, sizeof(szNorm));
+	if (!nNormLen)
+		return nullptr;
+
+	const std::string svKey(szNorm, nNormLen);
+	static std::mutex s_CockpitAssetMutex;
+	static std::unordered_map<std::string, FileBytes_t> s_CockpitAssetCache;
+
+	FileBytes_t pCached;
+	{
+		std::lock_guard<std::mutex> lock(s_CockpitAssetMutex);
+		const auto it = s_CockpitAssetCache.find(svKey);
+		if (it != s_CockpitAssetCache.end())
+			pCached = it->second;
+	}
+
+	if (!pCached)
+	{
+		std::vector<uint8> vecBytes;
+		bool bRead = false;
+
+		if (IFileHandle* const pNative = v_CBaseFileSystem__OpenEx(thisp, pszFileName, "rb", 0, pszPathID, nullptr))
+		{
+			const int64 nSize = pNative->Size();
+			if (nSize > 0 && nSize <= static_cast<int64>(FILESYSTEM_KV_OVERRIDE_MAX_BASE_SIZE))
+			{
+				vecBytes.resize(static_cast<size_t>(nSize));
+				bRead = pNative->Read(vecBytes.data(), nSize, nSize) == nSize;
+			}
+			g_pFullFileSystem->Close(pNative);
+		}
+		else if (const std::unique_ptr<CPackedStoreFile> pBase = VPKMount_OpenBaseFile(pszRelative))
+		{
+			const uint64 nSize = pBase->Size();
+			if (nSize > 0 && nSize <= FILESYSTEM_KV_OVERRIDE_MAX_BASE_SIZE)
+			{
+				vecBytes.resize(static_cast<size_t>(nSize));
+				bRead = const_cast<CPackedStoreFile*>(pBase.get())->Read(vecBytes.data(), static_cast<int64>(nSize)) == static_cast<int64>(nSize);
+			}
+		}
+
+		if (bRead && CockpitScreen_PatchStockAsset(svKey, vecBytes))
+			pCached = std::make_shared<const std::vector<uint8>>(std::move(vecBytes));
+
+		std::lock_guard<std::mutex> lock(s_CockpitAssetMutex);
+		if (pCached)
+			s_CockpitAssetCache[svKey] = pCached;
+	}
+
+	if (!pCached)
+		return nullptr;
+
+	const int nType = pszOptions && strchr(pszOptions, 'b') ? FT_PACK_BINARY : FT_PACK_TEXT;
+	return new CMemoryFileHandle(pCached, nType);
 }
 
 //-----------------------------------------------------------------------------
@@ -769,6 +843,9 @@ IFileHandle* CBaseFileSystem::OpenEx(CBaseFileSystem* thisp, const char* pszFile
 			return FileSystem_CreateVPKHandle(std::move(file.m_pPackedFile), pszOptions);
 	}
 
+	if (IFileHandle* const pCockpit = FileSystem_OpenCockpitPatchedAsset(thisp, pszFileName, pszRelative, pszOptions, pszPathID))
+		return pCockpit;
+
 	if (IFileHandle* const pNative = v_CBaseFileSystem__OpenEx(thisp, pszFileName, pszOptions, nFlags, pszPathID, ppszResolvedFileName))
 		return pNative;
 
@@ -789,6 +866,16 @@ IFileHandle* CBaseFileSystem::OpenEx(CBaseFileSystem* thisp, const char* pszFile
 	char szShader[MAX_PATH];
 	if (ShaderPacks_ResolveFile(pszRelative, szShader, sizeof(szShader)))
 		return v_CBaseFileSystem__OpenEx(thisp, szShader, pszOptions, nFlags, nullptr, ppszResolvedFileName);
+
+	// Mounted R5Reloaded / Apex Legends converted cache (converts maps on demand).
+	std::string svR5Norm;
+	char szR5Full[MAX_PATH];
+	if (FileSystem_NormalizeRelativePath(pszRelative, svR5Norm)
+		&& R5Provider_ResolveFile(svR5Norm, szR5Full, sizeof(szR5Full), true))
+	{
+		if (IFileHandle* const pR5 = v_CBaseFileSystem__OpenEx(thisp, szR5Full, pszOptions, nFlags, nullptr, ppszResolvedFileName))
+			return pR5;
+	}
 
 	if (svR2Path.empty() && !FileSystem_PrepareR2Path(pszRelative, svR2Path))
 		return nullptr;
@@ -907,6 +994,16 @@ int64 IBaseFileSystem::Size(IBaseFileSystem* thisp, const char* pszFileName, con
 		return (static_cast<int64>(shaderData.nFileSizeHigh) << 32) | shaderData.nFileSizeLow;
 	}
 
+	std::string svR5Norm;
+	char szR5Full[MAX_PATH];
+	WIN32_FILE_ATTRIBUTE_DATA r5Data;
+	if (FileSystem_NormalizeRelativePath(pszRelative, svR5Norm)
+		&& R5Provider_ResolveFile(svR5Norm, szR5Full, sizeof(szR5Full), true)
+		&& GetFileAttributesExA(szR5Full, GetFileExInfoStandard, &r5Data))
+	{
+		return (static_cast<int64>(r5Data.nFileSizeHigh) << 32) | r5Data.nFileSizeLow;
+	}
+
 	if (!svR2Path.empty() || FileSystem_PrepareR2Path(pszRelative, svR2Path))
 	{
 		if (const FileBytes_t pData = FileSystem_ReadR2File(svR2Path))
@@ -968,6 +1065,12 @@ bool IBaseFileSystem::FileExists(IBaseFileSystem* thisp, const char* pszFileName
 		return MDLCache_ReadR2File(svR2Path) != nullptr;
 	if (FileSystem_HasNativeFile(thisp, pszFileName, pszRelative, pszPathID))
 		return true;
+	if (pszRelative)
+	{
+		std::string svR5Norm;
+		if (FileSystem_NormalizeRelativePath(pszRelative, svR5Norm) && R5Provider_FileExists(svR5Norm))
+			return true;
+	}
 	if (svR2Path.empty() && !FileSystem_PrepareR2Path(pszRelative, svR2Path))
 		return false;
 	if (svR2Path.starts_with("maps/"))
@@ -1000,6 +1103,14 @@ const char* CBaseFileSystem::RelativePathToFullPath(CBaseFileSystem* thisp, cons
 		const char* const pszNative = v_CBaseFileSystem__RelativePathToFullPath(thisp, pszFileName, pszPathID, pszDest, nMaxLen, nPathFilter, pPathType);
 		if (pszNative || !pszRelative)
 			return pszNative;
+
+		std::string svR5Norm;
+		char szR5Full[MAX_PATH];
+		if (FileSystem_NormalizeRelativePath(pszRelative, svR5Norm)
+			&& R5Provider_ResolveFile(svR5Norm, szR5Full, sizeof(szR5Full), false))
+		{
+			return strncpy_s(pszDest, nMaxLen, szR5Full, _TRUNCATE) == 0 ? pszDest : nullptr;
+		}
 
 		uint64 nSize;
 		if (!VPKMount_GetBaseFileSize(pszRelative, nSize)
@@ -1040,7 +1151,10 @@ bool CBaseFileSystem::AddVPKFile(CBaseFileSystem* thisp, const char* pszPath, vo
 			if (VPKMount_AddAddon(svPath))
 				Msg(eDLL_T::FS, "Mounted addon archive '%s'\n", svPath.c_str());
 			else
+			{
+				AddonManager_NoteMountFailure();
 				Warning(eDLL_T::FS, "Addon archive '%s' is not a VPK directory file; it is not mounted\n", svPath.c_str());
+			}
 		}
 	}
 
@@ -1191,7 +1305,10 @@ const char* CBaseFileSystem::FindFirstEx(CBaseFileSystem* thisp, const char* psz
 	VPKMount_FindFiles(svDirectory.c_str(), svPattern.c_str(), vecFiles, &vecDirs);
 	std::string svR2Directory;
 	if (FileSystem_NormalizeRelativePath(svDirectory, svR2Directory))
+	{
 		CModelLoader::FindR2Maps(svR2Directory, svPattern, vecFiles);
+		R5Provider_FindMaps(svR2Directory, svPattern, vecFiles);
+	}
 
 	FileFindHandle_t hNative = FILESYSTEM_INVALID_FIND_HANDLE;
 	const char* const pszNative = v_CBaseFileSystem__FindFirstEx(thisp, pszWildCard, pszPathID, &hNative);

@@ -12,11 +12,11 @@
 // integer cell decode stay unchanged.
 //
 // Wire format: entity cell width doubled (cellbits 5 -> 6, 10 -> 11; the
-// 11-bit cell index and its -32768 bias are unchanged), MP-integral BitCoord
-// 15 -> 16 bits, and +1 bit in the ranged SendProps. The client learns the
-// SendProp widths and cell width from the send tables. Engine-level normal
-// BitCoord (sounds/temp entities/world props) remains at 15 bits so the
-// 2017 client's engine decoder stays in sync.
+// 11-bit cell index and its -32768 bias are unchanged, and client grenade /
+// missile constructors match at cellbits 11 / cellwidth 2048), classic and
+// MP-integral BitCoord 15 -> 16 bits across engine/server/client (including
+// Float_SkipProp), and +1 bit in the ranged SendProps. Breaks wire
+// compatibility with unpatched builds.
 //
 //=============================================================================//
 #include "core/stdafx.h"
@@ -96,9 +96,10 @@ ON_DLL_LOAD("engine.dll", VWorldBoundsEnginePatches, [](CModule& module)
 	// inside +65536). The lower target 0x5A75E4 stays -32763.
 	WB_PATCH(module, 0x5A7514, "00 F6 FF 46", 0x00, 0xFB, 0x7F, 0x47);
 
-	// CVoxelTree per-level init: base 256 -> 512. Voxel index width is 11
-	// bits (& 0x7FF), so levels hold 512/128/32/8 cells and the grid covers
-	// the [-32768, +65536] box from the unchanged -32768 origin.
+	// CVoxelTree per-level init: base 256 -> 512 for m_nGridSize (levels hold
+	// 512/128/32/8 cells covering [-32768, +98304] from the -32768 origin).
+	// VWorldBounds_CVoxelTree__Init restores m_flVoxelSize (+0x208C) back to
+	// 256/1024/4096/16384 so it matches m_nShift (+0x2090) and the ray walkers.
 	WB_PATCH(module, 0x1B4E13, "BD 00 01 00 00", 0xBD, 0x00, 0x02, 0x00, 0x00);
 
 	// Voxel ray walker "no hit" sentinel distances: 65536 -> 131072 so rays
@@ -112,12 +113,13 @@ ON_DLL_LOAD("engine.dll", VWorldBoundsEnginePatches, [](CModule& module)
 	WB_PATCH(module, 0x1B6422, "00 00 80 47", 0x00, 0x00, 0x00, 0x48);
 	WB_PATCH(module, 0x1B6462, "00 00 80 47", 0x00, 0x00, 0x00, 0x48);
 
-	// MP-integral WriteBitCoord out-of-bounds path: 15 -> 16 integer bits.
-	// Normal engine BitCoord stays at 15 bits: game entity origins use the
-	// cell encoding and SPROP_COORD_MP path above, while the engine's normal
-	// BitCoord is only used by engine-level messages (world props, sounds,
-	// temp entities) whose 2017 live decoder reads 15.
+	// WriteBitCoord (classic) and MP-integral WriteBitCoord out-of-bounds
+	// path: 15 -> 16 integer bits.
 	WB_PATCH(module, 0x27826B, "41 B8 0F 00 00 00", 0x41, 0xB8, 0x10, 0x00, 0x00, 0x00);
+	WB_PATCH(module, 0x27839B, "41 B8 0F 00 00 00", 0x41, 0xB8, 0x10, 0x00, 0x00, 0x00);
+
+	// Float_SkipProp (SPROP_COORD): integer+sign skip count 16 -> 17.
+	WB_PATCH(module, 0x1E0D1E, "B8 10 00 00 00", 0xB8, 0x11, 0x00, 0x00, 0x00);
 
 	// MP-integral ReadBitCoord out-of-bounds path: 15 -> 16 integer bits
 	// (compare, mask, bits consumed, shift and slow-path bit count).
@@ -127,7 +129,26 @@ ON_DLL_LOAD("engine.dll", VWorldBoundsEnginePatches, [](CModule& module)
 	WB_PATCH(module, 0x27C30E, "C1 E9 0F", 0xC1, 0xE9, 0x10);
 	WB_PATCH(module, 0x27C364, "BB 0F 00 00 00", 0xBB, 0x10, 0x00, 0x00, 0x00);
 
+	// ReadBitCoord (classic) out-of-bounds path: 15 -> 16 integer bits.
+	WB_PATCH(module, 0x27BF64, "83 F8 0F", 0x83, 0xF8, 0x10);
+	WB_PATCH(module, 0x27BF70, "41 81 E3 FF 7F 00 00", 0x41, 0x81, 0xE3, 0xFF, 0xFF, 0x00, 0x00);
+	WB_PATCH(module, 0x27BF77, "83 C0 F1", 0x83, 0xC0, 0xF0);
+	WB_PATCH(module, 0x27BF80, "C1 E9 0F", 0xC1, 0xE9, 0x10);
+	WB_PATCH(module, 0x27BFDA, "BB 0F 00 00 00", 0xBB, 0x10, 0x00, 0x00, 0x00);
+
 	DevMsg(eDLL_T::ENGINE, "WorldBounds: engine.dll patched (world [-32768, +65536], 16-bit coordinates)\n");
+});
+
+// Keep CVoxelTree::m_flVoxelSize (+0x208C) at 256 << (2 * nLevel) after the
+// 0x1B4E13 patch doubles m_nGridSize to 512 >> (2 * nLevel).
+DECLARE_HOOK(VWorldBounds_CVoxelTree__Init,
+	"engine.dll + 0x1B4DF0 : 48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 20 44 8B 44 24 50",
+	[](auto& hook, void* pThis, void* a2, void* a3, void* a4, int nLevel) -> int64
+{
+	const int64 nRet = hook.Original(pThis, a2, a3, a4, nLevel);
+	if (pThis && nLevel >= 0 && nLevel < 8)
+		*reinterpret_cast<float*>(static_cast<uint8*>(pThis) + 0x208C) = static_cast<float>(256u << (2 * nLevel));
+	return nRet;
 });
 
 //-----------------------------------------------------------------------------
@@ -198,14 +219,11 @@ ON_DLL_LOAD("server_local.dll", VWorldBoundsServerPatches, [](CModule& module)
 	WB_PATCH(module, 0x664900, "C1 E9 0F", 0xC1, 0xE9, 0x10);
 	WB_PATCH(module, 0x66495A, "BB 0F 00 00 00", 0xBB, 0x10, 0x00, 0x00, 0x00);
 
-	Warning(eDLL_T::SERVER, "WorldBounds: server_local.dll patched (world [-32768, +65536], 16-bit coordinates) w=%02X r=%02X%02X\n",
-		reinterpret_cast<const uint8*>(module.GetModuleBase())[0x6637DB + 2],
-		reinterpret_cast<const uint8*>(module.GetModuleBase())[0x6648F0 + 4],
-		reinterpret_cast<const uint8*>(module.GetModuleBase())[0x6648F0 + 5]);
+	DevMsg(eDLL_T::SERVER, "WorldBounds: server_local.dll patched (world [-32768, +65536], 16-bit coordinates)\n");
 });
 
 //-----------------------------------------------------------------------------
-// client.dll: clamps, coordinate bits (the integer cell decode stays)
+// client.dll: clamps, grenade/missile cell size, coordinate bits (cell bias stays)
 //-----------------------------------------------------------------------------
 ON_DLL_LOAD_CLIENT("client.dll", VWorldBoundsClientPatches, [](CModule& module)
 {
@@ -237,6 +255,14 @@ ON_DLL_LOAD_CLIENT("client.dll", VWorldBoundsClientPatches, [](CModule& module)
 	WB_PATCH(module, 0x67E207, "83 C0 F1", 0x83, 0xC0, 0xF0);
 	WB_PATCH(module, 0x67E210, "C1 E9 0F", 0xC1, 0xE9, 0x10);
 	WB_PATCH(module, 0x67E26A, "BB 0F 00 00 00", 0xBB, 0x10, 0x00, 0x00, 0x00);
+
+	// C_BaseGrenade and C_Missile exclude m_cellBits and hardcode cellbits 10 /
+	// cellwidth 1024 in their constructors; match server_local.dll (11 / 2048)
+	// so reconstructed grenade and missile origins are not shifted by -16384.
+	WB_PATCH(module, 0xB5DD1, "83 BB 20 01 00 00 0A 74 14 C7 83 20 01 00 00 0A 00 00 00 C7 83 24 01 00 00 00 04 00 00",
+		0x83, 0xBB, 0x20, 0x01, 0x00, 0x00, 0x0B, 0x74, 0x14, 0xC7, 0x83, 0x20, 0x01, 0x00, 0x00, 0x0B, 0x00, 0x00, 0x00, 0xC7, 0x83, 0x24, 0x01, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00);
+	WB_PATCH(module, 0x4EF71E, "83 BB 20 01 00 00 0A 74 14 C7 83 20 01 00 00 0A 00 00 00 C7 83 24 01 00 00 00 04 00 00",
+		0x83, 0xBB, 0x20, 0x01, 0x00, 0x00, 0x0B, 0x74, 0x14, 0xC7, 0x83, 0x20, 0x01, 0x00, 0x00, 0x0B, 0x00, 0x00, 0x00, 0xC7, 0x83, 0x24, 0x01, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00);
 
 	DevMsg(eDLL_T::CLIENT, "WorldBounds: client.dll patched (world [-32768, +65536], 16-bit coordinates)\n");
 });

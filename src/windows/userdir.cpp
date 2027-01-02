@@ -201,6 +201,37 @@ DECLARE_HOOK(UserDir_Documents, "shell32.dll ! SHGetFolderPathA", &VSHGetFolderP
 	return S_OK;
 }, [] { return s_bRedirectInstalled; });
 
+static bool UserDir_IsAppContainer()
+{
+	HANDLE hToken = nullptr;
+	if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hToken))
+		return false;
+
+	DWORD dwIsAppContainer = 0;
+	DWORD dwReturned = 0;
+	const BOOL bOk = GetTokenInformation(hToken, TokenIsAppContainer,
+		&dwIsAppContainer, sizeof(dwIsAppContainer), &dwReturned);
+	CloseHandle(hToken);
+	return bOk && dwIsAppContainer != 0;
+}
+
+// In an AppContainer, HKCU\Software\Valve\Source\<game>\Settings is denied,
+// causing CRegistry::Init (engine.dll+0x1C56A0) to fail and abort client video
+// mode initialization ("Failed to set video mode - resetting to defaults.").
+// Every caller checks m_bValid (engine.dll+0x6BFE70) before touching hKey, so
+// letting Init report success while m_bValid stays false allows the sandboxed
+// client to boot without granting write access to HKCU\Software\Valve.
+static char (*VEngine_CRegistry_Init)(void* pThis, const char* pszPlatformName) = nullptr;
+
+DECLARE_HOOK(UserDir_AppContainerRegistryInit, "engine.dll + 0x1C56A0", &VEngine_CRegistry_Init,
+	[](void* pThis, const char* pszPlatformName) -> char
+{
+	const char bOk = VEngine_CRegistry_Init(pThis, pszPlatformName);
+	if (!bOk && UserDir_IsAppContainer())
+		return 1;
+	return bOk;
+}, [] { return UserDir_IsAppContainer(); });
+
 const std::filesystem::path& UserDir_GetRoot()
 {
 	return s_UserDir;

@@ -24,6 +24,7 @@
 //   0x2714F0 KeyValues::FindKey, 0x271AD0 KeyValues::GetString
 //=============================================================================//
 #include "core/stdafx.h"
+#include "core/init.h"
 #include "engine/playlists.h"
 #include "engine/playlists_command_logic.h"
 #include "tier1/cmd.h"
@@ -57,6 +58,7 @@ static IKeyValuesSystem*(*s_pfnKeyValuesSystem)();
 
 static uint64* s_pPlaylistOverrideCount;
 static PlaylistOverrideRecord_t* s_pPlaylistOverrides;
+static uint8* s_pPlaylistOverridesDirty;
 static int* s_pServerState;
 
 int Playlist_GetMaxPlayers()
@@ -226,15 +228,8 @@ static void Playlist_RefreshScriptCaches(const SQCONTEXT context)
 	if (!Script_GetScriptHandle(context))
 		return;
 
-	// Cached sites (CORE scripts):
-	//   mp/_titan_health.nut:32     level.newTitanCombat <- titan_new_health
-	//   mp/_global_entities.nut:46  level.damagePushScale <- damage_push
-	//   mp/_global_entities.nut:47  level.vortexPushScale <- vortex_push
-	//   mp/capture_the_flag.nut:58  level.titanFlagInteraction <- ctf_titan_flag_interation
-	//   mp/_base_gametype.nut:80    level.altTitanBuildTimer <- alt_titan_build_timer
-	//   _teams.nut:7,12             level.minTeamSize <- min_players
-	static const char* const s_pszRefresh =
-		"if ( \"level\" in getroottable() )\n"
+	static const char* const s_pszRefreshServer =
+		"if ( \"level\" in getroottable() && level != null )\n"
 		"{\n"
 		"    if ( \"GetCurrentPlaylistVarInt\" in getroottable() )\n"
 		"    {\n"
@@ -261,9 +256,57 @@ static void Playlist_RefreshScriptCaches(const SQCONTEXT context)
 		"        if ( \"vortexPushScale\" in level )\n"
 		"            level.vortexPushScale = GetCurrentPlaylistVarFloat( \"vortex_push\", 0.0 )\n"
 		"    }\n"
+		"    if ( \"nv\" in level && level.nv != null && \"GetGameState\" in getroottable() && \"eGameState\" in getconsttable() &&\n"
+		"         GetGameState() == eGameState.Playing )\n"
+		"    {\n"
+		"        try\n"
+		"        {\n"
+		"            if ( \"IsRoundBased\" in getroottable() && IsRoundBased() && \"GetRoundTimeLimit_ForGameMode\" in getroottable() )\n"
+		"            {\n"
+		"                local flLimit = (GetRoundTimeLimit_ForGameMode() * 60.0).tointeger()\n"
+		"                if ( flLimit > 0 && level.nv.roundStartTime != null )\n"
+		"                    level.nv.roundEndTime = level.nv.roundStartTime + flLimit\n"
+		"            }\n"
+		"            else if ( \"GetTimeLimit_ForGameMode\" in getroottable() && \"GameTime\" in getroottable() )\n"
+		"            {\n"
+		"                local flLimit = (GetTimeLimit_ForGameMode() * 60.0).tointeger()\n"
+		"                if ( flLimit > 0 )\n"
+		"                {\n"
+		"                    local flStart = Time() - GameTime.TimeSpentInCurrentState()\n"
+		"                    level.nv.gameEndTime = flStart + flLimit\n"
+		"                }\n"
+		"            }\n"
+		"        }\n"
+		"        catch ( _e ) {}\n"
+		"    }\n"
 		"}\n";
 
-	Script_Execute(s_pszRefresh, context);
+	static const char* const s_pszRefreshClient =
+		"if ( \"level\" in getroottable() && level != null )\n"
+		"{\n"
+		"    if ( \"GetCurrentPlaylistVarInt\" in getroottable() )\n"
+		"    {\n"
+		"        if ( \"newTitanCombat\" in level )\n"
+		"            level.newTitanCombat = GetCurrentPlaylistVarInt( \"titan_new_health\", 0 )\n"
+		"        if ( \"titanFlagInteraction\" in level )\n"
+		"            level.titanFlagInteraction = GetCurrentPlaylistVarInt( \"ctf_titan_flag_interation\", 0 ) ? true : false\n"
+		"        if ( \"altTitanBuildTimer\" in level )\n"
+		"            level.altTitanBuildTimer = GetCurrentPlaylistVarInt( \"alt_titan_build_timer\", 0 ) ? true : false\n"
+		"    }\n"
+		"    if ( \"GetCurrentPlaylistVarFloat\" in getroottable() )\n"
+		"    {\n"
+		"        if ( \"damagePushScale\" in level )\n"
+		"            level.damagePushScale = GetCurrentPlaylistVarFloat( \"damage_push\", 0.0 )\n"
+		"        if ( \"vortexPushScale\" in level )\n"
+		"            level.vortexPushScale = GetCurrentPlaylistVarFloat( \"vortex_push\", 0.0 )\n"
+		"    }\n"
+		"    if ( \"UpdateScoreInfo\" in getroottable() )\n"
+		"    {\n"
+		"        try { UpdateScoreInfo() } catch ( _e ) {}\n"
+		"    }\n"
+		"}\n";
+
+	Script_Execute(context == SQCONTEXT::SERVER ? s_pszRefreshServer : s_pszRefreshClient, context);
 }
 
 void Playlist_OnOverridesApplied()
@@ -302,35 +345,56 @@ static bool Playlist_ParseCommandArgs(const CCommand& args, std::string& svName,
 		return true;
 	}
 
-	const char* const pszFirst = args.Arg(1);
-
-	if (Playlist_IsKnownVar(pszFirst))
+	// If the first argument was explicitly quoted, treat it as the complete key
+	// and join the remaining tokens into the value.
+	const char* pszRaw = args.ArgS();
+	while (pszRaw && PlaylistCmd::IsSpace(*pszRaw))
+		++pszRaw;
+	if (pszRaw && *pszRaw == '"')
 	{
-		svName = pszFirst;
+		svName = args.Arg(1);
 		Playlist_JoinArgs(args, 2, svValue);
 		return true;
 	}
 
-	std::string svLeading;
-
-	for (int i = 1; i < args.ArgC() - 1; i++)
+	// Otherwise try the longest prefix of tokens that names a known or
+	// map-init-only playlist variable, so both multi-word keys and multi-word
+	// values work cleanly.
+	for (int nSplit = args.ArgC() - 1; nSplit >= 2; --nSplit)
 	{
-		if (i > 1)
-			svLeading += ' ';
-
-		svLeading += args.Arg(i);
+		std::string svCandidate;
+		for (int i = 1; i < nSplit; ++i)
+		{
+			if (i > 1)
+				svCandidate += ' ';
+			svCandidate += args.Arg(i);
+		}
+		if (Playlist_IsKnownVar(svCandidate.c_str()) || PlaylistCmd::MapInitOnlyReason(svCandidate.c_str()))
+		{
+			svName = std::move(svCandidate);
+			Playlist_JoinArgs(args, nSplit, svValue);
+			return true;
+		}
 	}
 
-	if (Playlist_IsKnownVar(svLeading.c_str()) || PlaylistCmd::MapInitOnlyReason(svLeading.c_str()))
-	{
-		svName = svLeading;
-		svValue = args.Arg(args.ArgC() - 1);
-		return true;
-	}
-
-	svName = pszFirst;
+	svName = args.Arg(1);
 	Playlist_JoinArgs(args, 2, svValue);
 	return true;
+}
+
+static bool Playlist_CanMutateOnThisHost(const char* const pszCmd)
+{
+	if (IsDedicated())
+		return true;
+
+	// Allow listen-server hosts (server state >= ss_loading) and local menu/setup
+	// before connecting, but block clients that are connected to a remote server
+	// from desyncing their own local playlist state.
+	if (s_pServerState && *s_pServerState >= 1)
+		return true;
+
+	Msg(eDLL_T::ENGINE, "%s: can only be run on the server (or via rcon) while hosting a match\n", pszCmd);
+	return false;
 }
 
 //-----------------------------------------------------------------------------
@@ -338,13 +402,8 @@ static bool Playlist_ParseCommandArgs(const CCommand& args, std::string& svName,
 //-----------------------------------------------------------------------------
 static void PlaylistSetVar_f(const CCommand& args)
 {
-	const ConVar* const pCheats = g_pCVar ? g_pCVar->FindVar("sv_cheats") : nullptr;
-
-	if (!pCheats || pCheats->GetInt() == 0)
-	{
-		Msg(eDLL_T::ENGINE, "Can't use playlist_setVar unless the server has sv_cheats set to 1.\n");
+	if (!Playlist_CanMutateOnThisHost(PlaylistCmd::COMMAND_NAME))
 		return;
-	}
 
 	if (args.ArgC() < 3)
 	{
@@ -418,6 +477,91 @@ static void PlaylistSetVar_f(const CCommand& args)
 		pExisting ? " (updated override)" : " (override applied live)");
 }
 
+static void PlaylistResetVar_f(const CCommand& args)
+{
+	if (!Playlist_CanMutateOnThisHost("playlist_resetVar"))
+		return;
+
+	if (args.ArgC() < 2)
+	{
+		Msg(eDLL_T::ENGINE, "Usage: playlist_resetVar <name>\n");
+		return;
+	}
+
+	if (!s_pPlaylistOverrideCount || !s_pPlaylistOverrides || !s_pPlaylistOverridesDirty)
+	{
+		Msg(eDLL_T::ENGINE, "playlist_resetVar: playlist override support is unavailable\n");
+		return;
+	}
+
+	std::string svName;
+	Playlist_JoinArgs(args, 1, svName);
+
+	uint64 nCount = *s_pPlaylistOverrideCount;
+	if (nCount > SEC_PLAYLIST_OVERRIDE_MAX_COUNT)
+		nCount = SEC_PLAYLIST_OVERRIDE_MAX_COUNT;
+
+	uint64 nFound = nCount;
+	for (uint64 i = 0; i < nCount; ++i)
+	{
+		if (PlaylistCmd::EqualsNoCase(s_pPlaylistOverrides[i].m_szName, svName.c_str()))
+		{
+			nFound = i;
+			break;
+		}
+	}
+
+	if (nFound >= nCount)
+	{
+		Msg(eDLL_T::ENGINE, "playlist_resetVar: '%s' has no active override\n", svName.c_str());
+		return;
+	}
+
+	for (uint64 i = nFound; i + 1 < nCount; ++i)
+		s_pPlaylistOverrides[i] = s_pPlaylistOverrides[i + 1];
+
+	*s_pPlaylistOverrideCount = nCount - 1;
+	*s_pPlaylistOverridesDirty = 1;
+
+	if (v_Playlist_BroadcastOverrides && s_pServerState && *s_pServerState >= 2)
+		v_Playlist_BroadcastOverrides();
+
+	Playlist_RefreshScriptCaches(SQCONTEXT::SERVER);
+	Playlist_RefreshScriptCaches(SQCONTEXT::CLIENT);
+
+	Msg(eDLL_T::ENGINE, "playlist_resetVar: removed override for '%s'\n", svName.c_str());
+}
+
+static void PlaylistClearVars_f(const CCommand& /*args*/)
+{
+	if (!Playlist_CanMutateOnThisHost("playlist_clearVars"))
+		return;
+
+	if (!s_pPlaylistOverrideCount || !s_pPlaylistOverridesDirty)
+	{
+		Msg(eDLL_T::ENGINE, "playlist_clearVars: playlist override support is unavailable\n");
+		return;
+	}
+
+	const uint64 nPrev = *s_pPlaylistOverrideCount;
+	if (nPrev == 0)
+	{
+		Msg(eDLL_T::ENGINE, "playlist_clearVars: no active overrides\n");
+		return;
+	}
+
+	*s_pPlaylistOverrideCount = 0;
+	*s_pPlaylistOverridesDirty = 1;
+
+	if (v_Playlist_BroadcastOverrides && s_pServerState && *s_pServerState >= 2)
+		v_Playlist_BroadcastOverrides();
+
+	Playlist_RefreshScriptCaches(SQCONTEXT::SERVER);
+	Playlist_RefreshScriptCaches(SQCONTEXT::CLIENT);
+
+	Msg(eDLL_T::ENGINE, "playlist_clearVars: cleared %llu playlist override(s)\n", static_cast<unsigned long long>(nPrev));
+}
+
 //-----------------------------------------------------------------------------
 // Purpose: tab completion for playlist variable names
 //-----------------------------------------------------------------------------
@@ -467,6 +611,9 @@ static int PlaylistVarCompletion(const char* const partial,
 
 	for (const std::string& key : keys)
 	{
+		if (PlaylistCmd::MapInitOnlyReason(key.c_str()) != nullptr)
+			continue;
+
 		if (!PlaylistCmd::MatchesPrefix(key.c_str(), pszArgs))
 			continue;
 
@@ -488,7 +635,13 @@ static int PlaylistVarCompletion(const char* const partial,
 
 static ConCommand playlist_setVar("playlist_setVar", PlaylistSetVar_f,
 	"Set a playlist variable override on the running match: playlist_setVar <name> <value>",
-	FCVAR_GAMEDLL | FCVAR_CHEAT, PlaylistVarCompletion);
+	FCVAR_NONE, PlaylistVarCompletion);
+static ConCommand playlist_resetVar("playlist_resetVar", PlaylistResetVar_f,
+	"Remove a live playlist variable override: playlist_resetVar <name>",
+	FCVAR_NONE);
+static ConCommand playlist_clearVars("playlist_clearVars", PlaylistClearVars_f,
+	"Clear all live playlist variable overrides",
+	FCVAR_NONE);
 
 
 ON_DLL_LOAD("engine.dll", VPlaylistsBindings, [](CModule&)
@@ -504,6 +657,7 @@ ON_DLL_LOAD("engine.dll", VPlaylistsBindings, [](CModule&)
 	s_pfnKeyValuesSystem = g_VstdlibDll.GetExportedSymbol("KeyValuesSystem").RCast<IKeyValuesSystem*(*)()>();
 	s_pPlaylistOverrideCount = g_EngineDll.Offset(0x22EFDD8).RCast<uint64*>();
 	s_pPlaylistOverrides = g_EngineDll.Offset(0x22EFDE0).RCast<PlaylistOverrideRecord_t*>();
+	s_pPlaylistOverridesDirty = g_EngineDll.Offset(0x22EFDC7).RCast<uint8*>();
 	s_pServerState = g_EngineDll.Offset(0x2659558).RCast<int*>();
 
 	g_pszCurrentPlaylist = g_EngineDll.Offset(0x2CC4A00).RCast<const char*>();

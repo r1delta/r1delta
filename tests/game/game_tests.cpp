@@ -77,6 +77,7 @@ int main()
 		VehicleViewClamp_RunTests();
 		WorldBorder_RunTests();
 		MilesBank_RunTests();
+		SoundStreamGate_RunTests();
 	}
 	catch (const std::exception& error)
 	{

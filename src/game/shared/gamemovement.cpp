@@ -107,12 +107,22 @@ int R2Wallrun_SuppressSameWallForOtherWall(const R2WallrunWallHistory_t& history
 		static_cast<const uint8*>(history.pSameWallDot) + 0x60);
 	const Vector* const pLastStart = reinterpret_cast<const Vector*>(pPlayer + history.lastStartPosOffset);
 
+	// Match native WallrunMove (client.dll+0x1D1E80 / server_local.dll+0x1532A0):
+	// compare normalized 2D horizontal wall normals (z = 0) against wallrun_sameWallDot.
+	const float flCandLen2D = sqrtf(normal.x * normal.x + normal.y * normal.y);
+	const float flCandNx = (flCandLen2D > 1e-6f) ? (normal.x / flCandLen2D) : 0.0f;
+	const float flCandNy = (flCandLen2D > 1e-6f) ? (normal.y / flCandLen2D) : 0.0f;
+
 	for (int i = 0; i < nCount; ++i)
 	{
 		const float* const pStored = reinterpret_cast<const float*>(
 			pPlayer + history.lastNormalOffset + static_cast<ptrdiff_t>(i) * 12);
 
-		const float flDot = pStored[0] * normal.x + pStored[1] * normal.y + pStored[2] * normal.z;
+		const float flStoredLen2D = sqrtf(pStored[0] * pStored[0] + pStored[1] * pStored[1]);
+		if (flStoredLen2D <= 1e-6f)
+			continue;
+
+		const float flDot = (pStored[0] / flStoredLen2D) * flCandNx + (pStored[1] / flStoredLen2D) * flCandNy;
 		if (flDot <= flDotThreshold)
 			continue;
 
@@ -288,6 +298,8 @@ ON_DLL_LOAD_CLIENT("client.dll", VR2MapsClientBindings, [](CModule&)
 });
 
 // client.dll: the same candidate test as server_local.dll+0x1532A0.
+// Unconditional so client prediction always matches server WallrunMove even
+// when R2PORT_WALLRUN_R2=0 opts out of the R2 wall-ray sweep.
 // INVENTED NAME: no Source or binary evidence (docs/NAMES.md)
 DECLARE_HOOK(Client_WallrunMove, "client.dll + 0x1D1E80 : 40 55 56 57 41 55 48 8D 6C 24 C1 48 81 EC B8 00 00 00",
 	[](auto& hook, void* pMove, void* pTrace, void* a3) -> bool
@@ -296,7 +308,7 @@ DECLARE_HOOK(Client_WallrunMove, "client.dll + 0x1D1E80 : 40 55 56 57 41 55 48 8
 		const bool bResult = hook.Original(pMove, pTrace, a3);
 		R2Wallrun_RestoreWallHistory(s_ClientWallHistory, pMove, nSaved);
 		return bResult;
-	}, [] { return !R2Wallrun_IsOptedOut(); });
+	}, [] { return !IsDedicated(); });
 
 ON_DLL_LOAD_CLIENT_RELIESON("client.dll", VR2MapsClientPatches, VR2MapsClientBindings, [](CModule&)
 {

@@ -228,6 +228,7 @@ typedef void (*HostCallback_t)(void);
 void Host_AddFrameCallback(const HostFrameCallback_t pCallback);
 void Host_AddInitCallback(const HostCallback_t pCallback);
 void Host_AddShutdownCallback(const HostCallback_t pCallback);
+void Host_AddPostShutdownCallback(const HostCallback_t pCallback);
 bool Host_IsInitialized();
 
 /* ==== CFRAMETIMER ===================================================================================================================================================== */

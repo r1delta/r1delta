@@ -14,16 +14,16 @@
 #include <cstring>
 
 ConVar r1d_border_enable("r1d_border_enable", "-1", FCVAR_REPLICATED,
-	"Diegetic world border: -1 = auto-enable on Kings Canyon (inside +-32760), 0 = off, 1 = force on.");
+	"Diegetic world border: -1 = auto-enable on Kings Canyon ([-31800, 64500]), 0 = off, 1 = force on.");
 ConVar r1d_border_shape("r1d_border_shape", "0", FCVAR_REPLICATED,
 	"World border shape: 0 = axis-aligned box (min/max X/Y), 1 = vertical cylinder / arena ring (center X/Y + radius).");
 ConVar r1d_border_min_x("r1d_border_min_x", "-31800", FCVAR_REPLICATED,
 	"World border box minimum X coordinate.");
-ConVar r1d_border_max_x("r1d_border_max_x", "31800", FCVAR_REPLICATED,
+ConVar r1d_border_max_x("r1d_border_max_x", "64500", FCVAR_REPLICATED,
 	"World border box maximum X coordinate.");
 ConVar r1d_border_min_y("r1d_border_min_y", "-31800", FCVAR_REPLICATED,
 	"World border box minimum Y coordinate.");
-ConVar r1d_border_max_y("r1d_border_max_y", "31800", FCVAR_REPLICATED,
+ConVar r1d_border_max_y("r1d_border_max_y", "64500", FCVAR_REPLICATED,
 	"World border box maximum Y coordinate.");
 ConVar r1d_border_center_x("r1d_border_center_x", "0", FCVAR_REPLICATED,
 	"World border cylinder/ring center X coordinate.");
@@ -108,12 +108,12 @@ static void WorldBorder_Preset_f(const CCommand& args)
 		r1d_border_enable.SetValue(1);
 		r1d_border_shape.SetValue(0);
 		r1d_border_min_x.SetValue(-31800.0f);
-		r1d_border_max_x.SetValue(31800.0f);
+		r1d_border_max_x.SetValue(64500.0f);
 		r1d_border_min_y.SetValue(-31800.0f);
-		r1d_border_max_y.SetValue(31800.0f);
+		r1d_border_max_y.SetValue(64500.0f);
 		r1d_border_vis_dist.SetValue(4800.0f);
 		r1d_border_color.SetValue("0 200 255");
-		Msg(eDLL_T::SERVER, "World border preset 'full': safe Kings Canyon box [-31800, 31800].\n");
+		Msg(eDLL_T::SERVER, "World border preset 'full': safe Kings Canyon box [-31800, 64500].\n");
 		return;
 	}
 

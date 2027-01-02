@@ -5,23 +5,32 @@
 //          which is scaled from the screen height: on 16:9 and wider displays
 //          the panel is narrower than the screen, so the right side of long
 //          center messages ("Your Titan's loadout will change for its next
-//          Titanfall.") is cut off. Widen the surface clip to the screen for
-//          the message paint only and restore the panel clip afterwards.
+//          Titanfall.") is cut off.
+//
+//          Crucially, CMatSystemSurface::DrawUnicodeChar buffers glyphs until
+//          DrawFlushText() (which normally runs later inside PopMakeCurrent(),
+//          where sub_18000A570 re-clips every buffered glyph against the active
+//          clip rect!). Therefore we MUST flush buffered text both before
+//          widening the clip and BEFORE restoring the panel clip afterwards.
 //=============================================================================//
 #include "core/stdafx.h"
 #include "core/init.h"
 
 namespace
 {
+typedef void (*DrawFlushText_t)(void*);
 typedef void (*GetScreenSize_t)(void*, int*, int*);
 typedef void (*GetClipRect_t)(void*, int*, int*, int*, int*);
 typedef void (*SetClipRect_t)(void*, int, int, int, int);
 
 void (*s_pChudMessagePaint)(void*);
 
-// TFO ISurface031 vtable slots (the 2017 interface has seven slots before
-// DrawSetTextFont; every observed slot is the 2013 SDK offset + 0x38):
-//   0x198 GetScreenSize, 0x4D0 GetClipRect, 0x4D8 SetClipRect.
+// CMatSystemSurface (VGUI_Surface031) vtable slots verified in vguimatsurface.dll:
+//   0x108 DrawFlushText (0x18000E180)
+//   0x198 GetScreenSize (0x18000F140)
+//   0x4D0 GetClipRect   (0x180012960)
+//   0x4D8 SetClipRect   (0x1800129A0)
+constexpr size_t ISURFACE_DRAW_FLUSH_TEXT = 0x108 / sizeof(void*);
 constexpr size_t ISURFACE_GET_SCREEN_SIZE = 0x198 / sizeof(void*);
 constexpr size_t ISURFACE_GET_CLIP_RECT = 0x4D0 / sizeof(void*);
 constexpr size_t ISURFACE_SET_CLIP_RECT = 0x4D8 / sizeof(void*);
@@ -44,6 +53,9 @@ bool HudMessage_ExpandClip(void* surface, int (&saved)[4], int& width, int& heig
 	reinterpret_cast<GetClipRect_t>(pVTable[ISURFACE_GET_CLIP_RECT])(surface, &saved[0], &saved[1], &saved[2], &saved[3]);
 	if (width <= 0 || height <= 0)
 		return false;
+
+	// Flush any pending text batched under the previous panel clip before widening.
+	reinterpret_cast<DrawFlushText_t>(pVTable[ISURFACE_DRAW_FLUSH_TEXT])(surface);
 	reinterpret_cast<SetClipRect_t>(pVTable[ISURFACE_SET_CLIP_RECT])(surface, 0, 0, width, height);
 	return true;
 }
@@ -51,6 +63,9 @@ bool HudMessage_ExpandClip(void* surface, int (&saved)[4], int& width, int& heig
 void HudMessage_RestoreClip(void* surface, const int (&saved)[4])
 {
 	void** const pVTable = *reinterpret_cast<void***>(surface);
+	// Flush all CHudMessage text while the full-screen clip rect is still active;
+	// otherwise PopMakeCurrent() will flush and clip every glyph against `saved`.
+	reinterpret_cast<DrawFlushText_t>(pVTable[ISURFACE_DRAW_FLUSH_TEXT])(surface);
 	reinterpret_cast<SetClipRect_t>(pVTable[ISURFACE_SET_CLIP_RECT])(surface, saved[0], saved[1], saved[2], saved[3]);
 }
 

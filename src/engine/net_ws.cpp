@@ -770,7 +770,10 @@ DECLARE_HOOK(NET_BufferToBufferDecompress, "engine.dll + 0x203780 : 48 89 5C 24 
 	{
 		const uint32 nDecoded = NetCompress_DecodeZstd(pBytes, nSourceLen, reinterpret_cast<uint8*>(pDest), static_cast<uint32>(*pDestLen));
 		if (nDecoded == 0)
+		{
+			*pDestLen = 0;
 			return false;
+		}
 		*pDestLen = nDecoded;
 		return true;
 	}

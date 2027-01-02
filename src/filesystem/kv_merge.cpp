@@ -24,6 +24,7 @@ enum class TokenType_t
 	VALUE,
 	OPEN,
 	CLOSE,
+	CONDITIONAL,
 	INVALID,
 };
 
@@ -38,48 +39,31 @@ class CTokenizer
 public:
 	explicit CTokenizer(std::string_view svText) : m_svText(svText) {}
 
+	Token_t Peek()
+	{
+		if (!m_bHasPeek)
+		{
+			m_Peek = ReadNext();
+			m_bHasPeek = true;
+		}
+		return m_Peek;
+	}
+
 	Token_t Next()
 	{
-		if (!SkipSpaceAndComments(m_Pos))
-			return { TokenType_t::INVALID, {} };
-
-		if (m_Pos >= m_svText.size())
-			return { TokenType_t::END, {} };
-
-		const char c = m_svText[m_Pos++];
-
-		if (c == '{')
-			return { TokenType_t::OPEN, {} };
-		if (c == '}')
-			return { TokenType_t::CLOSE, {} };
-		if (c == '"')
-			return ParseQuoted();
-
-		std::string svValue(1, c);
-
-		while (m_Pos < m_svText.size())
+		if (m_bHasPeek)
 		{
-			const char cNext = m_svText[m_Pos];
-
-			if (std::isspace(static_cast<unsigned char>(cNext)) || cNext == '{' || cNext == '}')
-				break;
-			if (cNext == '/' && m_Pos + 1 < m_svText.size()
-				&& (m_svText[m_Pos + 1] == '/' || m_svText[m_Pos + 1] == '*'))
-			{
-				break;
-			}
-
-			svValue.push_back(cNext);
-			++m_Pos;
+			m_bHasPeek = false;
+			return std::move(m_Peek);
 		}
-
-		return { TokenType_t::VALUE, std::move(svValue) };
+		return ReadNext();
 	}
 
 	// Reads a '#base' / '#include' line starting at the current position.
 	// 'svLine' receives the line without its line break.
 	bool ReadDirective(std::string& svLine)
 	{
+		m_bHasPeek = false;
 		if (m_Pos >= m_svText.size() || m_svText[m_Pos] != '#')
 			return false;
 
@@ -133,6 +117,63 @@ public:
 	size_t m_Pos = 0;
 
 private:
+	Token_t ReadNext()
+	{
+		if (!SkipSpaceAndComments(m_Pos))
+			return { TokenType_t::INVALID, {} };
+
+		if (m_Pos >= m_svText.size())
+			return { TokenType_t::END, {} };
+
+		const char c = m_svText[m_Pos++];
+
+		if (c == '{')
+			return { TokenType_t::OPEN, {} };
+		if (c == '}')
+			return { TokenType_t::CLOSE, {} };
+		if (c == '"')
+			return ParseQuoted();
+		if (c == '[')
+			return ParseConditional();
+
+		std::string svValue(1, c);
+
+		while (m_Pos < m_svText.size())
+		{
+			const char cNext = m_svText[m_Pos];
+
+			if (std::isspace(static_cast<unsigned char>(cNext)) || cNext == '{' || cNext == '}' || cNext == '[')
+				break;
+			if (cNext == '/' && m_Pos + 1 < m_svText.size()
+				&& (m_svText[m_Pos + 1] == '/' || m_svText[m_Pos + 1] == '*'))
+			{
+				break;
+			}
+
+			svValue.push_back(cNext);
+			++m_Pos;
+		}
+
+		return { TokenType_t::VALUE, std::move(svValue) };
+	}
+
+	Token_t ParseConditional()
+	{
+		const size_t nStart = m_Pos;
+		while (m_Pos < m_svText.size() && m_svText[m_Pos] != ']' && m_svText[m_Pos] != '\n')
+			++m_Pos;
+
+		if (m_Pos >= m_svText.size() || m_svText[m_Pos] != ']')
+			return { TokenType_t::INVALID, {} };
+
+		std::string svExpr(m_svText.data() + nStart, m_Pos - nStart);
+		++m_Pos; // consume ']'
+		return { TokenType_t::CONDITIONAL, std::move(svExpr) };
+	}
+
+	// Preserve raw backslash sequences matching Source KeyValues' default
+	// m_bHasEscapeSequences = false (so Windows paths like models\weapons\x.mdl
+	// are never doubled), while respecting \" and \\ before a closing quote.
 	Token_t ParseQuoted()
 	{
 		std::string svValue;
@@ -143,33 +184,28 @@ private:
 
 			if (c == '"')
 				return { TokenType_t::VALUE, std::move(svValue) };
-			if (c != '\\')
-			{
-				svValue.push_back(c);
-				continue;
-			}
-			if (m_Pos >= m_svText.size())
-				return { TokenType_t::INVALID, {} };
 
-			const char cEscaped = m_svText[m_Pos++];
-			switch (cEscaped)
+			if (c == '\\' && m_Pos < m_svText.size())
 			{
-			case '\\': svValue.push_back('\\'); break;
-			case '"': svValue.push_back('"'); break;
-			case 'n': svValue.push_back('\n'); break;
-			case 'r': svValue.push_back('\r'); break;
-			case 't': svValue.push_back('\t'); break;
-			default:
-				svValue.push_back('\\');
-				svValue.push_back(cEscaped);
-				break;
+				const char cNext = m_svText[m_Pos];
+				if (cNext == '"' || cNext == '\\')
+				{
+					svValue.push_back(c);
+					svValue.push_back(cNext);
+					++m_Pos;
+					continue;
+				}
 			}
+
+			svValue.push_back(c);
 		}
 
 		return { TokenType_t::INVALID, {} };
 	}
 
 	std::string_view m_svText;
+	bool m_bHasPeek = false;
+	Token_t m_Peek;
 };
 
 struct Document_t
@@ -179,17 +215,128 @@ struct Document_t
 	bool m_bHasRoot = false;
 };
 
-std::string EscapeValue(const std::string& svValue)
+// Source KeyValues conditional evaluator for PC Win32/Win64.
+bool EvalConditionalSymbol(const std::string_view svSym)
+{
+	auto eq = [](const std::string_view a, const std::string_view b)
+	{
+		if (a.size() != b.size())
+			return false;
+		for (size_t i = 0; i < a.size(); ++i)
+		{
+			if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i])))
+				return false;
+		}
+		return true;
+	};
+
+	return eq(svSym, "$WIN32") || eq(svSym, "$WINDOWS") || eq(svSym, "$PC") || eq(svSym, "$WIN64");
+}
+
+bool EvalConditionalExpr(const std::string_view svExpr, size_t& nPos);
+
+bool EvalConditionalPrimary(const std::string_view svExpr, size_t& nPos)
+{
+	while (nPos < svExpr.size() && std::isspace(static_cast<unsigned char>(svExpr[nPos])))
+		++nPos;
+	if (nPos >= svExpr.size())
+		return false;
+
+	if (svExpr[nPos] == '!')
+	{
+		++nPos;
+		return !EvalConditionalPrimary(svExpr, nPos);
+	}
+	if (svExpr[nPos] == '(')
+	{
+		++nPos;
+		const bool bVal = EvalConditionalExpr(svExpr, nPos);
+		while (nPos < svExpr.size() && std::isspace(static_cast<unsigned char>(svExpr[nPos])))
+			++nPos;
+		if (nPos < svExpr.size() && svExpr[nPos] == ')')
+			++nPos;
+		return bVal;
+	}
+
+	const size_t nStart = nPos;
+	while (nPos < svExpr.size())
+	{
+		const unsigned char c = static_cast<unsigned char>(svExpr[nPos]);
+		if (std::isspace(c) || c == '&' || c == '|' || c == ')' || c == '!')
+			break;
+		++nPos;
+	}
+	return EvalConditionalSymbol(svExpr.substr(nStart, nPos - nStart));
+}
+
+bool EvalConditionalAnd(const std::string_view svExpr, size_t& nPos)
+{
+	bool bVal = EvalConditionalPrimary(svExpr, nPos);
+	for (;;)
+	{
+		while (nPos < svExpr.size() && std::isspace(static_cast<unsigned char>(svExpr[nPos])))
+			++nPos;
+		if (nPos + 1 < svExpr.size() && svExpr[nPos] == '&' && svExpr[nPos + 1] == '&')
+		{
+			nPos += 2;
+			const bool bRhs = EvalConditionalPrimary(svExpr, nPos);
+			bVal = bVal && bRhs;
+		}
+		else
+		{
+			break;
+		}
+	}
+	return bVal;
+}
+
+bool EvalConditionalExpr(const std::string_view svExpr, size_t& nPos)
+{
+	bool bVal = EvalConditionalAnd(svExpr, nPos);
+	for (;;)
+	{
+		while (nPos < svExpr.size() && std::isspace(static_cast<unsigned char>(svExpr[nPos])))
+			++nPos;
+		if (nPos + 1 < svExpr.size() && svExpr[nPos] == '|' && svExpr[nPos + 1] == '|')
+		{
+			nPos += 2;
+			const bool bRhs = EvalConditionalAnd(svExpr, nPos);
+			bVal = bVal || bRhs;
+		}
+		else
+		{
+			break;
+		}
+	}
+	return bVal;
+}
+
+bool EvalConditional(const std::string_view svExpr)
+{
+	size_t nPos = 0;
+	return EvalConditionalExpr(svExpr, nPos);
+}
+
+// Writes a quoted KV token without doubling literal backslashes (matching
+// Source KeyValues' m_bHasEscapeSequences = false), while escaping raw
+// control chars and unescaped quotes so output always parses back cleanly.
+std::string EscapeToken(const std::string& svValue)
 {
 	std::string svOut;
 	svOut.reserve(svValue.size());
 
-	for (const char c : svValue)
+	for (size_t i = 0; i < svValue.size(); ++i)
 	{
+		const char c = svValue[i];
+		if (c == '\\' && i + 1 < svValue.size() && (svValue[i + 1] == '"' || svValue[i + 1] == '\\'))
+		{
+			svOut.push_back(c);
+			svOut.push_back(svValue[++i]);
+			continue;
+		}
 		switch (c)
 		{
 		case '"': svOut += "\\\""; break;
-		case '\\': svOut += "\\\\"; break;
 		case '\n': svOut += "\\n"; break;
 		case '\r': svOut += "\\r"; break;
 		case '\t': svOut += "\\t"; break;
@@ -237,11 +384,27 @@ bool ParseBlockBody(CTokenizer& in, Node_t& block, std::string& svError)
 
 		if (value.m_Type == TokenType_t::VALUE)
 		{
-			Node_t child;
-			child.m_Name = svKey;
-			child.m_Value = std::move(value.m_Value);
-			block.m_Children.push_back(std::move(child));
+			bool bKeep = true;
+			if (in.Peek().m_Type == TokenType_t::CONDITIONAL)
+			{
+				const Token_t cond = in.Next();
+				bKeep = EvalConditional(cond.m_Value);
+			}
+			if (bKeep)
+			{
+				Node_t child;
+				child.m_Name = svKey;
+				child.m_Value = std::move(value.m_Value);
+				block.m_Children.push_back(std::move(child));
+			}
 			continue;
+		}
+
+		bool bKeepBlock = true;
+		if (value.m_Type == TokenType_t::CONDITIONAL)
+		{
+			bKeepBlock = EvalConditional(value.m_Value);
+			value = in.Next();
 		}
 
 		if (value.m_Type == TokenType_t::OPEN)
@@ -253,7 +416,8 @@ bool ParseBlockBody(CTokenizer& in, Node_t& block, std::string& svError)
 			if (!ParseBlockBody(in, child, svError))
 				return false;
 
-			block.m_Children.push_back(std::move(child));
+			if (bKeepBlock)
+				block.m_Children.push_back(std::move(child));
 			continue;
 		}
 
@@ -359,12 +523,17 @@ bool ParseDocument(std::string_view svText, Document_t& doc, bool bKeepDirective
 	}
 }
 
-Node_t* FindChild(Node_t& parent, const std::string_view svName)
+Node_t* FindChildNth(Node_t& parent, const std::string_view svName, const size_t nOccurrence)
 {
+	size_t nSeen = 0;
 	for (Node_t& child : parent.m_Children)
 	{
 		if (SameName(child.m_Name, svName))
-			return &child;
+		{
+			if (nSeen == nOccurrence)
+				return &child;
+			++nSeen;
+		}
 	}
 
 	return nullptr;
@@ -372,9 +541,17 @@ Node_t* FindChild(Node_t& parent, const std::string_view svName)
 
 void MergeNode(Node_t& dst, const Node_t& src)
 {
-	for (const Node_t& source : src.m_Children)
+	for (size_t i = 0; i < src.m_Children.size(); ++i)
 	{
-		Node_t* const existing = FindChild(dst, source.m_Name);
+		const Node_t& source = src.m_Children[i];
+		size_t nOccurrence = 0;
+		for (size_t j = 0; j < i; ++j)
+		{
+			if (SameName(src.m_Children[j].m_Name, source.m_Name))
+				++nOccurrence;
+		}
+
+		Node_t* const existing = FindChildNth(dst, source.m_Name, nOccurrence);
 
 		if (!existing)
 		{
@@ -408,13 +585,13 @@ void WriteNode(std::string& svOut, const Node_t& node, size_t nDepth)
 {
 	WriteIndent(svOut, nDepth);
 	svOut += '"';
-	svOut += node.m_Name;
+	svOut += EscapeToken(node.m_Name);
 	svOut += "\"";
 
 	if (!node.m_bBlock)
 	{
 		svOut += "\t\t\"";
-		svOut += EscapeValue(node.m_Value);
+		svOut += EscapeToken(node.m_Value);
 		svOut += "\"\n";
 		return;
 	}
@@ -489,11 +666,24 @@ bool IsOverrideTarget(const std::string_view svNormalizedPath)
 	if (svNormalizedPath == "playlists.txt")
 		return true;
 
+	// Plaintext weapon KeyValues (.txt only; .ctx files are ICE-encrypted binary).
 	if (StartsWith(svNormalizedPath, "scripts\\weapons\\"))
 	{
 		const std::string_view svRest = svNormalizedPath.substr(sizeof("scripts\\weapons\\") - 1);
 		return svRest.find('\\') == std::string_view::npos
-			&& (HasNameBeforeExtension(svNormalizedPath, ".txt") || HasNameBeforeExtension(svNormalizedPath, ".ctx"));
+			&& HasNameBeforeExtension(svNormalizedPath, ".txt");
+	}
+
+	// Engine fallback weapon KV path: scripts/<weapon>.txt (excluding weapon_manifest.txt).
+	if (StartsWith(svNormalizedPath, "scripts\\"))
+	{
+		const std::string_view svRest = svNormalizedPath.substr(sizeof("scripts\\") - 1);
+		if (svRest.find('\\') == std::string_view::npos
+			&& svNormalizedPath != "scripts\\weapon_manifest.txt"
+			&& HasNameBeforeExtension(svNormalizedPath, ".txt"))
+		{
+			return true;
+		}
 	}
 
 	if (StartsWith(svNormalizedPath, "scripts\\players\\"))

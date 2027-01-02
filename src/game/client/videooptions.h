@@ -9,5 +9,16 @@
 // The 2015 client does the same (0x4473F6 to 0x447464).
 inline CMemory g_pVideoOptionsApplyModelDetail;
 
+inline void** g_ppEngineMatSystemSurface = nullptr; // engine + 0x22FB6E8
+inline void** g_ppEngineClientDLL = nullptr;        // engine + 0x1ED9178
+inline void** g_ppClientBaseModPanel = nullptr;     // client + 0xC77BF0
+inline void** g_ppClientVGuiPanel = nullptr;        // client + 0xC7CEF8
+inline void** g_ppClientVGuiSurface = nullptr;      // client + 0xC7CF00
+
+// Called before uiscript_reset (client.dll + 0x362FD0) to sync CBaseModPanel bounds
+// to the current backbuffer size before ScriptMenus are recreated.
+void VideoOptions_OnBeforeUIScriptReset();
+void VideoOptions_OnAfterUIScriptReset();
+
 
 #endif // VIDEOOPTIONS_H

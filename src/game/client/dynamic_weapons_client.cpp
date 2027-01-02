@@ -9,6 +9,9 @@
 #include "engine/host.h"
 #include "engine/baseclientstate.h"
 #include "engine/filesystem_engine.h"
+#include "filesystem/addonmanager.h"
+#include "filesystem/basefilesystem.h"
+#include "filesystem/filecache.h"
 #include "game/client/dynamic_weapons_client.h"
 #include "game/shared/dynamic_weapons.h"
 #include "game/shared/dynamic_weapons_registry.h"
@@ -31,9 +34,37 @@ static RecvTable* g_pClientWeaponRecvTable;
 static void* const* g_pClientWeaponVTables[5];
 static RecvProp* g_pClientProjectileWeaponIdProp;
 static RecvProp* g_pClientProjectileTrailWeaponIdProp;
+// client.dll weapon KV cache & native reparse helpers (verified from weapon_reparse @ 0x36BE70)
+static void(*v_ClientWeaponInfo_ResetEntry)(void* pInfo);
+static void(*v_ClientWeapon_RefreshLocalPlayerHud)();
+static void(*v_ClientWeapon_SetSuppressSyncOpens)(bool bSuppress);
+static void(*v_ClientWeapon_ParseSprings)(void* pFileSystem);
+static void*(*v_ClientWeapon_ReadKV)(void* pFileSystem, const char* pszWeaponName, const char* pszEncKey);
+static void(*v_ClientWeapon_ReloadHandles)(uint16 nSlot);
+static void(*v_ClientWeapon_UpdateLiveEntities)();
+static void** g_ppClientGameRules;            // client.dll + 0xC70238
+static void** g_ppClientFileSystem;           // client.dll + 0xC702B8
+static void*** g_pppClientWeaponInfoBase;     // client.dll + 0xB8E9E8
+static uint16* g_pnClientWeaponInfoCount;     // client.dll + 0xB8EA02 (WORD1(qword_180B8EA00))
+static uint8* g_pbClientWeaponSpringsParsed;  // client.dll + 0xC7D246
+static int* g_pnClientWeaponSpringsCount;     // client.dll + 0xC7D258
+static uint64 s_nClientWeaponCacheRevision = 0;
+static uint64 s_nClientWeaponCacheStamp = 0;
 
+#include <cstring>
 #include <memory>
 #include <mutex>
+
+constexpr size_t CLIENT_WEAPON_INFO_PARSED_OFFSET = 0x0A;
+constexpr size_t CLIENT_WEAPON_INFO_HUD_LOADED_OFFSET = 0x0B;
+constexpr size_t CLIENT_WEAPON_INFO_PRECACHED_OFFSET = 0x0C;
+constexpr size_t CLIENT_WEAPON_INFO_CLASSNAME_OFFSET = 0x0D;
+constexpr size_t CLIENT_WEAPON_INFO_HANDLE_OFFSETS[] = { 0x208, 0x260, 0x2B8, 0x310 };
+constexpr size_t CLIENT_GAMERULES_GET_ENCKEY_VTABLE_INDEX = 0xD0 / sizeof(void*);
+constexpr size_t CLIENT_WEAPON_INFO_PARSE_VTABLE_INDEX = 0x08 / sizeof(void*);
+constexpr int CLIENT_LEVEL_TYPE_LOBBY = 1;
+constexpr uint64 CLIENT_WEAPON_STAMP_FNV_OFFSET = 14695981039346656037ULL;
+constexpr uint64 CLIENT_WEAPON_STAMP_FNV_PRIME = 1099511628211ULL;
 
 // C_WeaponX: allocated size and the five interface vtables set in its constructor.
 constexpr size_t CLIENT_WEAPON_SIZE = 0x31F0;
@@ -365,6 +396,229 @@ static void ClientWeapon_PublishIdMap(const DynamicWeaponsRoster_t& roster)
 	s_ClientIdMap.Publish(std::move(table));
 }
 
+static bool ClientWeapon_IsOutOfMatch()
+{
+	if (!g_pClientState)
+		return true;
+
+	const SIGNONSTATE state = g_pClientState->GetSignonState();
+	if (state == SIGNONSTATE::SIGNONSTATE_NONE || state < SIGNONSTATE::SIGNONSTATE_SPAWN)
+		return true;
+
+	return g_pClientState->m_nLevelType == CLIENT_LEVEL_TYPE_LOBBY;
+}
+
+static void ClientWeapon_HashU64(uint64& nHash, const uint64 nValue)
+{
+	nHash ^= nValue;
+	nHash *= CLIENT_WEAPON_STAMP_FNV_PRIME;
+}
+
+static void ClientWeapon_HashString(uint64& nHash, const char* const pszText)
+{
+	if (!pszText)
+		return;
+
+	for (const unsigned char* p = reinterpret_cast<const unsigned char*>(pszText); *p; ++p)
+	{
+		nHash ^= *p;
+		nHash *= CLIENT_WEAPON_STAMP_FNV_PRIME;
+	}
+}
+
+static void ClientWeapon_HashFileStamp(uint64& nHash, const char* const pszRelativePath)
+{
+	ClientWeapon_HashString(nHash, pszRelativePath);
+
+	char szNorm[MODFILE_MAX_PATH];
+	char szResolved[MODFILE_MAX_PATH];
+	if (CModFileCache::NormalizePath(pszRelativePath, szNorm, sizeof(szNorm)) > 0
+		&& ModFileCache().Resolve(szNorm, szResolved, sizeof(szResolved)))
+	{
+		WIN32_FILE_ATTRIBUTE_DATA attr = {};
+		if (GetFileAttributesExA(szResolved, GetFileExInfoStandard, &attr))
+		{
+			const uint64 nTime = (static_cast<uint64>(attr.ftLastWriteTime.dwHighDateTime) << 32)
+				| static_cast<uint64>(attr.ftLastWriteTime.dwLowDateTime);
+			const uint64 nSize = (static_cast<uint64>(attr.nFileSizeHigh) << 32)
+				| static_cast<uint64>(attr.nFileSizeLow);
+			ClientWeapon_HashU64(nHash, nTime);
+			ClientWeapon_HashU64(nHash, nSize);
+		}
+	}
+
+	if (g_pFullFileSystem)
+	{
+		const int64 nFsSize = g_pFullFileSystem->Size(pszRelativePath, "GAME");
+		if (nFsSize >= 0)
+			ClientWeapon_HashU64(nHash, static_cast<uint64>(nFsSize));
+	}
+}
+
+static void ClientWeapon_HashWeaponScriptStamp(uint64& nHash, const char* const pszWeaponName)
+{
+	if (!pszWeaponName || !pszWeaponName[0])
+		return;
+
+	char szPath[MODFILE_MAX_PATH];
+	snprintf(szPath, sizeof(szPath), "scripts/weapons/%s.txt", pszWeaponName);
+	ClientWeapon_HashFileStamp(nHash, szPath);
+
+	snprintf(szPath, sizeof(szPath), "overrides/scripts/weapons/%s.txt", pszWeaponName);
+	ClientWeapon_HashFileStamp(nHash, szPath);
+
+	snprintf(szPath, sizeof(szPath), "scripts/weapons/%s.ctx", pszWeaponName);
+	ClientWeapon_HashFileStamp(nHash, szPath);
+}
+
+static uint64 ClientWeapon_ComputeContentStamp(const DynamicWeaponsRoster_t* const pRoster)
+{
+	uint64 nHash = CLIENT_WEAPON_STAMP_FNV_OFFSET;
+	ClientWeapon_HashU64(nHash, Addons_GetRevision());
+
+	if (pRoster)
+		ClientWeapon_HashString(nHash, pRoster->m_Token.c_str());
+
+	ClientWeapon_HashFileStamp(nHash, "scripts/weapon_manifest.txt");
+	ClientWeapon_HashFileStamp(nHash, "scripts/weapons/springs.txt");
+
+	if (g_pppClientWeaponInfoBase && g_pnClientWeaponInfoCount)
+	{
+		void** const pEntries = *g_pppClientWeaponInfoBase;
+		const uint16 nCount = *g_pnClientWeaponInfoCount;
+		for (uint16 i = 0; pEntries && i < nCount; ++i)
+		{
+			const uint8* const pInfo = static_cast<const uint8*>(pEntries[3u * i + 2u]);
+			if (pInfo && pInfo[CLIENT_WEAPON_INFO_CLASSNAME_OFFSET] != 0)
+				ClientWeapon_HashWeaponScriptStamp(nHash, reinterpret_cast<const char*>(pInfo + CLIENT_WEAPON_INFO_CLASSNAME_OFFSET));
+		}
+	}
+
+	if (pRoster)
+	{
+		for (const std::string& svName : pRoster->m_Names)
+			ClientWeapon_HashWeaponScriptStamp(nHash, svName.c_str());
+	}
+
+	return nHash;
+}
+
+static bool ClientWeapon_InfoHasLoadedHandles(const uint8* const pInfo)
+{
+	for (const size_t nOffset : CLIENT_WEAPON_INFO_HANDLE_OFFSETS)
+	{
+		void* pHandle = nullptr;
+		std::memcpy(&pHandle, pInfo + nOffset, sizeof(pHandle));
+		if (pHandle != nullptr)
+			return true;
+	}
+	return false;
+}
+
+// Executes the exact client-local weapon reparse sequence from client.dll+0x36BE70
+// (weapon_reparse), omitting its unconditional engine->ServerCmd("weapon_reparse_server")
+// call so lobby/remote connections never emit a cheat command over the network.
+static void ClientWeapon_ReparseLiveCache()
+{
+	void* const pGameRules = g_ppClientGameRules ? *g_ppClientGameRules : nullptr;
+	void* const pFileSystem = g_ppClientFileSystem ? *g_ppClientFileSystem : nullptr;
+	if (!pGameRules || !pFileSystem)
+		return;
+
+	if (v_ClientWeapon_RefreshLocalPlayerHud)
+		v_ClientWeapon_RefreshLocalPlayerHud();
+
+	if (v_ClientWeapon_SetSuppressSyncOpens)
+		v_ClientWeapon_SetSuppressSyncOpens(true);
+
+	if (g_pnClientWeaponSpringsCount)
+		*g_pnClientWeaponSpringsCount = 0;
+	if (g_pbClientWeaponSpringsParsed)
+		*g_pbClientWeaponSpringsParsed = 0;
+	if (v_ClientWeapon_ParseSprings)
+		v_ClientWeapon_ParseSprings(pFileSystem);
+
+	void** const pEntries = *g_pppClientWeaponInfoBase;
+	const uint16 nCount = *g_pnClientWeaponInfoCount;
+	using GetEncKeyFn_t = const char*(*)(void* pGameRules);
+	using ParseWeaponFn_t = void(*)(void* pInfo, void* pKV, const char* pszWeaponName);
+
+	for (uint16 i = 0; pEntries && i < nCount; ++i)
+	{
+		uint8* const pInfo = static_cast<uint8*>(pEntries[3u * i + 2u]);
+		if (!pInfo || pInfo[CLIENT_WEAPON_INFO_CLASSNAME_OFFSET] == 0)
+			continue;
+
+		const bool bHadHandles = ClientWeapon_InfoHasLoadedHandles(pInfo);
+		if (v_ClientWeaponInfo_ResetEntry)
+			v_ClientWeaponInfo_ResetEntry(pInfo);
+
+		const char* const pszClassName = reinterpret_cast<const char*>(pInfo + CLIENT_WEAPON_INFO_CLASSNAME_OFFSET);
+		void* const* const pRulesVTable = *static_cast<void* const* const*>(pGameRules);
+		const auto pfnGetEncKey = reinterpret_cast<GetEncKeyFn_t>(pRulesVTable[CLIENT_GAMERULES_GET_ENCKEY_VTABLE_INDEX]);
+		const char* const pszEncKey = pfnGetEncKey ? pfnGetEncKey(pGameRules) : nullptr;
+
+		void* const pKV = v_ClientWeapon_ReadKV ? v_ClientWeapon_ReadKV(pFileSystem, pszClassName, pszEncKey) : nullptr;
+		if (pKV)
+		{
+			void* const* const pInfoVTable = *reinterpret_cast<void* const* const*>(pInfo);
+			const auto pfnParse = reinterpret_cast<ParseWeaponFn_t>(pInfoVTable[CLIENT_WEAPON_INFO_PARSE_VTABLE_INDEX]);
+			pfnParse(pInfo, pKV, pszClassName);
+			pInfo[CLIENT_WEAPON_INFO_PRECACHED_OFFSET] = 0;
+		}
+
+		if (bHadHandles && v_ClientWeapon_ReloadHandles)
+			v_ClientWeapon_ReloadHandles(i);
+	}
+
+	if (v_ClientWeapon_UpdateLiveEntities)
+		v_ClientWeapon_UpdateLiveEntities();
+
+	if (v_ClientWeapon_SetSuppressSyncOpens)
+		v_ClientWeapon_SetSuppressSyncOpens(false);
+}
+
+static void ClientWeapon_InvalidateWeaponInfoCache(const uint64 nNewStamp)
+{
+	if (!g_pppClientWeaponInfoBase || !g_pnClientWeaponInfoCount)
+		return;
+
+	void** const pEntries = *g_pppClientWeaponInfoBase;
+	const uint16 nCount = *g_pnClientWeaponInfoCount;
+	const bool bCanReparseLive = g_ppClientGameRules && *g_ppClientGameRules
+		&& g_ppClientFileSystem && *g_ppClientFileSystem && ClientWeapon_IsOutOfMatch();
+
+	if (pEntries && nCount > 0)
+	{
+		for (uint16 i = 0; i < nCount; ++i)
+		{
+			uint8* const pInfo = static_cast<uint8*>(pEntries[3u * i + 2u]);
+			if (!pInfo)
+				continue;
+			if (!bCanReparseLive && v_ClientWeaponInfo_ResetEntry)
+				v_ClientWeaponInfo_ResetEntry(pInfo);
+			pInfo[CLIENT_WEAPON_INFO_PARSED_OFFSET] = 0;
+			pInfo[CLIENT_WEAPON_INFO_HUD_LOADED_OFFSET] = 0;
+			pInfo[CLIENT_WEAPON_INFO_PRECACHED_OFFSET] = 0;
+		}
+	}
+
+	if (bCanReparseLive)
+	{
+		ClientWeapon_ReparseLiveCache();
+	}
+	else
+	{
+		if (g_pnClientWeaponSpringsCount)
+			*g_pnClientWeaponSpringsCount = 0;
+		if (g_pbClientWeaponSpringsParsed)
+			*g_pbClientWeaponSpringsParsed = 0;
+	}
+
+	s_nClientWeaponCacheRevision = Addons_GetRevision();
+	s_nClientWeaponCacheStamp = nNewStamp;
+}
+
 //-----------------------------------------------------------------------------
 // Purpose: DynamicWeapons_PublishRosterToken's client half: registers what
 //          'roster' adds and adopts its network order. Before the client
@@ -377,6 +631,13 @@ static bool ClientWeapon_Prepare(const DynamicWeaponsRoster_t& roster, std::stri
 
 	if (!s_bClientRegistered)
 		return true;
+
+	const uint64 nStamp = ClientWeapon_ComputeContentStamp(&roster);
+	if (ClientWeapon_IsOutOfMatch()
+		&& (s_nClientWeaponCacheRevision != Addons_GetRevision() || s_nClientWeaponCacheStamp != nStamp))
+	{
+		ClientWeapon_InvalidateWeaponInfoCache(nStamp);
+	}
 
 	if (!ClientWeapon_RegisterMissing(roster, svError))
 		return false;
@@ -392,19 +653,21 @@ static bool ClientWeapon_Prepare(const DynamicWeaponsRoster_t& roster, std::stri
 
 //-----------------------------------------------------------------------------
 // Purpose: applies an addon selection change without a restart: while out of
-//          a game the client registers the classes of the new manifest and
-//          publishes its roster token at once; during a connection the server
-//          keeps the roster it signed the client on with, so the change takes
-//          effect on the next connect or new game (which publish it anyway).
+//          a match (disconnected or on mp_lobby) the client reparses weapon
+//          scripts, registers new classes and publishes its roster token at
+//          once; during a real match the server keeps the roster it signed the
+//          client on with, so the change takes effect on the next connect.
 //-----------------------------------------------------------------------------
 static void ClientWeapon_OnAddonsChanged()
 {
-	if (g_pClientState && g_pClientState->GetSignonState() != SIGNONSTATE::SIGNONSTATE_NONE)
+	if (!ClientWeapon_IsOutOfMatch())
 	{
 		Msg(eDLL_T::CLIENT, "R1Delta dynamic weapons: the addon selection changed; the roster updates on the next connect or game\n");
 		return;
 	}
 
+	const uint64 nStamp = ClientWeapon_ComputeContentStamp(nullptr);
+	ClientWeapon_InvalidateWeaponInfoCache(nStamp);
 	DynamicWeapons_PublishRosterToken();
 }
 
@@ -459,6 +722,23 @@ ON_DLL_LOAD_CLIENT("client.dll", DynamicWeaponClientBindings, [](CModule& module
 	// name, the RecvProp's first field.
 	g_pClientProjectileWeaponIdProp = Module_CheckedRVA(module, 0x48739F, "48 89 05 5A 26 40 01").ResolveRelativeAddress(3, 7).RCast<RecvProp*>();
 	g_pClientProjectileTrailWeaponIdProp = Module_CheckedRVA(module, 0x489788, "48 89 05 C1 FF 3F 01").ResolveRelativeAddress(3, 7).RCast<RecvProp*>();
+	// Verify weapon_reparse (0x36BE70) and bind its client-local reparse helpers.
+	Module_CheckedRVA(module, 0x36BE70, "48 83 EC 38 E8 C7 01 11 00 48 8B 0D 58 44 90 00 48 8D 15 E1 8E 55 00 41");
+	Module_CheckedRVA(module, 0x368060, "40 53 48 83 EC 20 48 8B 91 60 02 00 00 48 8B D9 48 85 D2 74").GetPtr(v_ClientWeaponInfo_ResetEntry);
+	Module_CheckedRVA(module, 0x47C040, "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 44 0F B6 05 80 44 7F 00 48").GetPtr(v_ClientWeapon_RefreshLocalPlayerHud);
+	Module_CheckedRVA(module, 0x34DEC0, "40 57 48 83 EC 30 48 C7 44 24 20 FE FF FF FF 48 89 5C 24 40 0F B6 D9 8B").GetPtr(v_ClientWeapon_SetSuppressSyncOpens);
+	Module_CheckedRVA(module, 0x6875C0, "41 56 48 83 EC 40 48 C7 44 24 20 FE FF FF FF 48 89 5C 24 50 48 89 6C 24").GetPtr(v_ClientWeapon_ParseSprings);
+	Module_CheckedRVA(module, 0x687BD0, "48 89 5C 24 08 48 89 74 24 10 57 48 81 EC 20 01 00 00 49 8B D8 48 8B FA").GetPtr(v_ClientWeapon_ReadKV);
+	Module_CheckedRVA(module, 0x368000, "40 53 48 83 EC 20 0F B7 C1 48 8D 0C 40 48 8B 05 D4 69 82 00 48 8B 5C C8").GetPtr(v_ClientWeapon_ReloadHandles);
+	Module_CheckedRVA(module, 0x36BD80, "40 57 48 83 EC 20 48 8B 3D CB 69 9A 00 48 85 FF 0F 84 CC 00 00 00 48 89").GetPtr(v_ClientWeapon_UpdateLiveEntities);
+	g_ppClientGameRules = module.Offset(0xC70238).RCast<void**>();
+	g_ppClientFileSystem = module.Offset(0xC702B8).RCast<void**>();
+	g_pppClientWeaponInfoBase = module.Offset(0xB8E9E8).RCast<void***>();
+	g_pnClientWeaponInfoCount = module.Offset(0xB8EA02).RCast<uint16*>();
+	g_pbClientWeaponSpringsParsed = module.Offset(0xC7D246).RCast<uint8*>();
+	g_pnClientWeaponSpringsCount = module.Offset(0xC7D258).RCast<int*>();
+	s_nClientWeaponCacheRevision = Addons_GetRevision();
+	s_nClientWeaponCacheStamp = 0;
 	s_ClientRegistry = { "client", g_pClientWeaponRegistry, v_ClientWeaponRegistry__Insert, v_ClientCrt_strdup };
 	DynamicWeapons_SetClientPrepare(&ClientWeapon_Prepare);
 	Host_AddInitCallback(&DynamicWeapons_PublishRosterToken);

@@ -21,13 +21,14 @@ constexpr uint64 ADDONS_MAX_OVERRIDE_SIZE = 8 * 1024 * 1024;
 
 static std::mutex s_AddonsMutex;
 static std::filesystem::path s_ModDir;
-static void (*s_pfnApply)() = nullptr;
+static bool (*s_pfnApply)() = nullptr;
+static void (*s_pfnScriptReload)() = nullptr;
 // The list Addons_GetList/Addons_Apply last reconciled, so the override
 // reader never has to reconcile (or invalidate its own cache) on every open.
 static vector<AddonListEntry_t> s_LastEntries;
 static bool s_bHasLastEntries = false;
 static std::atomic<uint64> s_nRevision{ 1 };
-
+static std::atomic<bool> s_bMountFailure{ false };
 static void AddonManager_BumpRevision()
 {
 	s_nRevision.fetch_add(1, std::memory_order_acq_rel);
@@ -49,16 +50,40 @@ static bool AddonManager_IsArchiveName(const std::string_view svName)
 	return svName.size() > nExtLen && AddonManager_EqualsNoCase(svName.substr(svName.size() - nExtLen), ADDONS_ARCHIVE_EXTENSION);
 }
 
+enum class AddonVpkHeaderCheck_t
+{
+	Valid,
+	NotVpk,
+	Unreadable,
+};
+
 //-----------------------------------------------------------------------------
 // Purpose: tells whether a file starts like a VPK directory file; the pack
-//          files of a multi-file archive do not, and are not addons
+//          files of a multi-file archive do not, and are not addons.
+//          Distinguishes transiently unreadable files (e.g. locked by AV)
+//          from genuine non-VPK files so reconcile preserves existing entries.
 //-----------------------------------------------------------------------------
-static bool AddonManager_IsDirectoryFile(const std::filesystem::path& file)
+static AddonVpkHeaderCheck_t AddonManager_IsDirectoryFile(const std::filesystem::path& file)
 {
 	ifstream stream(file, std::ios::binary);
-	uint32 nMarker = 0;
+	if (!stream.is_open())
+	{
+		std::error_code ec;
+		if (std::filesystem::is_regular_file(file, ec) || ec)
+			return AddonVpkHeaderCheck_t::Unreadable;
 
-	return stream.read(reinterpret_cast<char*>(&nMarker), sizeof(nMarker)) && nMarker == VPK_HEADER_MARKER;
+		return AddonVpkHeaderCheck_t::NotVpk;
+	}
+
+	uint32 nMarker = 0;
+	stream.read(reinterpret_cast<char*>(&nMarker), sizeof(nMarker));
+	if (stream.gcount() == sizeof(nMarker))
+		return nMarker == VPK_HEADER_MARKER ? AddonVpkHeaderCheck_t::Valid : AddonVpkHeaderCheck_t::NotVpk;
+
+	if (stream.bad())
+		return AddonVpkHeaderCheck_t::Unreadable;
+
+	return AddonVpkHeaderCheck_t::NotVpk;
 }
 
 static std::filesystem::path AddonManager_GetModDirectory()
@@ -80,18 +105,40 @@ void AddonManager_SetModDirectory(const std::filesystem::path& modDir)
 	}
 }
 
-void AddonManager_SetApplyCallback(void (*pfnApply)())
+void AddonManager_SetApplyCallback(bool (*pfnApply)())
 {
 	s_pfnApply = pfnApply;
+}
+
+void AddonManager_SetScriptReloadCallback(void (*pfnReload)())
+{
+	s_pfnScriptReload = pfnReload;
+}
+
+void AddonManager_ClearMountFailures()
+{
+	s_bMountFailure.store(false, std::memory_order_release);
+}
+
+void AddonManager_NoteMountFailure()
+{
+	s_bMountFailure.store(true, std::memory_order_release);
+}
+
+bool AddonManager_HasMountFailures()
+{
+	return s_bMountFailure.load(std::memory_order_acquire);
 }
 
 //-----------------------------------------------------------------------------
 // Purpose: lists the installed addons
 //-----------------------------------------------------------------------------
-void AddonManager_ScanInstalled(const std::filesystem::path& addonDir, vector<string>& vecInstalled)
+void AddonManager_ScanInstalled(const std::filesystem::path& addonDir, vector<string>& vecInstalled,
+	vector<string>* pvecUnreadable)
 {
 	vector<string> vecDirs;
 	vector<string> vecArchives;
+	vector<string> vecUnreadable;
 
 	std::error_code error;
 	std::filesystem::directory_iterator item(addonDir, error);
@@ -109,16 +156,20 @@ void AddonManager_ScanInstalled(const std::filesystem::path& addonDir, vector<st
 			if (std::filesystem::is_regular_file(item->path() / ADDONS_INFO_FILE_NAME, typeError))
 				vecDirs.push_back(svName);
 		}
-		else if (AddonManager_IsArchiveName(svName) && item->is_regular_file(typeError)
-			&& AddonManager_IsDirectoryFile(item->path()))
+		else if (AddonManager_IsArchiveName(svName) && item->is_regular_file(typeError))
 		{
-			vecArchives.push_back(svName);
+			const AddonVpkHeaderCheck_t check = AddonManager_IsDirectoryFile(item->path());
+			if (check == AddonVpkHeaderCheck_t::Valid)
+				vecArchives.push_back(svName);
+			else if (check == AddonVpkHeaderCheck_t::Unreadable)
+				vecUnreadable.push_back(svName);
 		}
 	}
 
 	const auto lessNoCase = [](const string& svLeft, const string& svRight) { return _stricmp(svLeft.c_str(), svRight.c_str()) < 0; };
 	std::sort(vecDirs.begin(), vecDirs.end(), lessNoCase);
 	std::sort(vecArchives.begin(), vecArchives.end(), lessNoCase);
+	std::sort(vecUnreadable.begin(), vecUnreadable.end(), lessNoCase);
 
 	for (string& svDir : vecDirs)
 	{
@@ -133,6 +184,12 @@ void AddonManager_ScanInstalled(const std::filesystem::path& addonDir, vector<st
 
 	for (string& svArchive : vecArchives)
 		vecInstalled.push_back(std::move(svArchive));
+
+	if (pvecUnreadable)
+	{
+		for (string& svUnreadable : vecUnreadable)
+			pvecUnreadable->push_back(std::move(svUnreadable));
+	}
 }
 
 //-----------------------------------------------------------------------------
@@ -154,10 +211,24 @@ static bool AddonManager_ReconcileIn(const std::filesystem::path& modDir, vector
 	}
 
 	vector<string> vecInstalled;
-	AddonManager_ScanInstalled(modDir / ADDONS_DIR_NAME, vecInstalled);
+	vector<string> vecUnreadable;
+	AddonManager_ScanInstalled(modDir / ADDONS_DIR_NAME, vecInstalled, &vecUnreadable);
+
+	// Preserve existing addonlist.txt entries for transiently unreadable '.vpk'
+	// files without adding unreadables that were not already listed.
+	for (const string& svUnreadable : vecUnreadable)
+	{
+		const bool bAlreadyListed = std::any_of(vecEntries.begin(), vecEntries.end(),
+			[&svUnreadable](const AddonListEntry_t& entry) { return AddonManager_EqualsNoCase(entry.m_Name, svUnreadable); });
+		if (bAlreadyListed)
+		{
+			Warning(eDLL_T::FS, "Addon archive '%s' is temporarily unreadable; preserving its entry in '%s'.\n",
+				svUnreadable.c_str(), ADDONS_LIST_FILE_NAME);
+			vecInstalled.push_back(svUnreadable);
+		}
+	}
 
 	const bool bChanged = AddonList_Reconcile(vecEntries, vecInstalled);
-
 	if ((bChanged || loaded == AddonListLoad_t::INVALID) && !AddonList_Save(listFile, vecEntries))
 		Warning(eDLL_T::FS, "Addon list '%s' could not be written.\n", listFile.string().c_str());
 
@@ -209,7 +280,9 @@ static bool AddonManager_ReadAddonFile(const std::filesystem::path& addonPath, c
 		return static_cast<bool>(stream.read(reinterpret_cast<char*>(buffer.data()), static_cast<std::streamsize>(buffer.size())));
 	}
 
-	const std::shared_ptr<const CPackedStore> pStore = CPackedStore::CreateFromArchive(addonPath);
+	std::shared_ptr<const CPackedStore> pStore = VPKMount_FindAddonStore(addonPath);
+	if (!pStore)
+		pStore = CPackedStore::CreateFromArchive(addonPath);
 	const std::unique_ptr<CPackedStoreFile> pFile = CPackedStoreFile::Open(pStore, pszFile);
 
 	if (!pFile || !pFile->Size() || static_cast<uint64>(pFile->Size()) > nMaxSize)
@@ -318,8 +391,11 @@ bool Addons_StatFile(const char* pszAddon, const char* pszFile, uint64& nSize, i
 	if (!AddonManager_IsArchiveName(pszAddon))
 	{
 		const std::filesystem::path file = addonPath / pszFile;
+		if (!std::filesystem::is_regular_file(file, error) || error)
+			return false;
+
 		const uint64 nFileSize = std::filesystem::file_size(file, error);
-		if (error || !nFileSize)
+		if (error)
 			return false;
 
 		const std::filesystem::file_time_type time = std::filesystem::last_write_time(file, error);
@@ -331,9 +407,11 @@ bool Addons_StatFile(const char* pszAddon, const char* pszFile, uint64& nSize, i
 		return true;
 	}
 
-	const std::shared_ptr<const CPackedStore> pStore = CPackedStore::CreateFromArchive(addonPath);
+	std::shared_ptr<const CPackedStore> pStore = VPKMount_FindAddonStore(addonPath);
+	if (!pStore)
+		pStore = CPackedStore::CreateFromArchive(addonPath);
 	const std::unique_ptr<CPackedStoreFile> pFile = CPackedStoreFile::Open(pStore, pszFile);
-	if (!pFile || !pFile->Size())
+	if (!pFile)
 		return false;
 
 	// The file lives in the archive, so the archive's own time tells when it changed.
@@ -416,16 +494,22 @@ bool Addons_Apply()
 		return false;
 	}
 
-	s_pfnApply();
+	const bool bApplied = s_pfnApply();
 	AddonManager_BumpRevision();
-	return true;
+	return bApplied;
 }
 
-//-----------------------------------------------------------------------------
-// Purpose: collects the per-key override patches of one target path
-//-----------------------------------------------------------------------------
-bool Addons_GetOverrides(const char* const pszTarget, vector<std::string>& vecPatches)
+void Addons_RequestScriptReload()
 {
+	if (s_pfnScriptReload)
+		s_pfnScriptReload();
+}
+
+bool Addons_CollectKvLayers(const char* const pszTarget, std::string& svAddonFullBase,
+	bool& bHasAddonFullBase, vector<std::string>& vecPatches)
+{
+	svAddonFullBase.clear();
+	bHasAddonFullBase = false;
 	vecPatches.clear();
 
 	if (!pszTarget || !pszTarget[0] || pszTarget[0] == '\\' || strchr(pszTarget, ':') || strstr(pszTarget, ".."))
@@ -451,13 +535,16 @@ bool Addons_GetOverrides(const char* const pszTarget, vector<std::string>& vecPa
 	if (modDir.empty())
 		return false;
 
-	const string svPatch = string("overrides/") + pszTarget;
-	// The engine asks for the playlist under either name; accept a patch under
-	// the alias too, preferring the canonical file.
-	const string svAliasPatch = strcmp(pszTarget, "playlists.txt") == 0
+	string svFullRel(pszTarget);
+	std::replace(svFullRel.begin(), svFullRel.end(), '\\', '/');
+	const string svFullAlias = (svFullRel == "playlists.txt") ? string("tfoplaylists.txt") : string();
+	const string svPatch = string("overrides/") + svFullRel;
+	const string svAliasPatch = (svFullRel == "playlists.txt")
 		? string("overrides/tfoplaylists.txt") : string();
 
-	// First listed addon wins, so apply the list back to front.
+	// Walk lowest priority (back) to highest priority (front). A higher-priority
+	// full replacement supersedes lower-priority patches; override patches at or
+	// above it layer cleanly on top.
 	for (size_t i = vecEntries.size(); i-- > 0;)
 	{
 		const AddonListEntry_t& entry = vecEntries[i];
@@ -469,21 +556,35 @@ bool Addons_GetOverrides(const char* const pszTarget, vector<std::string>& vecPa
 			continue;
 
 		const bool bArchive = AddonManager_IsArchiveName(entry.m_Name);
-		string svText;
 
-		if (!AddonManager_ReadAddonFile(addonPath, bArchive, svPatch.c_str(), ADDONS_MAX_OVERRIDE_SIZE, svText))
+		string svFullText;
+		if (AddonManager_ReadAddonFile(addonPath, bArchive, svFullRel.c_str(), ADDONS_MAX_OVERRIDE_SIZE, svFullText)
+			|| (!svFullAlias.empty() && AddonManager_ReadAddonFile(addonPath, bArchive, svFullAlias.c_str(), ADDONS_MAX_OVERRIDE_SIZE, svFullText)))
 		{
-			if (svAliasPatch.empty()
-				|| !AddonManager_ReadAddonFile(addonPath, bArchive, svAliasPatch.c_str(), ADDONS_MAX_OVERRIDE_SIZE, svText))
-			{
-				continue;
-			}
+			svAddonFullBase = std::move(svFullText);
+			bHasAddonFullBase = true;
+			vecPatches.clear();
 		}
 
-		vecPatches.push_back(std::move(svText));
+		string svPatchText;
+		if (AddonManager_ReadAddonFile(addonPath, bArchive, svPatch.c_str(), ADDONS_MAX_OVERRIDE_SIZE, svPatchText)
+			|| (!svAliasPatch.empty() && AddonManager_ReadAddonFile(addonPath, bArchive, svAliasPatch.c_str(), ADDONS_MAX_OVERRIDE_SIZE, svPatchText)))
+		{
+			vecPatches.push_back(std::move(svPatchText));
+		}
 	}
 
 	return !vecPatches.empty();
+}
+
+//-----------------------------------------------------------------------------
+// Purpose: collects the per-key override patches of one target path
+//-----------------------------------------------------------------------------
+bool Addons_GetOverrides(const char* const pszTarget, vector<std::string>& vecPatches)
+{
+	std::string svIgnoredBase;
+	bool bIgnoredHasBase = false;
+	return Addons_CollectKvLayers(pszTarget, svIgnoredBase, bIgnoredHasBase, vecPatches);
 }
 
 bool Addons_TryGetEnabledPaths(vector<string>& vecPaths)

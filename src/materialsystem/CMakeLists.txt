@@ -24,6 +24,7 @@ add_sources( SOURCE_GROUP "Private"
     "r1content_shadercombos.h"
     "imaterialsysteminternal.h"
     "igfxutil.h"
+    "world_index_buffer_limit.cpp"
 )
 
 add_sources( SOURCE_GROUP "Source material and texture conversion"
@@ -50,6 +51,12 @@ add_sources( SOURCE_GROUP "Shader packs"
     "r2look_shadersource_vlg.h"
     "r2look_shadersource_postfx.h"
     "r2look_xegtao_hlsl.inl"
+    "r2look_hdr_post.cpp"
+    "r2look_hdr_post.h"
+    "r2look_static_shadow.cpp"
+    "r2look_static_shadow.h"
+    "r2look_water_depth.cpp"
+    "r2look_water_depth.h"
 )
 
 set_source_files_properties( "${CMAKE_CURRENT_SOURCE_DIR}/shaderpacks.cpp"
@@ -116,6 +123,8 @@ add_sources( SOURCE_GROUP "Optional ambient occlusion"
     "r2look_dxbcpatch.h"
     "r2look_xegtao.cpp"
     "r2look_xegtao.h"
+    "r2look_volumetric.cpp"
+    "r2look_volumetric.h"
 )
 
 

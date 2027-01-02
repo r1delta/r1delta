@@ -16,6 +16,7 @@
 // Opens the SDK log file '<root>\r1delta\logs\gamesdk.log' and the external
 // console, and installs the sink of the SDK's own log lines.
 void Logger_Init(const wstring& svRootDir);
+void Logger_Flush();
 void Logger_Shutdown();
 
 // Registers the SDK's listener with the game's logging system; from then on

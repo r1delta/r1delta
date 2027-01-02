@@ -10,8 +10,14 @@
 //
 //=============================================================================//
 #include "core/stdafx.h"
+#include "core/init.h"
 #include "tier1/convar.h"
 #include "tier1/cvar.h"
+#include "engine/baseclientstate.h"
+#include "engine/cmd.h"
+#include "engine/net_chan.h"
+#include "filesystem/addonmanager.h"
+#include "filesystem/vpkmount.h"
 #include "game/server/util_server.h"
 #include "game/shared/parity_common.h"
 #include "game/shared/persistentdata.h"
@@ -21,6 +27,7 @@
 
 #include <algorithm>
 #include <iterator>
+#include <filesystem>
 
 static ConVar delta_soundtable_check("delta_soundtable_check", "1", FCVAR_GAMEDLL,
 	"Clients whose sound scripts differ from this server's disconnect (0 = they only get a warning)");
@@ -191,6 +198,154 @@ struct SoundScriptClientState_t
 };
 
 static SoundScriptClientState_t s_SoundClient;
+static string s_svSoundScriptAutoDisabledAddr;
+static uint64 s_nSoundScriptAutoDisabledRevision = 0;
+
+static string SoundScript_CurrentServerAddress()
+{
+	if (!g_pClientState)
+		return {};
+
+	const CNetChan* const pChannel = g_pClientState->GetNetChannel();
+	const char* const pszAddr = pChannel ? pChannel->GetAddress() : nullptr;
+	return pszAddr ? string(pszAddr) : string();
+}
+
+static bool SoundScript_IsLoopbackAddress(const string& svAddr)
+{
+	return svAddr == "loopback"
+		|| svAddr.rfind("[::1]", 0) == 0
+		|| svAddr.rfind("127.0.0.1", 0) == 0;
+}
+
+static bool SoundScript_HasRegularFileUnder(const std::filesystem::path& dir)
+{
+	std::error_code ec;
+	if (!std::filesystem::is_directory(dir, ec) || ec)
+		return false;
+
+	std::filesystem::recursive_directory_iterator it(dir, ec);
+	for (const std::filesystem::recursive_directory_iterator end; !ec && it != end; it.increment(ec))
+	{
+		std::error_code fileEc;
+		if (it->is_regular_file(fileEc) && !fileEc)
+			return true;
+	}
+
+	return false;
+}
+
+static bool SoundScript_HasGameSoundsFile(const std::filesystem::path& scriptsDir)
+{
+	std::error_code ec;
+	if (!std::filesystem::is_directory(scriptsDir, ec) || ec)
+		return false;
+
+	std::filesystem::directory_iterator it(scriptsDir, ec);
+	for (const std::filesystem::directory_iterator end; !ec && it != end; it.increment(ec))
+	{
+		std::error_code fileEc;
+		if (!it->is_regular_file(fileEc) || fileEc)
+			continue;
+
+		const string svName = VPK_PathToString(it->path().filename());
+		if (svName.size() >= 11 && _strnicmp(svName.c_str(), "game_sounds", 11) == 0)
+			return true;
+	}
+
+	return false;
+}
+
+static bool SoundScript_AddonOverridesSounds(const AddonInfo_t& addon)
+{
+	const string svAddonsDir = Addons_GetDirectory();
+	if (svAddonsDir.empty())
+		return false;
+
+	const std::filesystem::path addonPath = std::filesystem::path(svAddonsDir) / addon.m_Name;
+	if (!addon.m_bIsArchive)
+	{
+		return SoundScript_HasRegularFileUnder(addonPath / "scripts" / "sounds")
+			|| SoundScript_HasRegularFileUnder(addonPath / "scripts" / "addon_sounds")
+			|| SoundScript_HasGameSoundsFile(addonPath / "scripts")
+			|| SoundScript_HasRegularFileUnder(addonPath / "overrides" / "scripts" / "sounds")
+			|| SoundScript_HasRegularFileUnder(addonPath / "overrides" / "scripts" / "addon_sounds")
+			|| SoundScript_HasGameSoundsFile(addonPath / "overrides" / "scripts");
+	}
+
+	std::shared_ptr<const CPackedStore> pStore = VPKMount_FindAddonStore(addonPath);
+	if (!pStore)
+		pStore = CPackedStore::CreateFromArchive(addonPath);
+	if (!pStore)
+		return false;
+
+	for (const auto& [svKey, _] : pStore->GetEntries())
+	{
+		if (svKey.rfind("scripts/sounds/", 0) == 0
+			|| svKey.rfind("scripts/addon_sounds/", 0) == 0
+			|| svKey.rfind("scripts/game_sounds", 0) == 0
+			|| svKey.rfind("overrides/scripts/sounds/", 0) == 0
+			|| svKey.rfind("overrides/scripts/addon_sounds/", 0) == 0
+			|| svKey.rfind("overrides/scripts/game_sounds", 0) == 0)
+		{
+			return true;
+		}
+	}
+
+	return false;
+}
+
+static bool SoundScript_TryAutoDisableAndRetry()
+{
+	if (IsDedicated())
+		return false;
+
+	const string svAddr = SoundScript_CurrentServerAddress();
+	if (SoundScript_IsLoopbackAddress(svAddr))
+		return false;
+
+	if (!s_svSoundScriptAutoDisabledAddr.empty()
+		&& s_svSoundScriptAutoDisabledAddr == svAddr
+		&& s_nSoundScriptAutoDisabledRevision == Addons_GetRevision())
+	{
+		return false;
+	}
+
+	vector<AddonInfo_t> vecAddons;
+	if (!Addons_GetList(vecAddons))
+		return false;
+
+	vector<string> vecDisabled;
+	for (const AddonInfo_t& addon : vecAddons)
+	{
+		if (!addon.m_bEnabled || !SoundScript_AddonOverridesSounds(addon))
+			continue;
+
+		if (Addons_SetEnabled(addon.m_Name.c_str(), false))
+			vecDisabled.push_back(addon.m_Name);
+	}
+
+	if (vecDisabled.empty())
+		return false;
+
+	Addons_Apply();
+	S_LoadGameSoundManifest();
+	Addons_RequestScriptReload();
+	s_svSoundScriptAutoDisabledAddr = svAddr;
+	s_nSoundScriptAutoDisabledRevision = Addons_GetRevision();
+
+	string svList;
+	for (size_t i = 0; i < vecDisabled.size(); ++i)
+	{
+		if (i)
+			svList += ", ";
+		svList += vecDisabled[i];
+	}
+
+	Parity_Report(true, "R1Delta sound scripts: disabled incompatible sound mod(s): %s; retrying connection\n", svList.c_str());
+	Cbuf_AddText(ECommandTarget_t::CBUF_FIRST_PLAYER, "retry\n");
+	return true;
+}
 
 static void SoundScript_PrintNames(const char* const pszHeading, const vector<string>& names)
 {
@@ -323,7 +478,15 @@ static void SoundScript_ClientVerdict(const CCommand& args)
 	}
 
 	if (bEnforce)
+	{
+		const bool bClientSideMismatch = !clientOnly.empty()
+			|| server.m_nSet == local.m_nSet
+			|| local.m_nAliases > server.m_nAliases;
+		if (bClientSideMismatch && SoundScript_TryAutoDisableAndRetry())
+			return;
+
 		Parity_DisconnectWithReason(szReason);
+	}
 }
 
 static void SoundScript_Command_f(const CCommand& args)

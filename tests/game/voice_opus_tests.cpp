@@ -17,10 +17,13 @@
 
 extern "C" void* CreateInterface(const char* pName, int* pReturnCode);
 
+static int s_nOpusErrorCount = 0;
+
 // The codec reports failures through the SDK logger; the test binary has no
 // core library, so print them like game_tests.cpp does.
 void Error(eDLL_T /*context*/, const unsigned int /*code*/, const char* fmt, ...)
 {
+	++s_nOpusErrorCount;
 	va_list args;
 	va_start(args, fmt);
 	fputs("[error] ", stderr);
@@ -165,6 +168,40 @@ void VoiceOpus_RunTests()
 
 		::Check(nEncodedFrames == nFed / 240, "Opus codec does not drop complete frames from chunked input");
 		::Check(nEncodedFrames > 0 && nPeak > 100, "Opus codec chunked output decodes");
+	}
+
+	// Worst-case high-entropy loud broadband noise + transients must encode
+	// inside the 40-byte packet cap without OPUS_BUFFER_TOO_SMALL silence drops.
+	{
+		::Check(pCodec->ResetState(), "Opus codec ResetState loud broadband");
+		const int nErrorsBefore = s_nOpusErrorCount;
+
+		int16 input[240];
+		char compressed[40];
+		int16 decoded[240];
+		uint32 nRng = 0x12345678u;
+		int nSilentFrames = 0;
+
+		for (int nFrame = 0; nFrame < 100; ++nFrame)
+		{
+			for (int i = 0; i < 240; ++i)
+			{
+				nRng = nRng * 1664525u + 1013904223u;
+				input[i] = static_cast<int16>(static_cast<int32>(nRng >> 16) - 32768);
+			}
+
+			const int nBytes = pCodec->Compress(reinterpret_cast<const char*>(input), 240, compressed, sizeof(compressed));
+			::Check(nBytes == 40, "Opus codec loud noise fits 40-byte packet");
+
+			int nFramePeak = 0;
+			const int nDecoded = DecompressFrames(pCodec, compressed, nBytes, decoded, 240, nFramePeak);
+			::Check(nDecoded == 240, "Opus codec loud noise decodes 240 samples");
+			if (nFrame >= 2 && nFramePeak < 500)
+				++nSilentFrames;
+		}
+
+		::Check(s_nOpusErrorCount == nErrorsBefore, "Opus codec produces zero OPUS_BUFFER_TOO_SMALL errors on loud noise");
+		::Check(nSilentFrames == 0, "Opus codec produces zero silent dropouts on loud noise");
 	}
 
 	pCodec->Release();

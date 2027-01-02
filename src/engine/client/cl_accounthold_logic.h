@@ -12,9 +12,10 @@
 //
 // The refusal text alone proves nothing: a first join against an account
 // online elsewhere sends the same text. Recovery therefore runs only when this
-// process itself lost an accepted connection (signon >= CONNECTED) to a
-// timeout within the last 2 minutes, and restores the original id as soon as
-// the connection attempt that needed the derived id is over.
+// process itself lost a connection (signon >= CONNECTED, a signon >= CHALLENGE
+// timeout after C2S_CONNECT went out, or a voluntary disconnect / route switch)
+// within the last 3 minutes, and restores the original id when moving to a
+// different server or after the hold window expires.
 //
 //=============================================================================//
 #ifndef CL_ACCOUNTHOLD_LOGIC_H
@@ -104,18 +105,27 @@ inline bool CL_ReasonIsTimeout(const char* const pszReason)
 }
 
 //-----------------------------------------------------------------------------
+// Purpose: true when a disconnect reason describes a user-initiated disconnect
+//-----------------------------------------------------------------------------
+inline bool CL_ReasonIsUserDisconnect(const char* const pszReason)
+{
+	return CL_ContainsNoCase(pszReason, "Disconnect by user");
+}
+
+//-----------------------------------------------------------------------------
 // Purpose: state machine for one account-hold recovery episode
 //-----------------------------------------------------------------------------
 class CAccountHoldEpisode
 {
 public:
-	// Engine SIGNONSTATE_CONNECTED: first state where the server holds our account.
+	// Engine SIGNONSTATE_CHALLENGE / SIGNONSTATE_CONNECTED.
+	static constexpr int SIGNON_CHALLENGE = 1;
 	static constexpr int SIGNON_CONNECTED = 2;
 	static constexpr int ATTEMPT_LIMIT = 3;
 	static constexpr uint64 COOLDOWN_MS = 5000;
 	static constexpr uint64 ATTEMPT_WINDOW_MS = 600000;
-	// How long after our own accepted connection timed out a refusal can be our hold.
-	static constexpr uint64 OWN_TIMEOUT_WINDOW_MS = 120000;
+	// How long after our own connection timed out or disconnected a refusal can be our hold.
+	static constexpr uint64 OWN_TIMEOUT_WINDOW_MS = 180000;
 	// Connect packets of one attempt follow at cl_resend (5 s default).
 	static constexpr uint64 ATTEMPT_GAP_MS = 15000;
 	static constexpr size_t TARGET_BYTES = 24; // sizeof(netadr_t)
@@ -123,19 +133,49 @@ public:
 	enum class EVerdict
 	{
 		Recover,             // write DerivedId() and retry
-		NoEarlierConnection, // no accepted connection of ours timed out recently
+		NoEarlierConnection, // no connection of ours timed out or dropped recently
 		Exhausted,           // attempt limit or cooldown
 		NotNumeric,          // platform_user_id is not a numeric id
 	};
 
-	// Records a timeout disconnect seen while at 'nSignonState'.
+	// Identifies the logical server across P2P route changes; nullptr or empty
+	// resets to per-netadr tracking.
+	void SetServerIdentity(const char* const pszServerKey)
+	{
+		m_svServerKey = (pszServerKey && *pszServerKey) ? pszServerKey : "";
+	}
+
+	// Records a timeout disconnect seen while at 'nSignonState'. The server
+	// marks the slot CONNECTED immediately on C2S_CONNECT (engine.dll+0x13CB10),
+	// so a timeout at SIGNON_CHALLENGE after a connect packet was sent can still
+	// leave our account held if S2C_CONNACCEPT was lost on a flaky P2P route.
 	void NoteTimeout(const int nSignonState, const uint64 nNowMs)
 	{
-		if (nSignonState < SIGNON_CONNECTED)
+		const bool bServerMayHold = nSignonState >= SIGNON_CONNECTED
+			|| (nSignonState >= SIGNON_CHALLENGE && m_bConnectPacketSent && m_bHaveTarget);
+		if (!bServerMayHold)
 			return;
 
 		m_bHaveTimeout = true;
 		m_nTimeoutMs = nNowMs;
+		m_bConnectPacketSent = false;
+	}
+
+	// Records that an active or in-flight connection of ours disconnected
+	// (e.g. voluntary disconnect or P2P route switch before net_disconnect
+	// reaches the server), arming rotation within the hold window.
+	void NoteLostConnection(const uint64 nNowMs)
+	{
+		m_bHaveTimeout = true;
+		m_nTimeoutMs = nNowMs;
+		m_bConnectPacketSent = false;
+	}
+
+	// Records that the server explicitly rejected the in-flight C2S_CONNECT
+	// (S2C_CONNREJECT) so immediate disconnect cleanup does not arm rotation.
+	void NoteConnectRejected()
+	{
+		m_bConnectPacketSent = false;
 	}
 
 	// Evaluates a held-account refusal against the current platform_user_id.
@@ -162,7 +202,9 @@ public:
 
 		++m_nAttempts;
 		m_nLastAttemptMs = nNowMs;
+		m_nEpisodeHoldMs = m_nTimeoutMs;
 		m_bRetryPending = true;
+		m_svEpisodeServerKey = m_svServerKey;
 		m_svDerived = std::to_string(nNext);
 		return EVerdict::Recover;
 	}
@@ -172,46 +214,78 @@ public:
 	// should restore OriginalId() before serializing userinfo.
 	bool BeginConnectAttempt(const void* const pTarget, const uint64 nNowMs)
 	{
-		const bool bSameAttempt = m_bHaveTarget
-			&& memcmp(m_Target, pTarget, TARGET_BYTES) == 0
+		const bool bSameTarget = m_bHaveTarget
+			&& memcmp(m_Target, pTarget, TARGET_BYTES) == 0;
+		const bool bWithinAttemptGap = m_bHaveTarget
+			&& nNowMs >= m_nLastConnectMs
 			&& nNowMs - m_nLastConnectMs <= ATTEMPT_GAP_MS;
+		const bool bSameAttempt = bSameTarget && bWithinAttemptGap;
+		const bool bWithinHoldWindow = m_bHaveTimeout
+			&& nNowMs >= m_nEpisodeHoldMs
+			&& nNowMs - m_nEpisodeHoldMs <= OWN_TIMEOUT_WINDOW_MS;
 
 		memcpy(m_Target, pTarget, TARGET_BYTES);
 		m_bHaveTarget = true;
+		m_bConnectPacketSent = true;
 		m_nLastConnectMs = nNowMs;
 
 		if (!m_bActive)
 			return false;
 
+		const bool bDifferentKey = !m_svServerKey.empty()
+			&& !m_svEpisodeServerKey.empty()
+			&& m_svServerKey != m_svEpisodeServerKey;
+		if (bDifferentKey)
+		{
+			m_bActive = false;
+			m_bRetryPending = false;
+			m_svEpisodeServerKey.clear();
+			return true;
+		}
+
 		if (m_bRetryPending)
 		{
 			m_bRetryPending = false;
+			m_svEpisodeServerKey = m_svServerKey;
 			return false;
 		}
 
-		if (bSameAttempt)
+		const bool bSameLogicalServer = !m_svServerKey.empty()
+			&& m_svServerKey == m_svEpisodeServerKey;
+		if (bSameLogicalServer && (bWithinHoldWindow || bSameAttempt))
+			return false;
+
+		if (m_svServerKey.empty() && m_svEpisodeServerKey.empty() && bSameAttempt)
 			return false;
 
 		m_bActive = false;
+		m_svEpisodeServerKey.clear();
 		return true;
 	}
 
 	bool Active() const { return m_bActive; }
+	bool RetryPending() const { return m_bRetryPending; }
+	bool ConnectPacketSent() const { return m_bConnectPacketSent; }
 	const std::string& OriginalId() const { return m_svOriginal; }
 	const std::string& DerivedId() const { return m_svDerived; }
+	const std::string& ServerKey() const { return m_svServerKey; }
 	int Attempts() const { return m_nAttempts; }
 	uint64 LastAttemptMs() const { return m_nLastAttemptMs; }
 
 private:
 	bool m_bHaveTimeout = false;
 	uint64 m_nTimeoutMs = 0;
+	uint64 m_nEpisodeHoldMs = 0;
 	int m_nAttempts = 0;
 	uint64 m_nLastAttemptMs = 0;
 	bool m_bActive = false;
 	bool m_bRetryPending = false;
 	std::string m_svOriginal;
 	std::string m_svDerived;
+	std::string m_svServerKey;
+	std::string m_svEpisodeServerKey;
 	bool m_bHaveTarget = false;
+	bool m_bConnectPacketSent = false;
 	byte m_Target[TARGET_BYTES] = {};
 	uint64 m_nLastConnectMs = 0;
 };

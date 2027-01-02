@@ -84,12 +84,14 @@ struct TargetState
 	bool m_bInstalled = false;
 	HSQOBJECT m_Original;
 	HSQOBJECT m_Wrapper;
+	HSQOBJECT m_StateTable;
 	std::vector<HookEntry> m_Hooks;
 
 	TargetState()
 	{
 		sq_resetobject(&m_Original);
 		sq_resetobject(&m_Wrapper);
+		sq_resetobject(&m_StateTable);
 	}
 };
 
@@ -324,75 +326,195 @@ static bool ResolveTarget(HSQUIRRELVM v, const std::string& svTarget, HSQOBJECT&
 	return true;
 }
 
+static bool NewTableSlot(HSQUIRRELVM v, const HSQOBJECT& table, const char* const pszKey, const HSQOBJECT& value)
+{
+	const SQInteger nTop = sq_gettop(v);
+	sq_pushobject(v, table);
+	sq_pushstring(v, pszKey, -1);
+	sq_pushobject(v, value);
+
+	const SQRESULT result = sq_newslot(v, -3, SQFalse);
+	sq_settop(v, nTop);
+	return SQ_SUCCEEDED(result);
+}
+
+static bool SyncTargetStateTable(HSQUIRRELVM v, TargetState& target)
+{
+	if (!v)
+		return false;
+
+	const SQInteger nTop = sq_gettop(v);
+
+	if (sq_isnull(target.m_StateTable))
+	{
+		sq_newtable(v);
+		sq_getstackobj(v, -1, &target.m_StateTable);
+		sq_addref(v, &target.m_StateTable);
+		sq_pop(v, 1);
+	}
+
+	HSQOBJECT preArr;
+	sq_resetobject(&preArr);
+	sq_newarray(v, 0);
+	for (const HookEntry& entry : target.m_Hooks)
+	{
+		if (entry.m_bPost)
+			continue;
+		sq_pushobject(v, entry.m_Callback);
+		sq_arrayappend(v, -2);
+	}
+	sq_getstackobj(v, -1, &preArr);
+	sq_addref(v, &preArr);
+	sq_pop(v, 1);
+
+	HSQOBJECT postArr;
+	sq_resetobject(&postArr);
+	sq_newarray(v, 0);
+	for (const HookEntry& entry : target.m_Hooks)
+	{
+		if (!entry.m_bPost)
+			continue;
+		sq_pushobject(v, entry.m_Callback);
+		sq_arrayappend(v, -2);
+	}
+	sq_getstackobj(v, -1, &postArr);
+	sq_addref(v, &postArr);
+	sq_pop(v, 1);
+
+	const bool bPreOk = NewTableSlot(v, target.m_StateTable, "pre", preArr);
+	const bool bPostOk = NewTableSlot(v, target.m_StateTable, "post", postArr);
+
+	ReleaseObject(v, preArr);
+	ReleaseObject(v, postArr);
+	sq_settop(v, nTop);
+	return bPreOk && bPostOk;
+}
+
 //-----------------------------------------------------------------------------
 // Squirrel wrapper creation
 //-----------------------------------------------------------------------------
+// Pure-Squirrel wrapper chain: captures (__orig, __state) directly with no
+// C-call boundary and no root-table dispatcher global, so coroutines calling
+// wait/WaitFrame/waittill inside hooked functions or hooks suspend cleanly and
+// user scripts cannot tamper with dispatch via the root table.
 static bool EnsureFactory(HSQUIRRELVM v, ContextRegistry& reg)
 {
 	if (reg.m_bFactoryValid)
 		return true;
 
 	static const char* const s_pszFactory =
-		"function(__mod_target, __mod_orig, __mod_dispatch) {\n"
-		"    return function(...) {\n"
-		"        return __mod_dispatch(__mod_target, __mod_orig, this, vargv);\n"
-		"    };\n"
+		"return function(__mod_orig, __mod_state) {\n"
+		"    local __invoke = function(fn, self, argv) {\n"
+		"        local n = argv.len()\n"
+		"        local target = (self == null || self == getroottable()) ? fn : fn.bindenv(self)\n"
+		"        if (n == 0) return target()\n"
+		"        if (n == 1) return target(argv[0])\n"
+		"        if (n == 2) return target(argv[0], argv[1])\n"
+		"        if (n == 3) return target(argv[0], argv[1], argv[2])\n"
+		"        if (n == 4) return target(argv[0], argv[1], argv[2], argv[3])\n"
+		"        if (n == 5) return target(argv[0], argv[1], argv[2], argv[3], argv[4])\n"
+		"        if (n == 6) return target(argv[0], argv[1], argv[2], argv[3], argv[4], argv[5])\n"
+		"        if (n == 7) return target(argv[0], argv[1], argv[2], argv[3], argv[4], argv[5], argv[6])\n"
+		"        if (n == 8) return target(argv[0], argv[1], argv[2], argv[3], argv[4], argv[5], argv[6], argv[7])\n"
+		"        local a = [self]\n"
+		"        foreach (x in argv) a.append(x)\n"
+		"        return fn.acall(a)\n"
+		"    }\n"
+		"    return function(...) : (__mod_orig, __mod_state, __invoke) {\n"
+		"        local pre = __mod_state.pre\n"
+		"        local post = __mod_state.post\n"
+		"        local self = this\n"
+		"        local argv = []\n"
+		"        for (local i = 0; i < vargc; ++i)\n"
+		"            argv.append(vargv[i])\n"
+		"        foreach (cb in pre)\n"
+		"            __invoke(cb, self, argv)\n"
+		"        local result = __invoke(__mod_orig, self, argv)\n"
+		"        if (post.len() > 0)\n"
+		"        {\n"
+		"            local postArgs = [result]\n"
+		"            foreach (x in argv)\n"
+		"                postArgs.append(x)\n"
+		"            foreach (cb in post)\n"
+		"            {\n"
+		"                local r = __invoke(cb, self, postArgs)\n"
+		"                if (r != null)\n"
+		"                {\n"
+		"                    result = r\n"
+		"                    postArgs[0] = result\n"
+		"                }\n"
+		"            }\n"
+		"        }\n"
+		"        return result\n"
+		"    }\n"
 		"}\n";
 
 	const SQInteger nTop = sq_gettop(v);
-	const SQRESULT result = sq_compilebuffer(v, s_pszFactory, static_cast<SQInteger>(strlen(s_pszFactory)),
+	const SQRESULT compileRes = sq_compilebuffer(v, s_pszFactory, static_cast<SQInteger>(strlen(s_pszFactory)),
 		"__r1d_mod_hooks", SQTrue);
 
-	if (SQ_FAILED(result))
+	if (SQ_FAILED(compileRes))
 	{
 		sq_settop(v, nTop);
 		return false;
 	}
 
-	sq_getstackobj(v, -1, &reg.m_Factory);
-	sq_addref(v, &reg.m_Factory);
+	// Execute the outer chunk closure to obtain the returned factory function.
+	sq_pushroottable(v);
+	const SQRESULT callRes = sq_call(v, 1, SQTrue, SQTrue);
+	if (SQ_FAILED(callRes))
+	{
+		sq_settop(v, nTop);
+		return false;
+	}
+
+	HSQOBJECT factoryObj;
+	sq_resetobject(&factoryObj);
+	sq_getstackobj(v, -1, &factoryObj);
+	if (!IsCallableObject(factoryObj))
+	{
+		sq_settop(v, nTop);
+		return false;
+	}
+
+	RetainObject(v, factoryObj, reg.m_Factory);
 	reg.m_bFactoryValid = true;
 	sq_settop(v, nTop);
 	return true;
 }
 
-static bool CreateWrapper(HSQUIRRELVM v, ContextRegistry& reg, const std::string& svTarget,
+static bool CreateWrapper(HSQUIRRELVM v, ContextRegistry& reg, TargetState& target,
 	const HSQOBJECT& original, HSQOBJECT& wrapperOut)
 {
 	sq_resetobject(&wrapperOut);
 
-	if (!EnsureFactory(v, reg))
-		return false;
-
-	HSQOBJECT root;
-
-	if (!GetRootTable(v, root, false))
-		return false;
-
-	HSQOBJECT dispatch;
-
-	if (!GetObjectField(v, root, "__r1d_ModHookDispatch", dispatch, true))
+	if (!EnsureFactory(v, reg) || !SyncTargetStateTable(v, target))
 		return false;
 
 	const SQInteger nTop = sq_gettop(v);
 	sq_pushobject(v, reg.m_Factory);
 	sq_pushroottable(v);
-	sq_pushstring(v, svTarget.c_str(), static_cast<SQInteger>(svTarget.size()));
 	sq_pushobject(v, original);
-	sq_pushobject(v, dispatch);
+	sq_pushobject(v, target.m_StateTable);
 
-	const SQRESULT result = sq_call(v, 4, SQTrue, SQTrue);
+	const SQRESULT result = sq_call(v, 3, SQTrue, SQTrue);
 	bool bOk = false;
 
 	if (SQ_SUCCEEDED(result))
 	{
 		sq_getstackobj(v, -1, &wrapperOut);
-		sq_addref(v, &wrapperOut);
-		bOk = true;
+		if (IsCallableObject(wrapperOut))
+		{
+			sq_addref(v, &wrapperOut);
+			bOk = true;
+		}
+		else
+		{
+			sq_resetobject(&wrapperOut);
+		}
 	}
 
 	sq_settop(v, nTop);
-	ReleaseObject(v, dispatch);
 	return bOk;
 }
 
@@ -432,7 +554,7 @@ static InstallResult InstallTarget(HSQUIRRELVM v, ContextRegistry& reg, TargetSt
 
 	HSQOBJECT wrapper;
 
-	if (!CreateWrapper(v, reg, target.m_svTarget, original, wrapper))
+	if (!CreateWrapper(v, reg, target, original, wrapper))
 	{
 		ReleaseObject(v, parent);
 		ReleaseObject(v, original);
@@ -481,6 +603,7 @@ static void UninstallTarget(HSQUIRRELVM v, TargetState& target)
 
 	ReleaseObject(v, target.m_Original);
 	ReleaseObject(v, target.m_Wrapper);
+	ReleaseObject(v, target.m_StateTable);
 	target.m_bInstalled = false;
 }
 
@@ -566,7 +689,11 @@ static AddHookResult AddHookInternal(HSQUIRRELVM v, ContextRegistry& reg, const 
 	auto pos = std::lower_bound(target.m_Hooks.begin(), target.m_Hooks.end(), entry, HookEntryLess);
 	target.m_Hooks.insert(pos, entry);
 
-	if (!target.m_bInstalled)
+	if (target.m_bInstalled)
+	{
+		SyncTargetStateTable(v, target);
+	}
+	else
 	{
 		const InstallResult install = InstallTarget(v, reg, target);
 
@@ -585,7 +712,10 @@ static AddHookResult AddHookInternal(HSQUIRRELVM v, ContextRegistry& reg, const 
 			}
 
 			if (target.m_Hooks.empty())
+			{
+				ReleaseObject(v, target.m_StateTable);
 				reg.m_Targets.erase(svTarget);
+			}
 
 			return install == InstallResult::NotCallable ? AddHookResult::InvalidTarget : AddHookResult::Error;
 		}
@@ -617,6 +747,10 @@ static bool RemoveHookById(HSQUIRRELVM v, ContextRegistry& reg, const SQInteger 
 			{
 				UninstallTarget(v, target);
 				reg.m_Targets.erase(it);
+			}
+			else if (target.m_bInstalled)
+			{
+				SyncTargetStateTable(v, target);
 			}
 
 			return true;
@@ -655,6 +789,8 @@ static int RemoveModHooks(HSQUIRRELVM v, ContextRegistry& reg, const std::string
 		}
 		else
 		{
+			if (target.m_bInstalled)
+				SyncTargetStateTable(v, target);
 			++it;
 		}
 	}
@@ -741,175 +877,6 @@ static bool ReadAnyStringField(HSQUIRRELVM v, const HSQOBJECT& obj,
 }
 
 //-----------------------------------------------------------------------------
-// Dispatch
-//-----------------------------------------------------------------------------
-static SQInteger Script_ModHookDispatch(HSQUIRRELVM v)
-{
-	const SQInteger nTop = sq_gettop(v);
-
-	if (nTop < 5)
-		return sq_throwerror(v, "__r1d_ModHookDispatch: wrong argument count");
-
-	const SQChar* pszTarget = nullptr;
-
-	if (SQ_FAILED(sq_getstring(v, 2, &pszTarget)))
-		return sq_throwerror(v, "__r1d_ModHookDispatch: target must be a string");
-
-	const std::string svTarget = pszTarget ? pszTarget : "";
-
-	HSQOBJECT original;
-	sq_getstackobj(v, 3, &original);
-
-	if (!IsCallableObject(original))
-		return sq_throwerror(v, "__r1d_ModHookDispatch: original must be a function");
-
-	SQObjectPtr receiver = stack_get(v, 4);
-
-	std::vector<SQObjectPtr> args;
-	{
-		HSQOBJECT arrayObj;
-		sq_getstackobj(v, 5, &arrayObj);
-
-		if (sq_isarray(arrayObj))
-		{
-			SQArray* const pArray = _array(arrayObj);
-			args.reserve(static_cast<size_t>(pArray->Size()));
-
-			for (SQInteger i = 0; i < pArray->Size(); i++)
-			{
-				SQObjectPtr value;
-
-				if (pArray->Get(i, value))
-					args.push_back(value);
-			}
-		}
-		else if (!sq_isnull(arrayObj))
-		{
-			return sq_throwerror(v, "__r1d_ModHookDispatch: args must be an array");
-		}
-	}
-
-	struct Snapshot_t
-	{
-		HSQOBJECT m_Callback;
-		bool m_bPost;
-	};
-
-	std::vector<Snapshot_t> hooks;
-	ContextRegistry* const reg = RegistryForVM(v);
-
-	if (reg && reg->m_pVM && reg->m_pVM->GetVM() == v)
-	{
-		const auto it = reg->m_Targets.find(svTarget);
-
-		if (it != reg->m_Targets.end())
-		{
-			hooks.reserve(it->second.m_Hooks.size());
-
-			for (const HookEntry& entry : it->second.m_Hooks)
-			{
-				Snapshot_t snapshot;
-				snapshot.m_bPost = entry.m_bPost;
-				RetainObject(v, entry.m_Callback, snapshot.m_Callback);
-				hooks.push_back(snapshot);
-			}
-		}
-	}
-
-	const auto releaseHooks = [&]()
-	{
-		for (Snapshot_t& snapshot : hooks)
-			ReleaseObject(v, snapshot.m_Callback);
-
-		hooks.clear();
-	};
-
-	// Pre hooks: callback( ...args ) with the hooked function's receiver.
-	for (Snapshot_t& snapshot : hooks)
-	{
-		if (snapshot.m_bPost)
-			continue;
-
-		const SQInteger nBase = sq_gettop(v);
-		sq_pushobject(v, snapshot.m_Callback);
-		PushObjectPtr(v, receiver);
-
-		for (const SQObjectPtr& arg : args)
-			PushObjectPtr(v, arg);
-
-		const SQRESULT result = sq_call(v, 1 + static_cast<SQInteger>(args.size()), SQFalse, SQTrue);
-
-		if (SQ_FAILED(result))
-		{
-			sq_settop(v, nBase);
-			releaseHooks();
-			return SQ_ERROR;
-		}
-
-		sq_settop(v, nBase);
-	}
-
-	SQObjectPtr resultValue;
-	{
-		const SQInteger nBase = sq_gettop(v);
-		sq_pushobject(v, original);
-		PushObjectPtr(v, receiver);
-
-		for (const SQObjectPtr& arg : args)
-			PushObjectPtr(v, arg);
-
-		const SQRESULT result = sq_call(v, 1 + static_cast<SQInteger>(args.size()), SQTrue, SQTrue);
-
-		if (SQ_FAILED(result))
-		{
-			sq_settop(v, nBase);
-			releaseHooks();
-			return SQ_ERROR;
-		}
-
-		resultValue = stack_get(v, -1);
-		sq_settop(v, nBase);
-	}
-
-	// Post hooks: callback( result, ...args ) with the hooked receiver;
-	// a non-null return replaces the result.
-	for (Snapshot_t& snapshot : hooks)
-	{
-		if (!snapshot.m_bPost)
-			continue;
-
-		const SQInteger nBase = sq_gettop(v);
-		sq_pushobject(v, snapshot.m_Callback);
-		PushObjectPtr(v, receiver);
-		PushObjectPtr(v, resultValue);
-
-		for (const SQObjectPtr& arg : args)
-			PushObjectPtr(v, arg);
-
-		const SQRESULT result = sq_call(v, 2 + static_cast<SQInteger>(args.size()), SQTrue, SQTrue);
-
-		if (SQ_FAILED(result))
-		{
-			sq_settop(v, nBase);
-			releaseHooks();
-			return SQ_ERROR;
-		}
-
-		const SQObjectPtr& returned = stack_get(v, -1);
-
-		if (!sq_isnull(returned))
-			resultValue = returned;
-
-		sq_settop(v, nBase);
-	}
-
-	releaseHooks();
-
-	PushObjectPtr(v, resultValue);
-	return 1;
-}
-
-//-----------------------------------------------------------------------------
 // Public natives
 //-----------------------------------------------------------------------------
 static SQInteger Script_Mod_AddHookCommon(HSQUIRRELVM v, const bool bExplicitPhase)
@@ -926,13 +893,13 @@ static SQInteger Script_Mod_AddHookCommon(HSQUIRRELVM v, const bool bExplicitPha
 
 	HSQOBJECT callback;
 	const SQInteger nTop = sq_gettop(v);
-	SQInteger nFirstOption = 4;
 	bool bPost = true;
 	SQInteger nPriority = 0;
 	std::string svModId;
 
 	if (bExplicitPhase)
 	{
+		// Mod_HookFunction( target[2], phase[3], callback[4] [, priority[5] [, modId[6]]] )
 		const SQChar* pszPhase = nullptr;
 
 		if (SQ_FAILED(sq_getstring(v, 3, &pszPhase)))
@@ -946,81 +913,85 @@ static SQInteger Script_Mod_AddHookCommon(HSQUIRRELVM v, const bool bExplicitPha
 		if (!IsCallableObject(callback))
 			return sq_throwerror(v, "Mod_HookFunction: callback must be a function");
 
-		nFirstOption = 5;
+		if (nTop >= 5 && sq_gettype(v, 5) != OT_NULL)
+		{
+			if (SQ_FAILED(sq_getinteger(v, 5, &nPriority)))
+				return sq_throwerror(v, "Mod_HookFunction: priority must be an integer");
+		}
+
+		if (nTop >= 6 && sq_gettype(v, 6) != OT_NULL)
+		{
+			const SQChar* pszModId = nullptr;
+
+			if (SQ_FAILED(sq_getstring(v, 6, &pszModId)))
+				return sq_throwerror(v, "Mod_HookFunction: modId must be a string");
+
+			svModId = pszModId ? pszModId : "";
+		}
 	}
 	else
 	{
+		// Mod_AddHook( target[2], callback[3] [, options|phase[4] [, priority[5] [, modId[6]]]] )
 		sq_getstackobj(v, 3, &callback);
 
 		if (!IsCallableObject(callback))
 			return sq_throwerror(v, "Mod_AddHook: callback must be a function");
-	}
 
-	if (nTop >= nFirstOption)
-	{
-		const SQObjectType eType = sq_gettype(v, nFirstOption);
-
-		if (bExplicitPhase)
+		if (nTop >= 4)
 		{
-			if (eType != OT_NULL)
+			const SQObjectType eType = sq_gettype(v, 4);
+
+			if (eType == OT_STRING)
 			{
-				if (SQ_FAILED(sq_getinteger(v, nFirstOption, &nPriority)))
-					return sq_throwerror(v, "Mod_HookFunction: priority must be an integer");
+				const SQChar* pszPhase = nullptr;
+				sq_getstring(v, 4, &pszPhase);
+
+				if (!ScriptHooksLogic::ParsePhase(pszPhase, bPost))
+					return sq_throwerror(v, "Mod_AddHook: phase must be 'pre' or 'post'");
+			}
+			else if (eType == OT_TABLE)
+			{
+				HSQOBJECT options;
+				sq_getstackobj(v, 4, &options);
+				std::string svPhase;
+				bool bFound = false;
+
+				if (!ReadStringField(v, options, "phase", svPhase, bFound))
+					return sq_throwerror(v, "Mod_AddHook: options.phase must be a string");
+
+				if (bFound && !ScriptHooksLogic::ParsePhase(svPhase.c_str(), bPost))
+					return sq_throwerror(v, "Mod_AddHook: options.phase must be 'pre' or 'post'");
+
+				if (!ReadIntField(v, options, "priority", nPriority, bFound))
+					return sq_throwerror(v, "Mod_AddHook: options.priority must be an integer");
+
+				if (!ReadStringField(v, options, "modId", svModId, bFound))
+					return sq_throwerror(v, "Mod_AddHook: options.modId must be a string");
+
+				if (!bFound && !ReadStringField(v, options, "mod", svModId, bFound))
+					return sq_throwerror(v, "Mod_AddHook: options.mod must be a string");
+			}
+			else if (eType != OT_NULL)
+			{
+				return sq_throwerror(v, "Mod_AddHook: options must be a table, phase string or null");
 			}
 		}
-		else if (eType == OT_STRING)
+
+		if (nTop >= 5 && sq_gettype(v, 5) != OT_NULL)
 		{
-			const SQChar* pszPhase = nullptr;
-			sq_getstring(v, nFirstOption, &pszPhase);
-
-			if (!ScriptHooksLogic::ParsePhase(pszPhase, bPost))
-				return sq_throwerror(v, "Mod_AddHook: phase must be 'pre' or 'post'");
+			if (SQ_FAILED(sq_getinteger(v, 5, &nPriority)))
+				return sq_throwerror(v, "Mod_AddHook: priority must be an integer");
 		}
-		else if (eType == OT_TABLE)
+
+		if (nTop >= 6 && sq_gettype(v, 6) != OT_NULL)
 		{
-			HSQOBJECT options;
-			sq_getstackobj(v, nFirstOption, &options);
-			std::string svPhase;
-			bool bFound = false;
+			const SQChar* pszModId = nullptr;
 
-			if (!ReadStringField(v, options, "phase", svPhase, bFound))
-				return sq_throwerror(v, "Mod_AddHook: options.phase must be a string");
+			if (SQ_FAILED(sq_getstring(v, 6, &pszModId)))
+				return sq_throwerror(v, "Mod_AddHook: modId must be a string");
 
-			if (bFound && !ScriptHooksLogic::ParsePhase(svPhase.c_str(), bPost))
-				return sq_throwerror(v, "Mod_AddHook: options.phase must be 'pre' or 'post'");
-
-			if (!ReadIntField(v, options, "priority", nPriority, bFound))
-				return sq_throwerror(v, "Mod_AddHook: options.priority must be an integer");
-
-			if (!ReadStringField(v, options, "modId", svModId, bFound))
-				return sq_throwerror(v, "Mod_AddHook: options.modId must be a string");
-
-			if (!bFound && !ReadStringField(v, options, "mod", svModId, bFound))
-				return sq_throwerror(v, "Mod_AddHook: options.mod must be a string");
+			svModId = pszModId ? pszModId : "";
 		}
-		else if (eType != OT_NULL)
-		{
-			return sq_throwerror(v, "Mod_AddHook: options must be a table, phase string or null");
-		}
-	}
-
-	const SQInteger nPriorityArg = nFirstOption + 1;
-	const SQInteger nModIdArg = nFirstOption + 2;
-
-	if (nTop >= nPriorityArg && sq_gettype(v, nPriorityArg) != OT_NULL)
-	{
-		if (SQ_FAILED(sq_getinteger(v, nPriorityArg, &nPriority)))
-			return sq_throwerror(v, "Mod_AddHook: priority must be an integer");
-	}
-
-	if (nTop >= nModIdArg && sq_gettype(v, nModIdArg) != OT_NULL)
-	{
-		const SQChar* pszModId = nullptr;
-
-		if (SQ_FAILED(sq_getstring(v, nModIdArg, &pszModId)))
-			return sq_throwerror(v, "Mod_AddHook: modId must be a string");
-
-		svModId = pszModId ? pszModId : "";
 	}
 
 	SQInteger nId = 0;
@@ -1144,6 +1115,17 @@ static SQInteger Script_Mod_RegisterManifest(HSQUIRRELVM v)
 	};
 
 	std::vector<Spec_t> specs;
+	struct SpecReleaseGuard_t
+	{
+		HSQUIRRELVM m_v;
+		std::vector<Spec_t>& m_Specs;
+		~SpecReleaseGuard_t()
+		{
+			for (Spec_t& s : m_Specs)
+				ReleaseObject(m_v, s.m_Callback);
+		}
+	} specGuard{ v, specs };
+
 	SQArray* const pArray = _array(hooksObj);
 
 	for (SQInteger i = 0; i < pArray->Size(); i++)
@@ -1172,31 +1154,46 @@ static SQInteger Script_Mod_RegisterManifest(HSQUIRRELVM v)
 
 		HSQOBJECT callback;
 
-		if (!GetObjectField(v, entryObj, "callback", callback, false))
+		if (!GetObjectField(v, entryObj, "callback", callback, true))
 			return sq_throwerror(v, "Mod_RegisterManifest: hook entry needs a callback");
 
 		if (!IsCallableObject(callback))
+		{
+			ReleaseObject(v, callback);
 			return sq_throwerror(v, "Mod_RegisterManifest: hook callback must be a function");
+		}
 
 		bool bPost = true;
 		std::string svPhase;
 
 		if (!ReadStringField(v, entryObj, "phase", svPhase, bFound))
+		{
+			ReleaseObject(v, callback);
 			return sq_throwerror(v, "Mod_RegisterManifest: hook phase must be a string");
+		}
 
 		if (bFound && !ScriptHooksLogic::ParsePhase(svPhase.c_str(), bPost))
+		{
+			ReleaseObject(v, callback);
 			return sq_throwerror(v, "Mod_RegisterManifest: hook phase must be 'pre' or 'post'");
+		}
 
 		SQInteger nPriority = 0;
 
 		if (!ReadIntField(v, entryObj, "priority", nPriority, bFound))
+		{
+			ReleaseObject(v, callback);
 			return sq_throwerror(v, "Mod_RegisterManifest: hook priority must be an integer");
+		}
 
 		std::string svModId = svManifestModId;
 		std::string svEntryMod;
 
 		if (!ReadStringField(v, entryObj, "modId", svEntryMod, bFound))
+		{
+			ReleaseObject(v, callback);
 			return sq_throwerror(v, "Mod_RegisterManifest: hook modId must be a string");
+		}
 
 		if (bFound)
 		{
@@ -1204,6 +1201,7 @@ static SQInteger Script_Mod_RegisterManifest(HSQUIRRELVM v)
 		}
 		else if (!ReadStringField(v, entryObj, "mod", svEntryMod, bFound))
 		{
+			ReleaseObject(v, callback);
 			return sq_throwerror(v, "Mod_RegisterManifest: hook mod must be a string");
 		}
 		else if (bFound)
@@ -1250,11 +1248,6 @@ static SQInteger Script_Mod_RegisterManifest(HSQUIRRELVM v)
 
 static void ScriptHooks_RegisterFunctions(CSquirrelVM* const s)
 {
-	Script_RegisterFunction(s, "__r1d_ModHookDispatch", "Mod_HookDispatch",
-		"Internal hook chain dispatcher", "void",
-		"( string target, function original, var receiver, array args )", ".....", 5,
-		Script_ModHookDispatch);
-
 	Script_RegisterFunction(s, "Mod_AddHook", "Script_Mod_AddHook",
 		"Add a pre/post hook to a script function or event by name; returns the hook id. "
 		"Mod_AddHook( target, callback [, options | phase [, priority [, modId ]]] )",
@@ -1299,6 +1292,7 @@ static void ResetRegistryWithRelease(HSQUIRRELVM v, ContextRegistry& reg)
 
 			ReleaseObject(v, target.m_Original);
 			ReleaseObject(v, target.m_Wrapper);
+			ReleaseObject(v, target.m_StateTable);
 		}
 
 		ReleaseObject(v, reg.m_Factory);

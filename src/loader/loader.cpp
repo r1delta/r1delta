@@ -135,15 +135,19 @@ static const wchar_t* const LOADER_GUI_LAUNCHER_EXE = L"r1delta.exe";
 // Purpose: starts the GUI launcher, which checks the installation and then
 //          starts this executable again with the launcher variable set
 //-----------------------------------------------------------------------------
-static void Loader_StartGuiLauncher(const std::wstring& svRootDir, const bool bAppContainer)
+static void Loader_StartGuiLauncher(const std::wstring& svRootDir)
 {
 	const std::wstring svLauncherPath = svRootDir + L"\\" + LOADER_GUI_LAUNCHER_EXE;
 
-	// The launcher forwards its own command line to Titanfall.exe, so the
-	// sandbox switch reaches the game through this process too.
-	std::wstring svCommandLine = L"\"" + svLauncherPath + L"\"";
-	if (bAppContainer)
-		svCommandLine += L" " APPCONTAINER_PARM_W;
+	// Forward all command-line arguments to the GUI launcher so flags like
+	// -appcontainer, -r1delta_userdir, -dev, etc. reach Titanfall.exe intact.
+	std::wstring svParseError;
+	std::vector<std::wstring> vParsed = AppContainerDetail::ParseCommandLine(GetCommandLineW(), svParseError);
+	std::vector<std::wstring> vForwardArgs;
+	if (vParsed.size() > 1)
+		vForwardArgs.assign(vParsed.begin() + 1, vParsed.end());
+
+	std::wstring svCommandLine = AppContainerDetail::BuildCommandLine(svLauncherPath, vForwardArgs);
 	std::vector<wchar_t> vCommandLine(svCommandLine.begin(), svCommandLine.end());
 	vCommandLine.push_back(L'\0');
 
@@ -185,13 +189,19 @@ static int Loader_RunGame(const HINSTANCE hInstance, const int nCmdShow)
 		const DWORD nContentAttributes = GetFileAttributesW((svRootDir + L"\\r1\\GameInfo.txt").c_str());
 		if (nContentAttributes == INVALID_FILE_ATTRIBUTES || (nContentAttributes & FILE_ATTRIBUTE_DIRECTORY))
 		{
-			Loader_StartGuiLauncher(svRootDir, Loader_HasRawSwitchW(GetCommandLineW(), APPCONTAINER_PARM_W));
+			Loader_StartGuiLauncher(svRootDir);
 			return 1;
 		}
 	}
 #endif
 
 	// AppContainer sandbox: opt-in with -appcontainer or R1DELTA_APPCONTAINER=1.
+	// Fail closed if the child marker was spoofed outside an AppContainer token.
+	if (AppContainer_HasSpoofedChildMarker())
+	{
+		Loader_FatalText(L"R1DELTA_APPCONTAINER_CHILD is set outside an AppContainer; refusing to launch unsandboxed.");
+	}
+
 	// The sandbox cannot be entered in-process, so start this executable again
 	// with SECURITY_CAPABILITIES and wait for it.
 	if (AppContainer_IsRequested(GetCommandLineW()) && !AppContainer_IsCurrentProcess())
@@ -212,6 +222,13 @@ static int Loader_RunGame(const HINSTANCE hInstance, const int nCmdShow)
 
 		return static_cast<int>(dwExitCode);
 	}
+
+#ifdef LOADER_DEDICATED
+	// Detach the console only inside the actual game process (after any outer
+	// AppContainer wrapper has handed off console streams / reported errors).
+	if (Loader_ShouldDetachDedicatedConsole())
+		FreeConsole();
+#endif
 
 	// The working directory is left as inherited: the SDK reads the game
 	// content directory from it.
@@ -256,9 +273,6 @@ static int Loader_RunGame(const HINSTANCE hInstance, const int nCmdShow)
 #ifdef LOADER_DEDICATED
 int main()
 {
-	if (Loader_ShouldDetachDedicatedConsole())
-		FreeConsole();
-
 	return Loader_RunGame(GetModuleHandleW(NULL), SW_SHOWDEFAULT);
 }
 #else

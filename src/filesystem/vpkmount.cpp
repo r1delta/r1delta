@@ -132,6 +132,25 @@ void VPKMount_GetAddonPaths(vector<std::filesystem::path>& vecPaths)
 		vecPaths.push_back(pStore->GetArchives().front().m_Path);
 }
 
+std::shared_ptr<const CPackedStore> VPKMount_FindAddonStore(const std::filesystem::path& dirFile)
+{
+	const std::shared_ptr<const VPKStoreList_t> pStores = s_pAddonStores.load(std::memory_order_acquire);
+	if (!pStores)
+		return nullptr;
+
+	const std::filesystem::path normalized = dirFile.lexically_normal();
+	for (const std::shared_ptr<const CPackedStore>& pStore : *pStores)
+	{
+		if (!pStore || pStore->GetArchives().empty())
+			continue;
+		const std::filesystem::path mounted = pStore->GetArchives().front().m_Path.lexically_normal();
+		if (_wcsicmp(mounted.c_str(), normalized.c_str()) == 0)
+			return pStore;
+	}
+
+	return nullptr;
+}
+
 std::unique_ptr<CPackedStoreFile> VPKMount_OpenAddonFile(const char* pszPath)
 {
 	const std::shared_ptr<const VPKStoreList_t> pStores = s_pAddonStores.load(std::memory_order_acquire);

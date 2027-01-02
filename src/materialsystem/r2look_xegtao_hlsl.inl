@@ -122,6 +122,7 @@ cbuffer R2SourceCB : register( b1 )
     float2 g_pad;           // x = 1 / (1 - occlusionBias)
 }
 SamplerState g_samplerPointClamp : register( s0 );
+SamplerState g_samplerLinearClamp : register( s1 );
 
 #ifdef XE_GTAO_SHOW_DEBUG_VIZ
 #include "vaShared.hlsl"
@@ -212,6 +213,16 @@ lpfloat4 XeGTAO_CalculateEdges( const lpfloat centerZ, const lpfloat leftZ, cons
     edgesLRTB = min( abs( edgesLRTB ), abs( edgesLRTBSlopeAdjusted ) );
     return lpfloat4(saturate( ( 1.25 - edgesLRTB / (centerZ * 0.011) ) ));
 }
+lpfloat4 XeGTAO_CalculateEdgesRelaxed( const lpfloat centerZ, const lpfloat leftZ, const lpfloat rightZ, const lpfloat topZ, const lpfloat bottomZ, const lpfloat foliage )
+{
+    lpfloat4 edgesLRTB = lpfloat4( leftZ, rightZ, topZ, bottomZ ) - (lpfloat)centerZ;
+    lpfloat slopeLR = (edgesLRTB.y - edgesLRTB.x) * 0.5;
+    lpfloat slopeTB = (edgesLRTB.w - edgesLRTB.z) * 0.5;
+    lpfloat4 edgesLRTBSlopeAdjusted = edgesLRTB + lpfloat4( slopeLR, -slopeLR, slopeTB, -slopeTB );
+    edgesLRTB = min( abs( edgesLRTB ), abs( edgesLRTBSlopeAdjusted ) );
+    const lpfloat scale = lerp( (lpfloat)0.011, (lpfloat)0.14, foliage );
+    return lpfloat4(saturate( ( 1.25 - edgesLRTB / max( centerZ * scale, (lpfloat)1e-4 ) ) ));
+}
 lpfloat XeGTAO_PackEdges( lpfloat4 edgesLRTB )
 {
     edgesLRTB = round( saturate( edgesLRTB ) * 2.9 );
@@ -297,8 +308,8 @@ R"R2XEGTAO(    mtx[1][1] = e + h * v.y * v.y;
     mtx[2][2] = e + hvz * v.z;
     return mtx;
 }
-void XeGTAO_MainPass( const uint2 pixCoord, lpfloat sliceCount, lpfloat stepsPerSlice, const lpfloat2 localNoise, lpfloat3 viewspaceNormal, const GTAOConstants consts,
-    Texture2D<lpfloat> sourceViewspaceDepth, SamplerState depthSampler, RWTexture2D<unorm float> outWorkingAOTerm, RWTexture2D<unorm float> outWorkingEdges )
+void XeGTAO_MainPass( const uint2 pixCoord, lpfloat sliceCount, lpfloat stepsPerSlice, const lpfloat2 localNoise, lpfloat3 viewspaceNormal, const lpfloat foliage, const GTAOConstants consts,
+    Texture2D<lpfloat> sourceViewspaceDepth, SamplerState depthSampler, SamplerState linearSampler, RWTexture2D<unorm float> outWorkingAOTerm, RWTexture2D<unorm float> outWorkingEdges )
 {
     float2 normalizedScreenPos = (pixCoord + float2(0.5,0.5)) * consts.ViewportPixelSize;
     lpfloat4 valuesUL   = sourceViewspaceDepth.GatherRed( depthSampler, float2( pixCoord * consts.ViewportPixelSize )               );
@@ -308,7 +319,10 @@ void XeGTAO_MainPass( const uint2 pixCoord, lpfloat sliceCount, lpfloat stepsPer
     const lpfloat pixTZ = valuesUL.z;
     const lpfloat pixRZ = valuesBR.z;
     const lpfloat pixBZ = valuesBR.x;
-    lpfloat4 edgesLRTB  = XeGTAO_CalculateEdges( (lpfloat)viewspaceZ, (lpfloat)pixLZ, (lpfloat)pixRZ, (lpfloat)pixTZ, (lpfloat)pixBZ );
+    lpfloat4 edgesLRTB  = XeGTAO_CalculateEdgesRelaxed( (lpfloat)viewspaceZ, (lpfloat)pixLZ, (lpfloat)pixRZ, (lpfloat)pixTZ, (lpfloat)pixBZ, foliage );
+    // On fragmented thin grass/foliage blades, relax bilateral edge weights so CSDenoise smoothly filters
+    // out high-frequency blade noise instead of locking raw static noise/moire onto every blade.
+    edgesLRTB = lerp( edgesLRTB, (lpfloat4)1.0, saturate( foliage ) );
     outWorkingEdges[pixCoord] = XeGTAO_PackEdges(edgesLRTB);
 #ifdef XE_GTAO_GENERATE_NORMALS_INPLACE
     float3 CENTER   = XeGTAO_ComputeViewspacePosition( normalizedScreenPos, viewspaceZ, consts );
@@ -318,6 +332,25 @@ void XeGTAO_MainPass( const uint2 pixCoord, lpfloat sliceCount, lpfloat stepsPer
     float3 BOTTOM   = XeGTAO_ComputeViewspacePosition( normalizedScreenPos + float2( 0,  1) * consts.ViewportPixelSize, pixBZ, consts );
     viewspaceNormal = (lpfloat3)XeGTAO_CalculateNormal( edgesLRTB, CENTER, LEFT, RIGHT, TOP, BOTTOM );
 #endif
+#if XE_GTAO_USE_DEFAULT_CONSTANTS != 0
+    const lpfloat effectRadius              = (lpfloat)consts.EffectRadius * (lpfloat)XE_GTAO_DEFAULT_RADIUS_MULTIPLIER;
+    const lpfloat sampleDistributionPower   = (lpfloat)XE_GTAO_DEFAULT_SAMPLE_DISTRIBUTION_POWER;
+    const lpfloat thinOccluderCompensation  = (lpfloat)XE_GTAO_DEFAULT_THIN_OCCLUDER_COMPENSATION;
+    const lpfloat falloffRange              = (lpfloat)XE_GTAO_DEFAULT_FALLOFF_RANGE * effectRadius;
+#else
+    const lpfloat effectRadius              = (lpfloat)consts.EffectRadius * (lpfloat)consts.RadiusMultiplier;
+    const lpfloat sampleDistributionPower   = (lpfloat)consts.SampleDistributionPower;
+    const lpfloat thinOccluderCompensation  = (lpfloat)consts.ThinOccluderCompensation;
+    const lpfloat falloffRange              = (lpfloat)consts.EffectFalloffRange * effectRadius;
+#endif
+    // On fragmented thin foliage/grass blades, anchor the ray origin smoothly to the bilinear MIP2 background depth
+    // (only when within EffectRadius so silhouette edges stay razor-sharp).
+    if( foliage > (lpfloat)0.001 )
+    {
+        const float zSmooth = sourceViewspaceDepth.SampleLevel( linearSampler, normalizedScreenPos, 2.0 ).x;
+        const float zDiffOk = saturate( 1.0 - abs( zSmooth - (float)viewspaceZ ) / max( (float)effectRadius, 1.0 ) );
+        viewspaceZ = (lpfloat)lerp( (float)viewspaceZ, zSmooth, (float)foliage * zDiffOk );
+    }
 #ifdef XE_GTAO_FP32_DEPTHS
     viewspaceZ *= 0.99999;     // this is good for FP32 depth buffer
 #else
@@ -330,17 +363,6 @@ void XeGTAO_MainPass( const uint2 pixCoord, lpfloat sliceCount, lpfloat stepsPer
 #endif
 #ifdef XE_GTAO_SHOW_EDGES
     g_outputDbgImage[pixCoord] = 1.0 - float4( edgesLRTB.x, edgesLRTB.y * 0.5 + edgesLRTB.w * 0.5, edgesLRTB.z, 1.0 );
-#endif
-#if XE_GTAO_USE_DEFAULT_CONSTANTS != 0
-    const lpfloat effectRadius              = (lpfloat)consts.EffectRadius * (lpfloat)XE_GTAO_DEFAULT_RADIUS_MULTIPLIER;
-    const lpfloat sampleDistributionPower   = (lpfloat)XE_GTAO_DEFAULT_SAMPLE_DISTRIBUTION_POWER;
-    const lpfloat thinOccluderCompensation  = (lpfloat)XE_GTAO_DEFAULT_THIN_OCCLUDER_COMPENSATION;
-    const lpfloat falloffRange              = (lpfloat)XE_GTAO_DEFAULT_FALLOFF_RANGE * effectRadius;
-#else
-    const lpfloat effectRadius              = (lpfloat)consts.EffectRadius * (lpfloat)consts.RadiusMultiplier;
-    const lpfloat sampleDistributionPower   = (lpfloat)consts.SampleDistributionPower;
-    const lpfloat thinOccluderCompensation  = (lpfloat)consts.ThinOccluderCompensation;
-    const lpfloat falloffRange              = (lpfloat)consts.EffectFalloffRange * effectRadius;
 #endif
     const lpfloat falloffFrom       = effectRadius * ((lpfloat)1-(lpfloat)consts.EffectFalloffRange);
     const lpfloat falloffMul        = (lpfloat)-1.0 / ( falloffRange );
@@ -408,7 +430,7 @@ void XeGTAO_MainPass( const uint2 pixCoord, lpfloat sliceCount, lpfloat stepsPer
                 s       += minS;
                 lpfloat2 sampleOffset = s * omega;
                 lpfloat sampleOffsetLength = length( sampleOffset );
-                const lpfloat mipLevel    = (lpfloat)clamp( log2( sampleOffsetLength ) - consts.DepthMIPSamplingOffset, 0, XE_GTAO_DEPTH_MIP_LEVELS );
+                const lpfloat mipLevel    = (lpfloat)clamp( max( log2( sampleOffsetLength ) - consts.DepthMIPSamplingOffset, (float)foliage * 2.0 ), 0.0, (float)(XE_GTAO_DEPTH_MIP_LEVELS - 1) );
                 sampleOffset = round(sampleOffset) * (lpfloat2)consts.ViewportPixelSize;
 #ifdef XE_GTAO_SHOW_DEBUG_VIZ
                 int mipLevelU = (int)round(mipLevel);
@@ -420,10 +442,14 @@ void XeGTAO_MainPass( const uint2 pixCoord, lpfloat sliceCount, lpfloat stepsPer
                 }
 #endif
                 float2 sampleScreenPos0 = normalizedScreenPos + sampleOffset;
-                float  SZ0 = sourceViewspaceDepth.SampleLevel( depthSampler, sampleScreenPos0, mipLevel ).x;
+                float  SZ0 = (mipLevel >= (lpfloat)0.5)
+                    ? sourceViewspaceDepth.SampleLevel( linearSampler, sampleScreenPos0, mipLevel ).x
+                    : sourceViewspaceDepth.SampleLevel( depthSampler, sampleScreenPos0, 0.0 ).x;
                 float3 samplePos0 = XeGTAO_ComputeViewspacePosition( sampleScreenPos0, SZ0, consts );
                 float2 sampleScreenPos1 = normalizedScreenPos - sampleOffset;
-                float  SZ1 = sourceViewspaceDepth.SampleLevel( depthSampler, sampleScreenPos1, mipLevel ).x;
+                float  SZ1 = (mipLevel >= (lpfloat)0.5)
+                    ? sourceViewspaceDepth.SampleLevel( linearSampler, sampleScreenPos1, mipLevel ).x
+                    : sourceViewspaceDepth.SampleLevel( depthSampler, sampleScreenPos1, 0.0 ).x;
                 float3 samplePos1 = XeGTAO_ComputeViewspacePosition( sampleScreenPos1, SZ1, consts );
                 float3 sampleDelta0     = (samplePos0 - float3(pixCenterPos)); // using lpfloat for sampleDelta causes precision issues
                 float3 sampleDelta1     = (samplePos1 - float3(pixCenterPos)); // using lpfloat for sampleDelta causes precision issues
@@ -492,6 +518,7 @@ void XeGTAO_MainPass( const uint2 pixCoord, lpfloat sliceCount, lpfloat stepsPer
         visibility /= (lpfloat)sliceCount;
         visibility = pow( max( visibility * (lpfloat)g_pad.x, (lpfloat)0 ), (lpfloat)consts.FinalValuePower );
         visibility = max( (lpfloat)0.03, visibility );
+        visibility = lerp( visibility, (lpfloat)1.0, (lpfloat)saturate( 0.92 * foliage ) );
         visibility = lerp( visibility, (lpfloat)1.0, (lpfloat)saturate( (viewspaceZ - g_fade.x) * g_fade.y ) );
         if( viewspaceZ > (lpfloat)60000.0 ) visibility = (lpfloat)1.0;      // sky (depth 1.0 -> clamped 65504): never occluded
 #ifdef XE_GTAO_COMPUTE_BENT_NORMALS
@@ -736,11 +763,68 @@ void CSPrefilter( uint2 dispatchThreadID : SV_DispatchThreadID, uint2 groupThrea
 #if defined(R2_PASS_NORMALS)
 Texture2D<float>            g_srcRawDepth           : register( t0 );
 RWTexture2D<uint>           g_outNormalmap          : register( u0 );
+groupshared float           gs_nrmZ[14][14];
 [numthreads(XE_GTAO_NUMTHREADS_X, XE_GTAO_NUMTHREADS_Y, 1)]
-void CSNormals( const uint2 pixCoord : SV_DispatchThreadID )
+void CSNormals( const uint2 pixCoord : SV_DispatchThreadID, const uint2 gtid : SV_GroupThreadID, const uint2 gid : SV_GroupID )
 {
-    float3 viewspaceNormal = XeGTAO_ComputeViewspaceNormal( pixCoord, g_GTAOConsts, g_srcRawDepth, g_samplerPointClamp );
-    g_outNormalmap[ pixCoord ] = XeGTAO_FLOAT3_to_R11G11B10_UNORM( saturate( viewspaceNormal * 0.5 + 0.5 ) );
+    const int2 vpMax = int2( g_GTAOConsts.ViewportSize ) - 1;
+    const int2 tileOrigin = int2( gid ) * 8 - int2( 3, 3 );
+    const uint flatTid = gtid.y * 8u + gtid.x;
+    for( uint i = flatTid; i < 196u; i += 64u )
+    {
+        const uint ly = i / 14u;
+        const uint lx = i - ly * 14u;
+        const int2 q = clamp( tileOrigin + int2( lx, ly ), int2( 0, 0 ), vpMax );
+        const float d = g_srcRawDepth.Load( int3( q + int2( g_srcOffset ), 0 ) );
+        gs_nrmZ[ly][lx] = XeGTAO_ScreenSpaceToViewSpaceDepth( d, g_GTAOConsts );
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if( pixCoord.x >= (uint)g_GTAOConsts.ViewportSize.x || pixCoord.y >= (uint)g_GTAOConsts.ViewportSize.y )
+        return;
+
+    const uint cx = gtid.x + 3u;
+    const uint cy = gtid.y + 3u;
+    const float viewspaceZ = gs_nrmZ[cy][cx];
+    const float pixLZ = gs_nrmZ[cy][cx - 1u];
+    const float pixRZ = gs_nrmZ[cy][cx + 1u];
+    const float pixTZ = gs_nrmZ[cy - 1u][cx];
+    const float pixBZ = gs_nrmZ[cy + 1u][cx];
+
+    // 5x5 average of stride-1 non-monotonic depth spikes: ~0 on terrain/walls/rock corners/silhouettes, ~0.014 on 3D alpha-tested grass blades.
+    float spSum = 0.0;
+    [unroll] for( int dy = -2; dy <= 2; dy++ )
+    {
+        [unroll] for( int dx = -2; dx <= 2; dx++ )
+        {
+            const uint py = cy + dy;
+            const uint px = cx + dx;
+            const float zc = gs_nrmZ[py][px];
+            const float zl = gs_nrmZ[py][px - 1u];
+            const float zr = gs_nrmZ[py][px + 1u];
+            const float zt = gs_nrmZ[py - 1u][px];
+            const float zb = gs_nrmZ[py + 1u][px];
+            const float spX = min( max( 0.0, min( zl, zr ) - zc ) + max( 0.0, zc - max( zl, zr ) ), zc * 0.12 );
+            const float spY = min( max( 0.0, min( zt, zb ) - zc ) + max( 0.0, zc - max( zt, zb ) ), zc * 0.12 );
+            spSum += (spX + spY) / max( zc, 1.0 );
+        }
+    }
+    const float foliage = smoothstep( 0.0008, 0.0045, spSum * 0.04 );
+
+    const float2 normalizedScreenPos = (pixCoord + float2( 0.5, 0.5 )) * g_GTAOConsts.ViewportPixelSize;
+    const lpfloat4 edgesLRTB = XeGTAO_CalculateEdges( (lpfloat)viewspaceZ, (lpfloat)pixLZ, (lpfloat)pixRZ, (lpfloat)pixTZ, (lpfloat)pixBZ );
+    const float3 CENTER = XeGTAO_ComputeViewspacePosition( normalizedScreenPos, viewspaceZ, g_GTAOConsts );
+    const float3 LEFT   = XeGTAO_ComputeViewspacePosition( normalizedScreenPos + float2(-1,  0) * g_GTAOConsts.ViewportPixelSize, pixLZ, g_GTAOConsts );
+    const float3 RIGHT  = XeGTAO_ComputeViewspacePosition( normalizedScreenPos + float2( 1,  0) * g_GTAOConsts.ViewportPixelSize, pixRZ, g_GTAOConsts );
+    const float3 TOP    = XeGTAO_ComputeViewspacePosition( normalizedScreenPos + float2( 0, -1) * g_GTAOConsts.ViewportPixelSize, pixTZ, g_GTAOConsts );
+    const float3 BOTTOM = XeGTAO_ComputeViewspacePosition( normalizedScreenPos + float2( 0,  1) * g_GTAOConsts.ViewportPixelSize, pixBZ, g_GTAOConsts );
+    float3 viewspaceNormal = XeGTAO_CalculateNormal( edgesLRTB, CENTER, LEFT, RIGHT, TOP, BOTTOM );
+    if( foliage > 0.001 )
+    {
+        const float3 viewVec = normalize( -CENTER );
+        viewspaceNormal = normalize( lerp( viewspaceNormal, viewVec, foliage ) );
+    }
+    g_outNormalmap[ pixCoord ] = XeGTAO_FLOAT4_to_R8G8B8A8_UNORM( (lpfloat4)float4( saturate( viewspaceNormal * 0.5 + 0.5 ), foliage ) );
 }
 #endif
 #if defined(R2_PASS_MAIN)
@@ -748,23 +832,29 @@ Texture2D<lpfloat>          g_srcWorkingDepth       : register( t0 );
 Texture2D<uint>             g_srcNormalmap          : register( t1 );
 RWTexture2D<unorm float>    g_outWorkingAOTerm      : register( u0 );
 RWTexture2D<unorm float>    g_outWorkingEdges       : register( u1 );
-lpfloat3 LoadNormal( int2 pos )
+void LoadNormalAndFoliage( int2 pos, out lpfloat3 outNormal, out lpfloat outFoliage )
 {
     uint packedInput = g_srcNormalmap.Load( int3(pos, 0) ).x;
-    float3 unpackedOutput = XeGTAO_R11G11B10_UNORM_to_FLOAT3( packedInput );
-    float3 normal = normalize(unpackedOutput * 2.0 - 1.0);
-    return (lpfloat3)normal;
+    lpfloat4 unpacked = XeGTAO_R8G8B8A8_UNORM_to_FLOAT4( packedInput );
+    outNormal = (lpfloat3)normalize( (float3)unpacked.xyz * 2.0 - 1.0 );
+    outFoliage = unpacked.w;
 }
 lpfloat2 SpatioTemporalNoise( uint2 pixCoord, uint temporalIndex )
 {
-    uint index = HilbertIndex( pixCoord.x, pixCoord.y );
-    index += 288*(temporalIndex%64);
-    return lpfloat2( frac( 0.5 + index * float2(0.75487766624669276005, 0.5698402909980532659114) ) );
+    // Jimenez Interleaved Gradient Noise: pure high-frequency blue-like spectrum ideal for non-TAA
+    // spatially denoised GTAO (eliminates the low-frequency 64x64 Hilbert curve moire on foliage/grass).
+    float2 p = float2( pixCoord ) + float( temporalIndex % 64u ) * float2( 5.588238, 5.588238 );
+    float n0 = frac( 52.9829189 * frac( dot( p, float2( 0.06711056, 0.00583715 ) ) ) );
+    float n1 = frac( 52.9829189 * frac( dot( p + float2( 17.0, 31.0 ), float2( 0.06711056, 0.00583715 ) ) ) );
+    return lpfloat2( n0, n1 );
 }
 [numthreads(XE_GTAO_NUMTHREADS_X, XE_GTAO_NUMTHREADS_Y, 1)]
 void CSMain( const uint2 pixCoord : SV_DispatchThreadID )
 {
-    XeGTAO_MainPass( pixCoord, R2_SLICES, R2_STEPS, SpatioTemporalNoise(pixCoord, g_GTAOConsts.NoiseIndex), LoadNormal(pixCoord), g_GTAOConsts, g_srcWorkingDepth, g_samplerPointClamp, g_outWorkingAOTerm, g_outWorkingEdges );
+    lpfloat3 nrm;
+    lpfloat foliage;
+    LoadNormalAndFoliage( pixCoord, nrm, foliage );
+    XeGTAO_MainPass( pixCoord, R2_SLICES, R2_STEPS, SpatioTemporalNoise(pixCoord, g_GTAOConsts.NoiseIndex), nrm, foliage, g_GTAOConsts, g_srcWorkingDepth, g_samplerPointClamp, g_samplerLinearClamp, g_outWorkingAOTerm, g_outWorkingEdges );
 }
 #endif
 #if defined(R2_PASS_DENOISE)
@@ -800,12 +890,15 @@ void CSDownsample( uint2 id : SV_DispatchThreadID )
     }
     float z[4]; float mean = 0;
     [unroll] for( int i = 0; i < 4; i++ ) { z[i] = min( XeGTAO_ScreenSpaceToViewSpaceDepth( d[i], g_GTAOConsts ), 65504.0 ); mean += z[i] * 0.25; }
-    float best = d[0]; float bestErr = abs( z[0] - mean );
-    [unroll] for( int j = 1; j < 4; j++ ) { float e = abs( z[j] - mean ); if( e < bestErr ) { bestErr = e; best = d[j]; } }
-    bool planar = abs( z[0] + z[3] - z[1] - z[2] ) < 0.01 * mean + 1e-3 && (max(max(z[0],z[1]),max(z[2],z[3])) - min(min(z[0],z[1]),min(z[2],z[3]))) < 0.1 * mean;
-    if( planar )
-        best = g_GTAOConsts.DepthUnpackConsts.y - g_GTAOConsts.DepthUnpackConsts.x / mean;    // inverse of XeGTAO_ScreenSpaceToViewSpaceDepth
-    g_outHalfDepth[ id ] = best;
+    float zMin = min( min( z[0], z[1] ), min( z[2], z[3] ) );
+    float zMax = max( max( z[0], z[1] ), max( z[2], z[3] ) );
+    float zSpan = zMax - zMin;
+    bool planar = abs( z[0] + z[3] - z[1] - z[2] ) < 0.01 * mean + 1e-3 && zSpan < 0.1 * mean;
+    // Thin alpha-tested grass cards create moderate non-planar depth spikes inside a 2x2 block: anchor
+    // half-res depth smoothly to the underlying ground (zMax) so grass cards never alias into checkerboard moire.
+    bool grassSpike = !planar && (zSpan > 0.025 * mean) && (zSpan < 0.35 * mean);
+    float zOut = planar ? mean : (grassSpike ? zMax : (float)XeGTAO_DepthMIPFilter( (lpfloat)z[0], (lpfloat)z[1], (lpfloat)z[2], (lpfloat)z[3], g_GTAOConsts ));
+    g_outHalfDepth[ id ] = g_GTAOConsts.DepthUnpackConsts.y - g_GTAOConsts.DepthUnpackConsts.x / max( zOut, 1e-4 );
 }
 #endif
 #if defined(R2_PASS_UPSAMPLE)
@@ -826,7 +919,10 @@ void CSUpsample( uint2 id : SV_DispatchThreadID )
     float zc = R2_FullZ( ib );
     float zL = R2_FullZ( ib + int2(-1,0) ), zR = R2_FullZ( ib + int2(1,0) ), zT = R2_FullZ( ib + int2(0,-1) ), zB = R2_FullZ( ib + int2(0,1) );
     float slope = max( min( abs(zL - zc), abs(zR - zc) ), min( abs(zT - zc), abs(zB - zc) ) );
-    float tol = 0.01 * zc + 2.5 * slope + 1e-3;
+    float spX = max( 0.0, min( zL, zR ) - zc ) + max( 0.0, zc - max( zL, zR ) );
+    float spY = max( 0.0, min( zT, zB ) - zc ) + max( 0.0, zc - max( zT, zB ) );
+    float grassBlend = smoothstep( 0.008 * zc, 0.025 * zc, spX + spY );
+    float tol = 0.01 * zc + 2.5 * slope + 2.5 * (spX + spY) + 1e-3;
     float2 hp = ((float2)id + 0.5) * 0.5 - 0.5;
     int2 base = (int2)floor( hp );
     float2 f = hp - (float2)base;
@@ -838,7 +934,8 @@ void CSUpsample( uint2 id : SV_DispatchThreadID )
         float bw = ((o.x == 0) ? (1 - f.x) : f.x) * ((o.y == 0) ? (1 - f.y) : f.y);
         float zq = min( XeGTAO_ScreenSpaceToViewSpaceDepth( g_srcHalfDepth.Load( int3(q, 0) ), g_GTAOConsts ), 65504.0 );
         float rel = abs( zq - zc ) / tol;
-        float w = bw * exp2( -rel * rel ) + 1e-5;
+        // On high-frequency grass depth spikes, fall back smoothly to pure bilinear upsampling so 2x2 half-res blocks never moire.
+        float w = bw * lerp( exp2( -rel * rel ), 1.0, grassBlend ) + 1e-5;
         float ao = g_srcHalfAO.Load( int3(q, 0) );
         sum += w * ao; wsum += w;
     }

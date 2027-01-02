@@ -88,7 +88,7 @@ std::vector<uint8> BuildSrvRegister(const Id16& token);
 std::vector<uint8> BuildCliRegister(const Id16& ticket);
 std::vector<uint8> BuildPunch(const Id16& ticket, uint8 role);
 std::vector<uint8> BuildPunchReqAck(const Id16& ticket, const Ipv4Endpoint& client);
-std::vector<uint8> BuildPing(uint64 probeId, uint64 timestampUs);
+std::vector<uint8> BuildPing(uint64 probeId, uint64 timestampUs, size_t padBytes = 0);
 // serverTag: first 8 bytes of SHA-256 of the server's list key ("ip:port"),
 // so a client can tell which server answered (0 = unknown).
 std::vector<uint8> BuildPong(uint64 probeId, uint64 timestampUs, uint8 flags, uint64 serverTag = 0);

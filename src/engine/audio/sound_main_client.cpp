@@ -8,6 +8,9 @@
 #include "core/init.h"
 #include "engine/audio/sound_audio_file.h"
 #include "engine/audio/sound_main_client.h"
+#include "codecs/sound_cache.h"
+#include "codecs/sound_stream.h"
+#include "tier0/threadtools.h"
 #include "game/client/r1/sound_internal.h"
 #include "icliententity.h"
 #include <algorithm>
@@ -42,11 +45,18 @@ ON_DLL_LOAD("engine.dll", VSoundDedicatedVideoBindings, [](CModule&)
 	LogVarAdr("g_ppBikVideoServices", g_ppBikVideoServices);
 });
 
+void S_WaitAsyncUpdate()
+{
+	if (!IsDedicated() && v_S_WaitAsyncUpdate)
+		v_S_WaitAsyncUpdate();
+}
+
 void S_Shutdown()
 {
 	MilesAudio_Shutdown();
 	if (IsDedicated() && !*g_ppBikVideoServices)
 		return;
+	S_WaitAsyncUpdate();
 	v_S_Shutdown();
 }
 
@@ -57,6 +67,7 @@ ON_DLL_LOAD("engine.dll", VSoundCacheBindings, [](CModule&)
 {
 	// INVENTED NAME: no Source or binary evidence (docs/NAMES.md)
 	Module_CheckedRVA(g_EngineDll, 0x4A830, "48 83 EC 28 8B 05 ?? ?? ?? ?? 85 C0 74 05 83 F8 02 75 12").GetPtr(v_S_LoadSoundCache);
+	Module_CheckedRVA(g_EngineDll, 0x49420, "48 83 EC 28 80 3D 57 B8 E8 01 00 74 15 8B 15 61 FC E8 01 33 C9 FF 15 4D C8 48 00").GetPtr(v_S_WaitAsyncUpdate);
 	g_pnSoundCacheMode = g_EngineDll.Offset(0x6B8CC4).RCast<const int*>();
 	g_ppszSoundCacheFile = g_EngineDll.Offset(0x6BDA18).RCast<const char* const*>();
 	g_pnSoundCacheRecords = g_EngineDll.Offset(0x18CCFF0).RCast<const int*>();
@@ -64,8 +75,11 @@ ON_DLL_LOAD("engine.dll", VSoundCacheBindings, [](CModule&)
 	g_ppXAudio2 = g_EngineDll.Offset(0x1ED4A70).RCast<void**>();
 	g_pbSoundUnavailable = g_EngineDll.Offset(0x1ED4C81).RCast<bool*>();
 	g_pSoundMutex = g_EngineDll.Offset(0x232F5F0).RCast<CThreadMutex*>();
+	g_pStreamSlotTable = g_EngineDll.Offset(0x1ECD620).RCast<void*>();
+	g_ppStreamBuffer = g_EngineDll.Offset(0x1ED4628).RCast<void**>();
 	LogFunAdr("S_Shutdown", v_S_Shutdown);
 	LogFunAdr("S_LoadSoundCache", v_S_LoadSoundCache);
+	LogFunAdr("S_WaitAsyncUpdate", v_S_WaitAsyncUpdate);
 	LogVarAdr("g_pnSoundCacheMode", g_pnSoundCacheMode);
 	LogVarAdr("g_ppszSoundCacheFile", g_ppszSoundCacheFile);
 	LogVarAdr("g_pnSoundCacheRecords", g_pnSoundCacheRecords);
@@ -73,6 +87,8 @@ ON_DLL_LOAD("engine.dll", VSoundCacheBindings, [](CModule&)
 	LogVarAdr("g_ppXAudio2", g_ppXAudio2);
 	LogVarAdr("g_pbSoundUnavailable", g_pbSoundUnavailable);
 	LogVarAdr("g_pSoundMutex", g_pSoundMutex);
+	LogVarAdr("g_pStreamSlotTable", g_pStreamSlotTable);
+	LogVarAdr("g_ppStreamBuffer", g_ppStreamBuffer);
 });
 static __m128(*v_S_GetMasterVolume)();
 
@@ -280,8 +296,53 @@ DECLARE_HOOK(S_StopAllSounds, "engine.dll + 0x4A2D0 : 48 8B C4 57 41 56 41 57 48
 // The 16-byte copy boundaries are not Vector boundaries (forward is +12).
 DECLARE_HOOK(S_Update, "engine.dll + 0x4F720 : 48 8B C4 88 48 08 48 81 EC C8 00 00 00 48 83 3D 3B 53 E8 01 00",
 	[](auto& hook, bool bSynchronous) -> void
+{
+	// S_DrainAndFree calls S_Update(true) to finish fading voices during
+	// shutdown; drop any re-entrant async S_Update(false) while paused so no
+	// new WT_AsyncCall(S_MixWorker) can be queued against a torn-down buffer.
+	if (!bSynchronous && SoundStream_IsPaused())
+		return;
+
+	const Vector* pOrigin = g_EngineDll.Offset(0x23225A0).RCast<const Vector*>();
+	MilesAudio_SetListener(pOrigin[0], pOrigin[1], pOrigin[3]);
+	hook.Original(bSynchronous);
+}, [] { return !IsDedicated(); });
+
+// S_DrainAndFree stops sounds, spins on slot state/refcounts, then deletes the
+// 192 MiB stream buffer without nulling g_ppStreamBuffer or clearing the 512
+// slot entries. Drain SDK workers first and zero the table right after free so
+// nothing can submit into or read from a dangling buffer before S_LoadSoundCache.
+DECLARE_HOOK(S_DrainAndFree, "engine.dll + 0x480E0 : 48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 E8 DC 21 00 00",
+	[](auto& hook) -> void
+{
+	SoundStream_ScopedPause streamPause;
+	hook.Original();
+
+	if (*g_pnSoundCacheMode == SOUND_CACHE_MODE_WAV || *g_pnSoundCacheMode == SOUND_CACHE_MODE_OGG)
+		memset(g_pStreamSlotTable, 0, SOUND_STREAM_TABLE_BYTES);
+}, [] { return !IsDedicated(); });
+
+// Reject both stock and SDK stream submissions while teardown/rebuild is
+// active or the stream buffer has been freed.
+DECLARE_HOOK(S_StreamSubmit, "engine.dll + 0x48520 : 48 8B C4 44 89 40 18 89 50 10 48 89 48 08 55 53",
+	[](auto& hook, void* pRecord, int nChunk, int nStartFrame) -> void
+{
+	if (SoundStream_IsPaused() || !g_ppStreamBuffer || !*g_ppStreamBuffer)
+		return;
+
+	hook.Original(pRecord, nChunk, nStartFrame);
+}, [] { return !IsDedicated(); });
+
+// The engine's sound_reload_aliases path resets the stream buffer without
+// joining the async mix worker or holding g_pSoundMutex.
+DECLARE_HOOK(S_ResetStreamBuffer, "engine.dll + 0x48E60 : 48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 E8 5C 14 00 00",
+	[](auto& hook) -> void
+{
+	S_WaitAsyncUpdate();
+	CThreadMutex::Lock(g_pSoundMutex);
 	{
-		const Vector* pOrigin = g_EngineDll.Offset(0x23225A0).RCast<const Vector*>();
-		MilesAudio_SetListener(pOrigin[0], pOrigin[1], pOrigin[3]);
-		hook.Original(bSynchronous);
-	}, [] { return !IsDedicated(); });
+		SoundStream_ScopedPause streamPause;
+		hook.Original();
+	}
+	CThreadMutex::Unlock(g_pSoundMutex);
+}, [] { return !IsDedicated(); });

@@ -47,6 +47,12 @@ add_sources( SOURCE_GROUP "Titanfall 2 content"
     "r2cache.h"
     "titanfall2_install.cpp"
     "titanfall2_install.h"
+    "r5provider.cpp"
+    "r5provider.h"
+    "r5provider_core.cpp"
+    "r5provider_core.h"
+    "r5reloaded_install.cpp"
+    "r5reloaded_install.h"
 )
 
 

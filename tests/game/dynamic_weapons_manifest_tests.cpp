@@ -153,6 +153,28 @@ void TestNetworkOrder()
 	Check(NetworkOrder({}, stock, stockCount).empty(), "no manifest, no network IDs");
 }
 
+void TestRejectReasonAndDisablePlan()
+{
+	RejectTokens newTokens;
+	RejectTokens legacyTokens;
+	Check(ParseRejectReason("Weapon roster mismatch: server=5:34624381bf2a3726 client=6:deadbeef00000000.", newTokens),
+		"new reject reason format parsed");
+	Check(ParseRejectReason("Weapon manifest mismatch: differs (server 5:34624381bf2a3726, you 6:deadbeef00000000)", legacyTokens),
+		"legacy v5.1.3 reject reason format parsed");
+	Check(newTokens.serverToken == legacyTokens.serverToken && newTokens.clientToken == legacyTokens.clientToken,
+		"both reject formats yield identical tokens");
+
+	size_t nDisableNew = 0;
+	size_t nDisableLegacy = 0;
+	const std::vector<std::string> candidates = { "6:deadbeef00000000", "5:34624381bf2a3726" };
+	Check(PlanMinimalDisableCount(candidates, "none", newTokens.serverToken, nDisableNew) && nDisableNew == 1,
+		"minimal disable plan removes only conflicting prefix");
+	Check(PlanMinimalDisableCount(candidates, "none", legacyTokens.serverToken, nDisableLegacy) && nDisableLegacy == 1,
+		"legacy reject reason produces identical minimal disable plan");
+	Check(!ParseRejectReason("Weapon roster mismatch: server=invalid client=none", newTokens),
+		"invalid server token rejected");
+}
+
 }
 
 int DynamicWeapons_RunManifestTests()
@@ -168,6 +190,7 @@ int DynamicWeapons_RunManifestTests()
 	TestMalformed();
 	TestRosterToken();
 	TestNetworkOrder();
+	TestRejectReasonAndDisablePlan();
 
 	if (failures) {
 		std::cerr << failures << " dynamic weapon manifest test(s) failed\n";

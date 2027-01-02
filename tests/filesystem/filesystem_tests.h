@@ -16,5 +16,6 @@ void AddonListState_RunTests();
 void AddonImage_RunTests();
 void FileCache_RunTests();
 void KvMerge_RunTests();
+void R5Provider_RunTests();
 
 #endif // FILESYSTEM_TESTS_H

@@ -11,7 +11,7 @@ namespace r2port::entity_rewrite {
 
 // Bump whenever RewriteEntityLump can produce different output for the same input. The R2 map
 // provider folds it into its on-disk cache fingerprint so cached entity files and BSPs are rebuilt.
-inline constexpr uint32 kRewriteVersion = 15;
+inline constexpr uint32 kRewriteVersion = 17;
 
 enum class SpawnMode : size_t {
     CaptureTheFlag,

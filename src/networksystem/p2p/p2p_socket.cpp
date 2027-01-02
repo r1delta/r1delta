@@ -234,6 +234,25 @@ static void P2P_CheckImportSlot(const CMemory& slot, const HMODULE hWinsock, con
 namespace p2p
 {
 
+int SendToRaw(SOCKET hSocket, const char* pBuffer, int nLength, int nFlags, const sockaddr* pTo, int nToLength)
+{
+	int nResult = 0;
+
+	if (p2p::HandleSendTo(pBuffer, nLength, pTo, nToLength, &nResult))
+		return nResult;
+
+	if (pTo && pTo->sa_family == AF_INET6 && nToLength >= static_cast<int>(sizeof(sockaddr_in6)) &&
+		p2p::IsEosFakeAddress(reinterpret_cast<const uint8*>(&reinterpret_cast<const sockaddr_in6*>(pTo)->sin6_addr)) &&
+		eos::HandleEngineSendTo(hSocket, P2P_DetermineSocketRoute(hSocket), pBuffer, nLength, pTo, nToLength, &nResult))
+	{
+		return nResult;
+	}
+
+	const SendToFn pfnSend = s_pfnSendTo;
+	return pfnSend ? pfnSend(hSocket, pBuffer, nLength, nFlags, pTo, nToLength)
+		: ::sendto(hSocket, pBuffer, nLength, nFlags, pTo, nToLength);
+}
+
 void Socket_Init()
 {
 	if (s_pfnSendTo)

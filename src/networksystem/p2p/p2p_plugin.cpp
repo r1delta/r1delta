@@ -171,7 +171,12 @@ void PluginBackend::PumpLogs()
 		return;
 	char line[1024];
 	for (int i = 0; i < 64 && m_pollLog(line, sizeof(line)) == R1P_GOT; ++i)
-		Log("%s\n", line);
+	{
+		if (strstr(line, "incoming connection failed:") != nullptr || strstr(line, " closed:") != nullptr)
+			Debug("%s\n", line);
+		else
+			Log("%s\n", line);
+	}
 }
 
 bool PluginBackend::Send(uint64 handle, const uint8* data, size_t size)

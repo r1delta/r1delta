@@ -61,6 +61,7 @@ inline CVoiceGameMgr* g_pVoiceGameMgr;
 
 struct edict_t;
 void Voice_ResetClientState(edict_t* pEntity);
+void VoiceGameMgr_OnListenMaskCleared(int nSlot);
 
 
 

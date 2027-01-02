@@ -11,8 +11,10 @@
 constexpr int VOICE_OPUS_CHANNELS = 1;
 constexpr int VOICE_OPUS_FRAME_SAMPLES = 240; // 10 ms at 24 kHz
 constexpr int VOICE_OPUS_FRAME_BYTES = VOICE_OPUS_FRAME_SAMPLES * VOICE_BYTES_PER_SAMPLE;
-constexpr int VOICE_OPUS_PACKET_BYTES = 40;
-constexpr opus_int32 VOICE_OPUS_BITRATE = 40000;
+constexpr int VOICE_OPUS_PACKET_BYTES = 40;   // 32 kbps hard wire ceiling
+// Keep target bitrate safely below the 32 kbps packet ceiling so complex/loud
+// transients never hit OPUS_BUFFER_TOO_SMALL and drop frames to silence.
+constexpr opus_int32 VOICE_OPUS_BITRATE = 28000;
 constexpr int VOICE_OPUS_COMPLEXITY = 10;
 
 // CreateInterface return codes (Source 'IFACE_OK' and 'IFACE_FAILED').

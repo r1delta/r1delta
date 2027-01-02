@@ -13,10 +13,12 @@ add_sources( SOURCE_GROUP "Private"
     "entglow_policy_tests.cpp"
     "r2look_propdraw_tests.cpp"
     "gfx_texture_format_tests.cpp"
+    "wide_staticprops_tests.cpp"
     "${ENGINE_SOURCE_DIR}/materialsystem/shaderapidx11/gfx_textures.h"
     "${ENGINE_SOURCE_DIR}/game/client/culling_region_core.h"
     "${ENGINE_SOURCE_DIR}/game/client/entglow_policy.h"
     "${ENGINE_SOURCE_DIR}/engine/r2look_propdraw_filter.h"
+    "${ENGINE_SOURCE_DIR}/engine/wide_staticprops_core.h"
     "hudwarp_vertex_abi_tests.cpp"
 )
 

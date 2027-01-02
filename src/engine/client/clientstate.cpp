@@ -6,6 +6,7 @@
 #include "engine/client/clientstate.h"
 #include "engine/networkstringtable.h"
 #include "security/message_policy.h"
+#include "security/bounded_lzss.h"
 #include "common/netmessages.h"
 #include "security/guard.h"
 #include "engine/audio/valve_voice/voice.h"
@@ -61,6 +62,12 @@ bool CClientState::ProcessCreateStringTable(IServerMessageHandler* thisptr, SVC_
 	{
 		SecStringTable_Refuse(SEC_GUARD_CREATE_STRINGTABLE, pMsg->GetNetChannel(), pszReason, pszName);
 		return false;
+	}
+
+	if (check.m_bCompressed && check.m_nCompressedSize > 0)
+	{
+		CSecLzssInputScope scope(nullptr, static_cast<size_t>(check.m_nCompressedSize));
+		return CClientState__ProcessCreateStringTable(thisptr, pMsg);
 	}
 
 	return CClientState__ProcessCreateStringTable(thisptr, pMsg);

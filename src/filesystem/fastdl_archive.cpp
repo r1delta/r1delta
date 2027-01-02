@@ -701,6 +701,19 @@ bool FastDL_InstallVerifiedArchive(const std::filesystem::path& archivePath,
 			return false;
 		}
 
+		// Remove any opposite-format directory payload for the same addon ID.
+		const std::filesystem::path staleDir = addonsDir / manifest.m_svAddonId;
+		std::error_code removeEc;
+		if (std::filesystem::is_directory(staleDir, removeEc))
+		{
+			std::filesystem::remove_all(staleDir, removeEc);
+			if (removeEc)
+			{
+				svError = "failed to remove conflicting addon directory '" + manifest.m_svAddonId + "'";
+				return false;
+			}
+		}
+
 		svInstalledNameOut = svVpkName;
 	}
 	else if (manifest.m_svFormat == "zip")
@@ -747,6 +760,20 @@ bool FastDL_InstallVerifiedArchive(const std::filesystem::path& archivePath,
 
 		if (bMovedOld)
 			std::filesystem::remove_all(backupDir, ec);
+
+		// Remove any opposite-format VPK payload so it does not shadow the
+		// extracted directory addon.
+		const std::filesystem::path staleVpk = addonsDir / (manifest.m_svAddonId + ".vpk");
+		std::error_code removeEc;
+		if (std::filesystem::exists(staleVpk, removeEc) && !std::filesystem::is_directory(staleVpk, removeEc))
+		{
+			std::filesystem::remove(staleVpk, removeEc);
+			if (removeEc)
+			{
+				svError = "failed to remove conflicting VPK archive '" + manifest.m_svAddonId + ".vpk'";
+				return false;
+			}
+		}
 
 		svInstalledNameOut = manifest.m_svAddonId;
 	}

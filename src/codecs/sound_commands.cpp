@@ -17,6 +17,7 @@
 #include "codecs/sound_cache.h"
 #include "codecs/sound_commands.h"
 #include "codecs/sound_device.h"
+#include "codecs/sound_stream.h"
 #include "codecs/sound_source.h"
 
 #include <chrono>
@@ -37,31 +38,43 @@ constexpr uint64 SOUND_PROBE_MIDDLE_WINDOWS = 3;
 //-----------------------------------------------------------------------------
 static void Sound_Rebuild(const bool bRescanLooseFiles)
 {
+	// Wait for any queued WT_AsyncCall(S_MixWorker) before locking
+	// g_pSoundMutex; S_MixWorker locks g_pSoundMutex (and yields it every N
+	// voices), so waiting while holding g_pSoundMutex would deadlock.
+	S_WaitAsyncUpdate();
+
 	// After a failed start S_Shutdown would skip the drain and the stream
 	// buffer free, and S_Init would leave the sound system off.
 	SoundDevice_ResetUnavailable();
 
 	CThreadMutex::Lock(g_pSoundMutex);
-	S_Shutdown();
-	SoundCache_Discard();
-
-	if (bRescanLooseFiles)
 	{
-		FileSystem_InvalidateNegativePathCache();
+		// Drain in-flight SDK stream workers and block re-entrant submissions
+		// across the whole S_Shutdown -> S_Init -> S_LoadSoundCache window
+		// while the 192 MiB stream buffer is freed.
+		SoundStream_ScopedPause streamPause;
 
-		CModFileCache& cache = ModFileCache();
+		S_Shutdown();
+		SoundCache_Discard();
 
-		if (cache.IsStarted())
+		if (bRescanLooseFiles)
 		{
-			cache.BeginAddonSearchPathUpdate();
+			FileSystem_InvalidateNegativePathCache();
 
-			if (!cache.EndAddonSearchPathUpdate())
-				Warning(eDLL_T::AUDIO, "Audio: could not rebuild sound\n");
+			CModFileCache& cache = ModFileCache();
+
+			if (cache.IsStarted())
+			{
+				cache.BeginAddonSearchPathUpdate();
+
+				if (!cache.EndAddonSearchPathUpdate())
+					Warning(eDLL_T::AUDIO, "Audio: could not rebuild sound\n");
+			}
 		}
-	}
 
-	S_Init();
-	v_S_LoadSoundCache();
+		S_Init();
+		v_S_LoadSoundCache();
+	}
 	CThreadMutex::Unlock(g_pSoundMutex);
 }
 

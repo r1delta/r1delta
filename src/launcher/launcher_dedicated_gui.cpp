@@ -845,9 +845,7 @@ bool DedicatedGui_Start(const CreateInterfaceFn pfnLauncherFactory, IDedicatedSe
 	s_pLocalize->AddFile("Resource/platform_%language%.txt", nullptr, false);
 	s_pLocalize->AddFile("Resource/vgui_%language%.txt", nullptr, false);
 	s_pLocalize->AddFile("Admin/server_%language%.txt", nullptr, false);
-	s_pLocalize->AddFile("Resource/vgui_english.txt", nullptr, false);
-	s_pLocalize->AddFile("Admin/server_english.txt", nullptr, false);
-	s_pLocalize->AddFile("Admin/admin_english.txt", nullptr, false);
+	s_pLocalize->AddFile("Admin/admin_%language%.txt", nullptr, false);
 
 	s_pVGui->Start();
 

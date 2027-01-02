@@ -5,6 +5,7 @@
 #include "engine/modelloader.h"
 #include "engine/staticpropmgr.h"
 #include "engine/r2look_propdraw_filter.h"
+#include "engine/wide_staticprops.h"
 #include <algorithm>
 
 
@@ -22,6 +23,11 @@ static ConVar r2port_prop_fade_scale("r2port_prop_fade_scale", "2.25", FCVAR_CLI
 static std::atomic<float> s_flAppliedScale{ 1.0f };
 static std::atomic<bool> s_bLevelConverted{ false };
 static std::atomic<int> s_nScaledProps{ 0 };
+
+float R2LookPropFade_GetAppliedScale()
+{
+	return s_flAppliedScale.load(std::memory_order_relaxed);
+}
 
 static float R2LookPropFade_CvarScale(void)
 {
@@ -96,8 +102,11 @@ static void R2LookPropFade_ScaleChanged(IConVar* /*pVar*/, const char* /*pszOldV
 		}
 	}
 
+	WideStaticProps_RescaleFade(flRatioSq);
+
 	s_flAppliedScale.store(flTo);
-	Msg(eDLL_T::ENGINE, "Static prop fade distance scale %.2f -> %.2f on %d of %d props\n", flFrom, flTo, nScaled, nCount);
+	Msg(eDLL_T::ENGINE, "Static prop fade distance scale %.2f -> %.2f on %d of %d native props (+ %u wide props)\n",
+		flFrom, flTo, nScaled, nCount, WideStaticProps_GetPropCount());
 }
 
 static void R2LookPropFade_Status_f(const CCommand& /*args*/)

@@ -16,6 +16,7 @@
 #include "engine/fastdl.h"
 #include "inetchannel.h"
 #include "filesystem/addons.h"
+#include "filesystem/addonmanager.h"
 #include "filesystem/fastdl_crypto.h"
 #include "filesystem/fastdl_http.h"
 #include "filesystem/fastdl_manifest.h"
@@ -69,6 +70,7 @@ struct FastDlJobState_t
 
 static FastDlJobState_t s_Job;
 static int s_nAutoRetryCount = 0;
+static int s_nWeaponRecoveryRetryCount = 0;
 static bool s_bIssuingFastDlRetry = false;
 
 //-----------------------------------------------------------------------------
@@ -181,12 +183,24 @@ static std::vector<FastDlRequiredAddon_t> FastDL_GetServerRequiredAddons()
 
 	if (_stricmp(pszSpec, "auto") == 0)
 	{
-		std::vector<FastDlRequiredAddon_t> vecAuto;
-		for (const FastDlReceipt_t& r : FastDL_GetEnabledReceipts())
+		// Cache enabled FastDL receipts by Addons_GetRevision() so player
+		// joins never synchronously scan the addons directory on every connect.
+		static std::mutex s_AutoCacheMutex;
+		static uint64 s_nAutoCachedRevision = UINT64_MAX;
+		static std::vector<FastDlRequiredAddon_t> s_vecAutoCached;
+
+		const uint64 nRevision = Addons_GetRevision();
+		std::lock_guard<std::mutex> lock(s_AutoCacheMutex);
+		if (s_nAutoCachedRevision != nRevision)
 		{
-			vecAuto.push_back({ r.m_svAddonId, r.m_svSha256.substr(0, FASTDL_SHA256_PIN_HEX_LEN) });
+			s_vecAutoCached.clear();
+			for (const FastDlReceipt_t& r : FastDL_GetEnabledReceipts())
+			{
+				s_vecAutoCached.push_back({ r.m_svAddonId, r.m_svSha256.substr(0, FASTDL_SHA256_PIN_HEX_LEN) });
+			}
+			s_nAutoCachedRevision = nRevision;
 		}
-		return vecAuto;
+		return s_vecAutoCached;
 	}
 
 	std::vector<FastDlRequiredAddon_t> vecRequired;
@@ -415,8 +429,9 @@ void FastDL_ClientPrepareConnect(void)
 	}
 	else
 	{
-		// User-initiated connect resets the auto-retry guard.
+		// User-initiated connect resets both auto-retry guards independently.
 		s_nAutoRetryCount = 0;
+		s_nWeaponRecoveryRetryCount = 0;
 	}
 }
 
@@ -485,17 +500,19 @@ bool FastDL_ClientOnConnReject(const char* const pszRejectReason, bool& bDownloa
 		{
 			// Weapon roster mismatch: disable only the mods whose manifest
 			// blocks this server, keep the compatible ones, then retry once.
+			// Uses its own retry budget so a prior FastDL download retry does
+			// not block weapon roster recovery during the same connect flow.
 			bool bAdjusted = false;
 			if (DynamicWeapons_ClientRecoverFromReject(pszRejectReason, bAdjusted, svExplanation))
 			{
-				if (s_nAutoRetryCount >= FASTDL_MAX_AUTO_RETRIES_PER_CONNECT)
+				if (s_nWeaponRecoveryRetryCount >= FASTDL_MAX_AUTO_RETRIES_PER_CONNECT)
 				{
 					Warning(eDLL_T::FS, "[FastDL] Server still reports a weapon roster mismatch after disabling incompatible mods; stopping to prevent a reconnect loop.\n");
 					svExplanation += " The server still reports a weapon roster mismatch; join again after checking your mods.";
 					return true;
 				}
 
-				++s_nAutoRetryCount;
+				++s_nWeaponRecoveryRetryCount;
 				s_bIssuingFastDlRetry = true;
 				Cbuf_AddText(ECommandTarget_t::CBUF_FIRST_PLAYER, "retry\n");
 				return true;
@@ -571,6 +588,27 @@ void FastDL_ClientCloseDialog()
 }
 
 //-----------------------------------------------------------------------------
+// Purpose: updates client dialog status for main-thread post-download failures
+//-----------------------------------------------------------------------------
+static void FastDL_SetClientFailure(const std::string& svFailedAddonId, const std::string& svError)
+{
+	std::lock_guard<std::mutex> lock(s_Job.m_Mutex);
+	if (s_Job.m_ClientStatus.m_Phase == FastDlClientPhase_t::DOWNLOADING)
+	{
+		s_Job.m_ClientStatus.m_Phase = FastDlClientPhase_t::FAILED;
+		s_Job.m_ClientStatus.m_svFailedAddonId = svFailedAddonId;
+		s_Job.m_ClientStatus.m_svError = svError;
+	}
+}
+
+static void FastDL_ClearClientStatus()
+{
+	std::lock_guard<std::mutex> lock(s_Job.m_Mutex);
+	if (s_Job.m_ClientStatus.m_Phase == FastDlClientPhase_t::DOWNLOADING)
+		s_Job.m_ClientStatus = FastDlClientStatus_t{};
+}
+
+//-----------------------------------------------------------------------------
 // Purpose: main-thread completion handler: enables, mounts, and retries connect
 //-----------------------------------------------------------------------------
 static void FastDL_OnHostFrame(double /*flRealTime*/)
@@ -588,23 +626,20 @@ static void FastDL_OnHostFrame(double /*flRealTime*/)
 		std::lock_guard<std::mutex> lock(s_Job.m_Mutex);
 		vecResults = std::move(s_Job.m_vecResults);
 		bAutoRetry = s_Job.m_bAutoRetry;
+	}
 
-		// Success closes the dialog before the retry loads the level; a
-		// failure stays for the player to read; a cancel was the player's.
-		const bool bFailed = !bCancelled && std::any_of(vecResults.begin(), vecResults.end(),
-			[](const FastDlInstallResult_t& res) { return !res.m_bSuccess; });
-
-		if (s_Job.m_ClientStatus.m_Phase == FastDlClientPhase_t::DOWNLOADING)
-		{
-			if (bFailed)
-				s_Job.m_ClientStatus.m_Phase = FastDlClientPhase_t::FAILED;
-			else
-				s_Job.m_ClientStatus = FastDlClientStatus_t{};
-		}
+	if (bCancelled)
+	{
+		FastDL_ClearClientStatus();
+		FastDL_ClientRefreshInstalledConVar();
+		return;
 	}
 
 	if (vecResults.empty())
+	{
+		FastDL_ClearClientStatus();
 		return;
+	}
 
 	bool bAllOk = true;
 	for (const FastDlInstallResult_t& res : vecResults)
@@ -618,19 +653,57 @@ static void FastDL_OnHostFrame(double /*flRealTime*/)
 
 	if (!bAllOk)
 	{
+		{
+			std::lock_guard<std::mutex> lock(s_Job.m_Mutex);
+			if (s_Job.m_ClientStatus.m_Phase == FastDlClientPhase_t::DOWNLOADING)
+				s_Job.m_ClientStatus.m_Phase = FastDlClientPhase_t::FAILED;
+		}
+
 		Warning(eDLL_T::FS, "[FastDL] Signed-addon download did not complete; not reconnecting.\n");
 		return;
 	}
 
 	for (const FastDlInstallResult_t& res : vecResults)
 	{
-		if (!res.m_svInstalledName.empty())
-			Addons_SetEnabled(res.m_svInstalledName.c_str(), true);
+		if (!res.m_svInstalledName.empty() && !Addons_SetEnabled(res.m_svInstalledName.c_str(), true))
+		{
+			const std::string svFailedId = res.m_svAddonId.empty() ? res.m_svInstalledName : res.m_svAddonId;
+			const std::string svErr = "failed to enable downloaded addon '" + res.m_svInstalledName + "'";
+			FastDL_SetClientFailure(svFailedId, svErr);
+			Warning(eDLL_T::FS, "[FastDL] %s; not reconnecting.\n", svErr.c_str());
+			FastDL_ClientRefreshInstalledConVar();
+			return;
+		}
 	}
 
-	Addons_Apply();
+	if (!Addons_Apply())
+	{
+		std::string svFailedId;
+		for (const FastDlInstallResult_t& res : vecResults)
+		{
+			if (!res.m_svAddonId.empty())
+			{
+				svFailedId = res.m_svAddonId;
+				break;
+			}
+			if (!res.m_svInstalledName.empty())
+			{
+				svFailedId = res.m_svInstalledName;
+				break;
+			}
+		}
+
+		const std::string svErr = "failed to mount downloaded addon(s)";
+		FastDL_SetClientFailure(svFailedId, svErr);
+		Warning(eDLL_T::FS, "[FastDL] %s; not reconnecting.\n", svErr.c_str());
+		FastDL_ClientRefreshInstalledConVar();
+		return;
+	}
+
+	FastDL_ClearClientStatus();
 	FastDL_ClientRefreshInstalledConVar();
 	DynamicWeapons_PublishRosterToken();
+	Addons_RequestScriptReload();
 
 	if (bAutoRetry)
 	{
@@ -657,6 +730,7 @@ static void FastDL_OnHostShutdown()
 	s_Job.m_bAutoRetry = false;
 	s_bIssuingFastDlRetry = false;
 	s_nAutoRetryCount = 0;
+	s_nWeaponRecoveryRetryCount = 0;
 }
 
 //-----------------------------------------------------------------------------

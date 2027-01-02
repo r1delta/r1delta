@@ -20,7 +20,7 @@ namespace
 
 // Pings arrive on the public game port and may carry spoofed sources, so
 // answers are rate limited per source IP (and globally).
-constexpr double kPerIpRate = 20, kPerIpBurst = 40, kGlobalRate = 2000, kGlobalBurst = 4000;
+constexpr double kPerIpRate = 120, kPerIpBurst = 240, kGlobalRate = 4000, kGlobalBurst = 8000;
 constexpr size_t kMaxRateBuckets = 8192;
 
 bool AllowPong(uint32 ip)

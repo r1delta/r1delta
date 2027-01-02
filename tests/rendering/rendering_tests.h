@@ -17,4 +17,7 @@ int RunR2LookPropDrawTests();
 // Native sRGB format conversion and the following 64-bit texture-pool load.
 int RunGfxTextureFormatTests();
 
+// 32-bit-wide static prop binary parser, culling, gather and solid BVH tests.
+int RunWideStaticPropsTests();
+
 #endif // RENDERING_TESTS_H

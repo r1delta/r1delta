@@ -41,7 +41,9 @@ uint32 Sec_LzssGetActualSize(const uint8* pInput, size_t nInputSize);
 uint32 Sec_LzssDecode(const uint8* pInput, size_t nInputSize, uint8* pOutput, uint32 nOutputSize);
 
 // SDK input-bound propagation for native callers whose decoder ABI has no
-// compressed-input length. Scopes nest per thread and match an exact pointer.
+// compressed-input length. Scopes nest per thread and match an exact pointer
+// (or any pointer when pInput == nullptr, for engine callers that allocate a
+// temporary compressed buffer internally after reading the wire length).
 class CSecLzssInputScope
 {
 public:
@@ -49,8 +51,11 @@ public:
 	~CSecLzssInputScope();
 	CSecLzssInputScope(const CSecLzssInputScope&) = delete;
 	CSecLzssInputScope& operator=(const CSecLzssInputScope&) = delete;
+
+	static size_t CurrentSizeFor(const void* pInput);
 private:
 	const void* m_pPreviousInput;
 	size_t m_nPreviousSize;
+	bool m_bPreviousActive;
 };
 

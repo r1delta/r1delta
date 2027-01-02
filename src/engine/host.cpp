@@ -30,6 +30,7 @@
 #include "tier0/threadtools.h"
 #include "engine/audio/sound_main_client.h"
 #include "codecs/sound_device.h"
+#include "codecs/sound_stream.h"
 #include "engine/host_transition_trace.h"
 #include "game/shared/dlc_ownership.h"
 #include "game/shared/titan_insignia.h"
@@ -65,6 +66,12 @@ static std::vector<HostCallback_t>& Host_ShutdownCallbacks()
 	return s_Callbacks;
 }
 
+static std::vector<HostCallback_t>& Host_PostShutdownCallbacks()
+{
+	static std::vector<HostCallback_t> s_Callbacks;
+	return s_Callbacks;
+}
+
 static std::vector<HostFrameCallback_t>& Host_FrameCallbacks()
 {
 	static std::vector<HostFrameCallback_t> s_Callbacks;
@@ -87,6 +94,12 @@ void Host_AddShutdownCallback(const HostCallback_t pCallback)
 {
 	Assert(pCallback);
 	Host_ShutdownCallbacks().push_back(pCallback);
+}
+
+void Host_AddPostShutdownCallback(const HostCallback_t pCallback)
+{
+	Assert(pCallback);
+	Host_PostShutdownCallbacks().push_back(pCallback);
 }
 
 bool Host_IsInitialized()
@@ -117,6 +130,7 @@ DECLARE_HOOK(Host_Shutdown, "engine.dll + 0x184A60 : 48 83 EC 28 80 3D ?? ?? ?? 
 	[](auto& hook) -> void
 {
 	HostTransition_ProfileMark("host-shutdown-begin");
+	const bool bWasInitialized = s_bHostInitialized;
 	if (s_bHostInitialized)
 	{
 		for (size_t i = 0; i < Host_ShutdownCallbacks().size(); i++)
@@ -126,6 +140,12 @@ DECLARE_HOOK(Host_Shutdown, "engine.dll + 0x184A60 : 48 83 EC 28 80 3D ?? ?? ?? 
 	}
 
 	hook.Original();
+
+	if (bWasInitialized)
+	{
+		for (size_t i = 0; i < Host_PostShutdownCallbacks().size(); i++)
+			Host_PostShutdownCallbacks()[i]();
+	}
 	HostTransition_ProfileMark("host-shutdown-end");
 });
 
@@ -271,6 +291,8 @@ static void LevelLoad_HostShutdown()
 constexpr int64 MAPREQ_MAX_FILE_BYTES = 64 * 1024;
 constexpr long long MAPREQ_BYTES_PER_MIB = 1024 * 1024;
 constexpr long long MAPREQ_STATIC_PROP_LIMIT = 40960; // engine.dll 0x1BD2DE: "Too many static props"
+constexpr long long MAPREQ_WIDE_STATIC_PROP_LIMIT = 500000; // wide_staticprops_core.h: WPROPS_MAX_PROPS
+constexpr long long MAPREQ_WORLD_MAX_LIMIT = 65536;  // src/game/shared/world_bounds.cpp: [-32768, +65536]
 
 //-----------------------------------------------------------------------------
 // Purpose: the hunk reservation Memory_Init will use (the patched immediate)
@@ -384,6 +406,24 @@ static bool Host_CheckMapRequirements(const char* pszMapName)
 				bOk = false;
 			}
 		}
+		else if (svKey == "wide_static_props")
+		{
+			if (nValue > MAPREQ_WIDE_STATIC_PROP_LIMIT)
+			{
+				Warning(eDLL_T::ENGINE, "Map %s has %lld wide static props; this build supports at most %lld.\n",
+					svMap.c_str(), nValue, MAPREQ_WIDE_STATIC_PROP_LIMIT);
+				bOk = false;
+			}
+		}
+		else if (svKey == "world_max")
+		{
+			if (nValue > MAPREQ_WORLD_MAX_LIMIT)
+			{
+				Warning(eDLL_T::ENGINE, "Map %s needs world coordinates up to %lld; this build supports at most %lld.\n",
+					svMap.c_str(), nValue, MAPREQ_WORLD_MAX_LIMIT);
+				bOk = false;
+			}
+		}
 		else
 		{
 			Warning(eDLL_T::ENGINE, "Map %s needs the engine feature '%s', which this build does not provide.\n",
@@ -417,10 +457,10 @@ DECLARE_HOOK(Host_NewGame, "engine.dll + 0x1841A0 : 48 8B C4 41 56 48 81 EC F0 0
 	if (pszMapName && pszMapName[0] && !Dlc_CheckLocalMapLoad(pszMapName))
 		return false;
 
-	// The weapon manifest follows the enabled addons: the server registers the
-	// classes a changed manifest adds and takes it as this game's roster; a
-	// listen server's own client does the same before it connects.
-	if (!DynamicWeapons_PrepareServerGame(g_pServer->GetState() == ss_dead))
+	// Validate the weapon manifest before tearing down the current map; actual
+	// ServerClass unlinking/renumbering runs inside SpawnServer right after
+	// CGameServer::Clear() via DynamicWeapons_PostServerClearSync.
+	if (!DynamicWeapons_ValidateServerRoster())
 		return false;
 
 	if (!IsDedicated())
@@ -629,10 +669,14 @@ static void(*v_Snd_Restart_f)(void);
 //-----------------------------------------------------------------------------
 void Snd_Restart_f(void)
 {
+	S_WaitAsyncUpdate();
 	SoundDevice_ResetUnavailable();
 
 	CThreadMutex::Lock(g_pSoundMutex);
-	v_Snd_Restart_f();
+	{
+		SoundStream_ScopedPause streamPause;
+		v_Snd_Restart_f();
+	}
 	CThreadMutex::Unlock(g_pSoundMutex);
 
 	if (*g_pbSoundUnavailable && !CommandLine()->FindParm("-nosound"))

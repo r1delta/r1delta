@@ -467,6 +467,38 @@ void Logger_Init(const wstring& svRootDir)
 }
 
 //-----------------------------------------------------------------------------
+// Purpose: drains any queued async log chunks to the log file and flushes OS
+//          file buffers; called before TerminateProcess in the crash handler
+//-----------------------------------------------------------------------------
+void Logger_Flush()
+{
+	std::deque<LogOutputChunk_t> pending;
+	if (s_OutputMutex.try_lock())
+	{
+		pending.swap(s_OutputQueue);
+		s_nOutputQueuedBytes = 0;
+		s_OutputMutex.unlock();
+	}
+
+	if (s_LogMutex.try_lock())
+	{
+		if (s_hLogFile != INVALID_HANDLE_VALUE)
+		{
+			for (const LogOutputChunk_t& chunk : pending)
+			{
+				if (!chunk.m_svText.empty())
+				{
+					DWORD nWritten = 0;
+					WriteFile(s_hLogFile, chunk.m_svText.data(), static_cast<DWORD>(chunk.m_svText.size()), &nWritten, NULL);
+				}
+			}
+			FlushFileBuffers(s_hLogFile);
+		}
+		s_LogMutex.unlock();
+	}
+}
+
+//-----------------------------------------------------------------------------
 // Purpose: closes the log file and the console; later lines only reach the
 //          debugger
 //-----------------------------------------------------------------------------
@@ -475,21 +507,20 @@ void Logger_Shutdown()
 	{
 		std::lock_guard<std::mutex> lock(s_OutputMutex);
 		s_bOutputStop = true;
+		// Flip running false BEFORE joining so concurrent loggers immediately
+		// fall back to Logger_WriteNow instead of enqueueing onto a stopping thread.
+		s_bOutputRunning = false;
 	}
 	s_OutputCV.notify_all();
 
 	if (s_OutputThread.joinable())
 		s_OutputThread.join();
 
-	{
-		std::lock_guard<std::mutex> lock(s_OutputMutex);
-		s_bOutputRunning = false;
-	}
-
 	std::lock_guard<std::mutex> lock(s_LogMutex);
 
 	if (s_hLogFile != INVALID_HANDLE_VALUE)
 	{
+		FlushFileBuffers(s_hLogFile);
 		CloseHandle(s_hLogFile);
 		s_hLogFile = INVALID_HANDLE_VALUE;
 	}

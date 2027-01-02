@@ -378,19 +378,7 @@ namespace launcher_ex
 ("https://but.nobody-ca.me/r1/vpk/tchineseclient_mp_switchback.bsp.pak000_dir.vpk","vpk/tchineseclient_mp_switchback.bsp.pak000_dir.vpk",0xf80fe164f26dfded,411126),
 ("https://but.nobody-ca.me/r1/vpk/tchineseclient_mp_training_ground.bsp.pak000_dir.vpk","vpk/tchineseclient_mp_training_ground.bsp.pak000_dir.vpk",0x5c58dc4ffe362403,216217),
 ("https://but.nobody-ca.me/r1/vpk/tchineseclient_mp_wargames.bsp.pak000_dir.vpk","vpk/tchineseclient_mp_wargames.bsp.pak000_dir.vpk",0xd156ef8cc0b0177a,384166),
-("https://but.nobody-ca.me/r1/vpk/tchineseclient_mp_zone_18.bsp.pak000_dir.vpk","vpk/tchineseclient_mp_zone_18.bsp.pak000_dir.vpk",0x317467d95046f629,288128),
-("https://but.nobody-ca.me/r1/vpk/englishclient_mp_rr_canyonlands_64k_x_64k.bsp.pak000_dir.vpk","vpk/englishclient_mp_rr_canyonlands_64k_x_64k.bsp.pak000_dir.vpk",0x4fbb13f00dbbaf21,1113496),
-("https://but.nobody-ca.me/r1/vpk/client_mp_rr_canyonlands_64k_x_64k.bsp.pak000_000.vpk","vpk/client_mp_rr_canyonlands_64k_x_64k.bsp.pak000_000.vpk",0xa9f528b11b807efa,261988884),
-("https://but.nobody-ca.me/r1/vpk/client_mp_rr_canyonlands_64k_x_64k.bsp.pak000_001.vpk","vpk/client_mp_rr_canyonlands_64k_x_64k.bsp.pak000_001.vpk",0x52d8423cac8e214b,261510689),
-("https://but.nobody-ca.me/r1/vpk/client_mp_rr_canyonlands_64k_x_64k.bsp.pak000_002.vpk","vpk/client_mp_rr_canyonlands_64k_x_64k.bsp.pak000_002.vpk",0xeac2eff3cd44df08,261865552),
-("https://but.nobody-ca.me/r1/vpk/client_mp_rr_canyonlands_64k_x_64k.bsp.pak000_003.vpk","vpk/client_mp_rr_canyonlands_64k_x_64k.bsp.pak000_003.vpk",0xb5ba512f3e04f31b,261914418),
-("https://but.nobody-ca.me/r1/vpk/client_mp_rr_canyonlands_64k_x_64k.bsp.pak000_004.vpk","vpk/client_mp_rr_canyonlands_64k_x_64k.bsp.pak000_004.vpk",0x814795b3409a12db,262010934),
-("https://but.nobody-ca.me/r1/vpk/client_mp_rr_canyonlands_64k_x_64k.bsp.pak000_005.vpk","vpk/client_mp_rr_canyonlands_64k_x_64k.bsp.pak000_005.vpk",0x3e20fed80c583e9e,262107534),
-("https://but.nobody-ca.me/r1/vpk/client_mp_rr_canyonlands_64k_x_64k.bsp.pak000_006.vpk","vpk/client_mp_rr_canyonlands_64k_x_64k.bsp.pak000_006.vpk",0xed2226cb2ef075a5,261526775),
-("https://but.nobody-ca.me/r1/vpk/client_mp_rr_canyonlands_64k_x_64k.bsp.pak000_007.vpk","vpk/client_mp_rr_canyonlands_64k_x_64k.bsp.pak000_007.vpk",0x6670b8e7404825a4,261803220),
-("https://but.nobody-ca.me/r1/vpk/client_mp_rr_canyonlands_64k_x_64k.bsp.pak000_008.vpk","vpk/client_mp_rr_canyonlands_64k_x_64k.bsp.pak000_008.vpk",0x54e3190347719026,261145379),
-("https://but.nobody-ca.me/r1/vpk/client_mp_rr_canyonlands_64k_x_64k.bsp.pak000_009.vpk","vpk/client_mp_rr_canyonlands_64k_x_64k.bsp.pak000_009.vpk",0x22a5f1efbffc4ebd,260773457),
-("https://but.nobody-ca.me/r1/vpk/client_mp_rr_canyonlands_64k_x_64k.bsp.pak000_010.vpk","vpk/client_mp_rr_canyonlands_64k_x_64k.bsp.pak000_010.vpk",0x41b0c0218ff2150b,109937436)
+("https://but.nobody-ca.me/r1/vpk/tchineseclient_mp_zone_18.bsp.pak000_dir.vpk","vpk/tchineseclient_mp_zone_18.bsp.pak000_dir.vpk",0x317467d95046f629,288128)
         };
 
     }

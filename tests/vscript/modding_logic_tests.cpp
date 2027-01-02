@@ -10,6 +10,7 @@
 //===========================================================================//
 #include "engine/playlists_command_logic.h"
 #include "vscript/vscript_hooks_logic.h"
+#include "game/shared/dynamic_weapons_manifest.h"
 
 #include <cstring>
 #include <iostream>
@@ -111,10 +112,90 @@ static void TestHookLogic()
 	Check(!ScriptHooksLogic::SameHookKey(k1, k5), "different callback is allowed");
 }
 
+static void TestWeaponRejectRecoveryLogic()
+{
+	using namespace DynamicWeaponsManifest;
+
+	const char* const pszNew =
+		"Weapon roster mismatch: server=5:34624381bf2a3726 client=6:deadbeef00000000. "
+		"Install the same mods / weapon_manifest.txt as the server.";
+	const char* const pszLegacy =
+		"Weapon manifest mismatch: your weapon_manifest.txt differs from the server "
+		"(server 5:34624381bf2a3726, you 6:deadbeef00000000)";
+
+	RejectTokens newTokens;
+	RejectTokens legacyTokens;
+	Check(ParseRejectReason(pszNew, newTokens), "new weapon roster mismatch format parsed");
+	Check(ParseRejectReason(pszLegacy, legacyTokens), "legacy v5.1.3 weapon manifest mismatch format parsed");
+	Check(newTokens.serverToken == "5:34624381bf2a3726" && newTokens.clientToken == "6:deadbeef00000000",
+		"new format extracts exact server and client tokens");
+	Check(legacyTokens.serverToken == newTokens.serverToken && legacyTokens.clientToken == newTokens.clientToken,
+		"legacy and new formats parse to identical tokens");
+
+	RejectTokens noneNew;
+	RejectTokens noneLegacy;
+	Check(ParseRejectReason("Weapon roster mismatch: server=none client=5:34624381bf2a3726.", noneNew)
+		&& noneNew.serverToken == "none" && noneNew.clientToken == "5:34624381bf2a3726",
+		"new format handles server=none");
+	Check(ParseRejectReason("Weapon manifest mismatch: server has no custom weapons (server none, you 5:34624381bf2a3726)", noneLegacy)
+		&& noneLegacy.serverToken == noneNew.serverToken && noneLegacy.clientToken == noneNew.clientToken,
+		"legacy format handles (server none, you ...)");
+
+	RejectTokens invalidClient;
+	Check(ParseRejectReason("Weapon roster mismatch: server=5:34624381bf2a3726 client=invalid.", invalidClient)
+		&& invalidClient.serverToken == "5:34624381bf2a3726" && invalidClient.clientToken == "invalid",
+		"client=invalid is accepted so broken client addon can be disabled");
+
+	RejectTokens bad;
+	Check(!ParseRejectReason(nullptr, bad), "null reject reason rejected");
+	Check(!ParseRejectReason("Server is full", bad), "unrelated reject reason rejected");
+	Check(!ParseRejectReason("Weapon roster mismatch: server=invalid client=5:34624381bf2a3726.", bad),
+		"server=invalid rejected");
+	Check(!ParseRejectReason("Weapon manifest mismatch: (server invalid, you 5:34624381bf2a3726)", bad),
+		"legacy server invalid rejected");
+	Check(!ParseRejectReason("Weapon manifest mismatch: server missing tokens", bad),
+		"manifest mismatch without tokens rejected");
+
+	const std::vector<std::string> candidates = {
+		"6:deadbeef00000000", // top priority incompatible mod
+		"5:34624381bf2a3726", // compatible lower-priority mod
+		"4:1111111111111111", // older lower-priority mod
+	};
+	const std::string baseToken = "none";
+
+	size_t nDisableNew = 0;
+	size_t nDisableLegacy = 0;
+	Check(PlanMinimalDisableCount(candidates, baseToken, newTokens.serverToken, nDisableNew) && nDisableNew == 1,
+		"new format plans disabling only top incompatible mod");
+	Check(PlanMinimalDisableCount(candidates, baseToken, legacyTokens.serverToken, nDisableLegacy)
+		&& nDisableLegacy == nDisableNew,
+		"legacy format produces identical minimal disable plan");
+
+	size_t nDisableTwo = 0;
+	Check(PlanMinimalDisableCount(candidates, baseToken, "4:1111111111111111", nDisableTwo) && nDisableTwo == 2,
+		"plans disabling shortest prefix to reach third candidate");
+
+	size_t nDisableAll = 0;
+	Check(PlanMinimalDisableCount(candidates, baseToken, noneLegacy.serverToken, nDisableAll) && nDisableAll == 3,
+		"plans disabling all manifest addons to expose base token");
+
+	size_t nDisableBase = 0;
+	Check(PlanMinimalDisableCount({ "6:deadbeef00000000" }, "5:34624381bf2a3726", "5:34624381bf2a3726", nDisableBase)
+		&& nDisableBase == 1,
+		"plans disabling addon to expose non-none base manifest token");
+
+	size_t nNoMatch = 99;
+	Check(!PlanMinimalDisableCount(candidates, baseToken, "7:ffffffffffffffff", nNoMatch) && nNoMatch == 0,
+		"returns false when no prefix matches server token");
+	Check(!PlanMinimalDisableCount({}, baseToken, "none", nNoMatch),
+		"returns false when no manifest addons are enabled");
+}
+
 int main()
 {
 	TestPlaylistLogic();
 	TestHookLogic();
+	TestWeaponRejectRecoveryLogic();
 
 	if (s_nFailures)
 	{

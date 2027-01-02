@@ -65,24 +65,33 @@ bool Sec_ReadConnectPlatformUserId(const uint8* const pData, const size_t nSize,
 }
 
 //-----------------------------------------------------------------------------
-// Purpose: 1..20 decimal digits within 64 bits
+// Purpose: optional leading '-' followed by 1..20 decimal digits within 64 bits
+//          (exact boundary std::stoull at engine.dll+0x135C69 accepts without
+//          throwing, including negative derived account-hold ids)
 //-----------------------------------------------------------------------------
 bool Sec_IsValidPlatformUserId(const char* const pszId)
 {
-	const size_t nLength = strlen(pszId);
-	if (nLength == 0 || nLength > PLATFORM_USER_ID_MAX_DIGITS)
+	if (!pszId)
 		return false;
 
-	for (size_t i = 0; i < nLength; i++)
+	const char* pDigits = pszId;
+	if (*pDigits == '-')
+		++pDigits;
+
+	const size_t nDigits = strlen(pDigits);
+	if (nDigits == 0 || nDigits > PLATFORM_USER_ID_MAX_DIGITS)
+		return false;
+
+	for (size_t i = 0; i < nDigits; i++)
 	{
-		if (pszId[i] < '0' || pszId[i] > '9')
+		if (pDigits[i] < '0' || pDigits[i] > '9')
 			return false;
 	}
 
 	errno = 0;
 	char* pszEnd = nullptr;
 	strtoull(pszId, &pszEnd, 10);
-	return errno != ERANGE && pszEnd == pszId + nLength;
+	return errno != ERANGE && pszEnd == pDigits + nDigits;
 }
 
 //-----------------------------------------------------------------------------
@@ -240,11 +249,13 @@ ENetFramingVerdict Sec_CheckDatagramFraming(const uint8* const pData, const size
 		return ENetFramingVerdict::COMPRESSED_BAD_ID;
 
 	const int32 nStreamId = NetFraming_ReadInt32(pStream);
-	const bool bZstd = (static_cast<uint32>(nStreamId) == NET_COMPRESS_ZSTD_ID);
-	if (!bZstd && static_cast<uint32>(nStreamId) != static_cast<uint32>(LZSS_ID))
+	// All peers on this protocol emit Zstd exclusively (engine.dll+0x20068E
+	// rejects LZSS and breaks out of NET_ReceiveDatagram's loop). Refuse LZSS
+	// here so a spoofed LZSS datagram cannot abort a tick's receive loop.
+	if (static_cast<uint32>(nStreamId) != NET_COMPRESS_ZSTD_ID)
 		return ENetFramingVerdict::COMPRESSED_BAD_ID;
 
-	if (bZstd && nStreamSize < NET_ZSTD_PREFIX_SIZE)
+	if (nStreamSize < NET_ZSTD_PREFIX_SIZE)
 		return ENetFramingVerdict::COMPRESSED_BAD_ID;
 
 	const int32 nDeclared = NetFraming_ReadInt32(pStream + sizeof(int32));
@@ -253,9 +264,7 @@ ENetFramingVerdict Sec_CheckDatagramFraming(const uint8* const pData, const size
 
 	// The engine decompresses into a buffer of exactly the declared size and
 	// requires that size back.
-	const uint32 nDecoded = bZstd
-		? NetCompress_DecodeZstd(pStream, nStreamSize, pScratch, static_cast<uint32>(nDeclared))
-		: Sec_LzssDecode(pStream, nStreamSize, pScratch, static_cast<uint32>(nDeclared));
+	const uint32 nDecoded = NetCompress_DecodeZstd(pStream, nStreamSize, pScratch, static_cast<uint32>(nDeclared));
 	if (nDecoded != static_cast<uint32>(nDeclared))
 		return ENetFramingVerdict::COMPRESSED_BAD_BODY;
 
@@ -271,7 +280,7 @@ const char* Sec_NetFramingVerdictName(const ENetFramingVerdict eVerdict)
 	{
 	case ENetFramingVerdict::ACCEPT: return "accept";
 	case ENetFramingVerdict::TOO_SHORT: return "shorter than a header";
-	case ENetFramingVerdict::COMPRESSED_BAD_ID: return "compressed header without LZSS or ZSTD id";
+	case ENetFramingVerdict::COMPRESSED_BAD_ID: return "compressed header without ZSTD id";
 	case ENetFramingVerdict::COMPRESSED_BAD_SIZE: return "compressed size outside 1..0x40000";
 	case ENetFramingVerdict::COMPRESSED_BAD_BODY: return "compressed body does not decode to its size";
 	case ENetFramingVerdict::SPLIT_BAD_HEADER: return "split packet header no sender writes";

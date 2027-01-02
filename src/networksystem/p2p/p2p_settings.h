@@ -26,7 +26,11 @@ struct Settings
 	int punchSpray = 2;
 
 	// Client side
-	int connectTimeoutMs = 2500;
+	int connectTimeoutMs = 3800;
+	int probeMs = 1400;
+	int probeIntervalMs = 50;
+	float maxLoss = 0.25f;
+	float failoverLoss = 0.15f;
 	int relayPenaltyMs = 20;
 	std::string prefer;
 

@@ -5,6 +5,8 @@
 //
 //===========================================================================//
 #include "core/stdafx.h"
+#include "core/init.h"
+#include "engine/cmd.h"
 #include "engine/filesystem_engine.h"
 #include "filesystem/basefilesystem.h"
 #include "filesystem/addonmanager.h"
@@ -54,7 +56,7 @@ void FileSystem_AddAddonsChangedCallback(void (*const pfnCallback)(void))
 // Purpose: brackets the engine's update while reconciliation publishes the
 //          selected loose files before the native asset reloads
 //-----------------------------------------------------------------------------
-static void FileSystem_UpdateAddonSearchPaths(CBaseFileSystem* pFileSystem)
+static bool FileSystem_UpdateAddonSearchPaths(CBaseFileSystem* pFileSystem)
 {
 	// Directories may have appeared since they were probed; the engine's
 	// update itself opens files below the new addon search paths.
@@ -65,7 +67,7 @@ static void FileSystem_UpdateAddonSearchPaths(CBaseFileSystem* pFileSystem)
 	{
 		Warning(eDLL_T::FS, "The filesystem has no 'MOD' search path; addons are not loaded.\n");
 		v_FileSystem_UpdateAddonSearchPaths(pFileSystem);
-		return;
+		return false;
 	}
 
 	AddonManager_SetModDirectory(modDir);
@@ -77,8 +79,11 @@ static void FileSystem_UpdateAddonSearchPaths(CBaseFileSystem* pFileSystem)
 	// empty in this build; the SDK's mounts are dropped here and the engine
 	// announces the enabled ones again through AddVPKFile.
 	VPKMount_RemoveAllAddons();
+	AddonManager_ClearMountFailures();
 
 	v_FileSystem_UpdateAddonSearchPaths(pFileSystem);
+
+	const bool bAllMounted = !AddonManager_HasMountFailures();
 
 	cache.EndAddonSearchPathUpdate();
 	FileSystem_InvalidateNegativePathCache();
@@ -87,6 +92,13 @@ static void FileSystem_UpdateAddonSearchPaths(CBaseFileSystem* pFileSystem)
 	{
 		pfnCallback();
 	}
+
+	return bAllMounted;
+}
+
+static void FileSystem_UpdateAddonSearchPathsHook(CBaseFileSystem* pFileSystem)
+{
+	(void)FileSystem_UpdateAddonSearchPaths(pFileSystem);
 }
 
 //-----------------------------------------------------------------------------
@@ -105,21 +117,38 @@ DECLARE_HOOK(ReconcileAddonListFile, "engine.dll + 0x177F30 : 48 89 54 24 10 48 
 //-----------------------------------------------------------------------------
 // Purpose: Addons_Apply runs the update on the game's filesystem
 //-----------------------------------------------------------------------------
-static void FileSystem_ApplyAddons()
+static bool FileSystem_ApplyAddons()
 {
 	if (!g_pFullFileSystem)
 	{
 		Warning(eDLL_T::FS, "Addons cannot be applied before the filesystem is initialized.\n");
-		return;
+		return false;
 	}
 
 	// Init publishes this native CFileSystem_Stdio through its IFileSystem base.
-	FileSystem_UpdateAddonSearchPaths(static_cast<CBaseFileSystem*>(g_pFullFileSystem));
+	return FileSystem_UpdateAddonSearchPaths(static_cast<CBaseFileSystem*>(g_pFullFileSystem));
+}
+
+//-----------------------------------------------------------------------------
+// Purpose: queues client UI, localization, playlist and HUD scheme reloads
+//          after runtime addon changes
+//-----------------------------------------------------------------------------
+static void FileSystem_ReloadAddonScripts()
+{
+	if (IsDedicated())
+		return;
+
+	Cbuf_AddText(ECommandTarget_t::CBUF_FIRST_PLAYER, "uiscript_reset\n");
+	Cbuf_AddText(ECommandTarget_t::CBUF_FIRST_PLAYER, "reload_localization\n");
+	Cbuf_AddText(ECommandTarget_t::CBUF_FIRST_PLAYER, "loadPlaylists\n");
+	Cbuf_AddText(ECommandTarget_t::CBUF_FIRST_PLAYER, "hud_reloadscheme\n");
 }
 
 ON_DLL_LOAD("engine.dll", FileSystemAddonsSetup, [](CModule&)
 {
 	AddonManager_SetApplyCallback(&FileSystem_ApplyAddons);
+	if (!IsDedicated())
+		AddonManager_SetScriptReloadCallback(&FileSystem_ReloadAddonScripts);
 });
 
-DECLARE_HOOK(FileSystem_UpdateAddons, "engine.dll + 0x178AD0 : 48 89 4C 24 08 55 56 57 41 54 41 55 41 56 41 57 48 8D AC 24 00 F2 FF FF", &v_FileSystem_UpdateAddonSearchPaths, FileSystem_UpdateAddonSearchPaths);
+DECLARE_HOOK(FileSystem_UpdateAddons, "engine.dll + 0x178AD0 : 48 89 4C 24 08 55 56 57 41 54 41 55 41 56 41 57 48 8D AC 24 00 F2 FF FF", &v_FileSystem_UpdateAddonSearchPaths, FileSystem_UpdateAddonSearchPathsHook);

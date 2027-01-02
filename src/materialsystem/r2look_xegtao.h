@@ -41,7 +41,7 @@ struct Params {
     float fadeStartUnits = 1200.0f;  // view depth (R1 units) where the occlusion starts to fade linearly to 1 (unoccluded) ...
     float fadeEndUnits   = 2000.0f;  // ... and is fully faded; like HBAO+ DepthThreshold.MaxViewDepth. fadeEnd <= fadeStart disables the fade
     float occlusionBias = -1.0f;     // < 0 = per-tier default; 0..0.5: HBAO+-like bias, the horizon integral is scaled by 1/(1-bias) before the power (ignores small occlusion)
-    bool  fp32DepthMips = false;  // true: R32_FLOAT depth MIP chain (5 % faster measured on an RTX 5080, double the memory); false: R16_FLOAT
+    bool  fp32DepthMips = true;   // true: R32_FLOAT depth MIP chain (faster on modern GPUs and eliminates FP16 depth quantization); false: R16_FLOAT
     float finalValuePower = 0.0f; // > 0 overrides the power that intensity would produce (XeGTAO default is 2.2); for tests
 };
 

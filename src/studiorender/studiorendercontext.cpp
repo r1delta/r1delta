@@ -63,6 +63,30 @@ unsigned int CStudioRenderContext::GetMeshBatchRenderSetups(CStudioRenderContext
 		return 0;
 	}
 
+	// Clamp out-of-range static prop skin indices (e.g., converted R5/R2 static
+	// props whose lump skin exceeds studiohdr->numskinfamilies, overshooting the
+	// skin table into MDL keyvalue text and indexing garbage outside ppMaterials).
+	if (pStudioHdr->numtextures <= 0 || pStudioHdr->numskinref <= 0 || pStudioHdr->numskinfamilies <= 0 || pStudioHdr->skinindex <= 0)
+	{
+		R2Maps_ReportBadHardwareData(pStudioHdr, "invalid skin/texture table", nLod, nLodCount);
+		return 0;
+	}
+	if (nSkin < 0 || nSkin >= pStudioHdr->numskinfamilies)
+		nSkin = 0;
+
+	const int nMatLimit = (lod.numMaterials > 0 && lod.numMaterials < pStudioHdr->numtextures)
+		? lod.numMaterials : pStudioHdr->numtextures;
+	const short* const pSkinRow = pStudioHdr->pSkinref(nSkin * pStudioHdr->numskinref);
+	for (int i = 0; i < pStudioHdr->numskinref; ++i)
+	{
+		const short nMatIdx = pSkinRow[i];
+		if (nMatIdx < 0 || nMatIdx >= nMatLimit || !lod.ppMaterials[nMatIdx])
+		{
+			R2Maps_ReportBadHardwareData(pStudioHdr, "out-of-range or null material in skin table", nLod, nLodCount);
+			return 0;
+		}
+	}
+
 	return CStudioRenderContext__GetMeshBatchRenderSetups(thisptr, pStudioHdr, pHardwareData, nSkin, nLod, nFlags, pOut, nMaxOut);
 }
 

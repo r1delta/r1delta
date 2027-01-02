@@ -312,6 +312,23 @@ ON_DLL_LOAD("server_local.dll", VServerMaxPlayersVoiceChecks, [](CModule&)
 DECLARE_HOOK(VServerMaxPlayersVoiceClientCommand, "server_local.dll + 0x275C20 : 40 56 41 55 41 57 48 83 EC 30 49 8B F0 45 33 ED 4C 8B 42 40 4D 85 C0 75", &CVoiceGameMgr__ClientCommand, &CVoiceGameMgr::ClientCommand);
 DECLARE_HOOK(VServerMaxPlayersVoiceUpdate, "server_local.dll + 0x275F10 : 40 55 53 56 57 41 54 41 55 41 56 41 57 48 8D 6C 24 E1 48 81 EC A8 00 00 00", &CVoiceGameMgr__Update, &CVoiceGameMgr::Update);
 
+void VoiceGameMgr_OnListenMaskCleared(const int nSlot)
+{
+	if (nSlot < 0 || nSlot >= MAX_PLAYERS_SDK)
+		return;
+
+	const int nEntity = nSlot + 1;
+	const uint64 nBit = Voice_PlayerBit(nSlot);
+
+	// VoiceServer_ClearListenMask zeroed this slot's engine listen row
+	// (e.g. during CGameClient::Inactivate across changelevel); invalidate
+	// every listener's cached bit for this sender and this slot's own row so
+	// CVoiceGameMgr::Update pushes the live masks back to the engine.
+	for (int i = 0; i < MAX_PLAYER_ARRAY_SDK; i++)
+		s_nAppliedListenMasks[i] &= ~nBit;
+	s_bAppliedListenMaskValid[nEntity] = false;
+}
+
 void Voice_ResetClientState(edict_t* pEntity)
 {
 	const int nClient = SvMaxPlayers_IndexOfEdict(pEntity) - 1;
@@ -322,14 +339,11 @@ void Voice_ResetClientState(edict_t* pEntity)
 		const uint64 nBit = Voice_PlayerBit(nClient);
 
 		s_nWantModEnable |= nBit;
+		s_nBanMasks[nEntity] = 0;
 		s_nSentGameRulesMasks[nEntity] = 0;
 		s_nSentBanMasks[nEntity] = 0;
 
-		// VoiceServer_ClearListenMask zeroed this slot's sender row; every
-		// listener's cached copy of that bit is now stale.
-		for (int i = 0; i < MAX_PLAYER_ARRAY_SDK; i++)
-			s_nAppliedListenMasks[i] &= ~nBit;
-		s_bAppliedListenMaskValid[nEntity] = false;
+		VoiceGameMgr_OnListenMaskCleared(nClient);
 	}
 }
 

@@ -12,6 +12,7 @@
 #include "filesystem/addons.h"
 #include "codecs/sound_cache.h"
 #include "codecs/sound_commands.h"
+#include "codecs/sound_stream.h"
 #include "codecs/sound_device.h"
 #include "codecs/sound_source.h"
 #include "engine/audio/sound_main_client.h"
@@ -240,17 +241,23 @@ std::shared_ptr<SoundCacheEntry_t> SoundCache_Generate(const std::string& svStem
 // Purpose: S_FindCacheRecord. Every sound start, duration query and the
 //          precache pass look a sound up here.
 //-----------------------------------------------------------------------------
+static uint64 s_uCacheGeneration = 0;
 DECLARE_HOOK(S_FindCacheRecord, "engine.dll + 0x47D10 : 40 53 57 48 81 EC 68 03 00 00 8B 05 ?? ?? ?? ?? 48 8B D9 BF 04 01 00 00",
 	[](auto& hook, const char* const pszWave) -> SoundCacheRecord_t*
 {
+	if (SoundStream_IsPaused())
+		return nullptr;
+
 	if (!pszWave || *g_pnSoundCacheMode != SOUND_CACHE_MODE_OGG)
 		return hook.Original(pszWave);
 
 	const std::string svStem = SoundCache_Stem(pszWave);
 	const std::string svKey = SoundCache_Key(svStem);
+	uint64 uGeneration = 0;
 
 	{
 		std::lock_guard<std::mutex> lock(s_SoundCacheMutex);
+		uGeneration = s_uCacheGeneration;
 		const auto it = s_Lookups.find(svKey);
 
 		if (it != s_Lookups.end())
@@ -278,6 +285,11 @@ DECLARE_HOOK(S_FindCacheRecord, "engine.dll + 0x47D10 : 40 53 57 48 81 EC 68 03 
 	}
 
 	std::lock_guard<std::mutex> lock(s_SoundCacheMutex);
+	// A concurrent or re-entrant discard/rebuild invalidated what we just
+	// generated; drop it instead of repopulating the freshly cleared maps.
+	if (s_uCacheGeneration != uGeneration || SoundStream_IsPaused())
+		return nullptr;
+
 	const auto [it, bInserted] = s_Lookups.emplace(svKey, lookup);
 
 	if (bInserted && it->second.m_pEntry)
@@ -305,6 +317,7 @@ std::shared_ptr<const SoundCacheEntry_t> SoundCache_FindStreamEntry(const char* 
 void SoundCache_Discard()
 {
 	std::lock_guard<std::mutex> lock(s_SoundCacheMutex);
+	++s_uCacheGeneration;
 	s_Lookups.clear();
 	s_Streams.clear();
 }

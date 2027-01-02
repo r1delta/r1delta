@@ -8,13 +8,13 @@
 
 void DynamicWeapons_RegisterServer(bool bDeferrable);
 
-// Engine, before a new game loads its map: reads the manifest the enabled
-// addons resolve to now, registers the classes it adds and makes it the
-// roster of the game (the classes that may be created, the token clients must
-// match, the network order of the weapon IDs). 'bServerDead' tells that no
-// game runs, which adding server classes requires. False, with a warning,
-// when the manifest is unusable or its classes cannot be added: the game must
-// not load then.
+// Read-only pre-flight check before Host_NewGame tears down the current map.
+bool DynamicWeapons_ValidateServerRoster();
+
+// Engine, after old-level teardown (CGameServer::Clear) and before SpawnServer
+// copies m_nServerClasses: reads the manifest the enabled addons resolve to
+// now, registers/relinks/unlinks classes, renumbers class IDs, and invalidates
+// cached weapon KeyValues when addons changed.
 bool DynamicWeapons_PrepareServerGame(bool bServerDead);
 
 #endif // DYNAMIC_WEAPONS_SERVER_H

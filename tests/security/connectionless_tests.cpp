@@ -43,14 +43,25 @@ static void Connectionless_TestConnect()
 	Check(Connectionless_ConnectIdAccepted(legit), "connect: legitimate id accepted");
 	Check(Connectionless_ConnectIdAccepted(Connectionless_Connect("x", "pw", "32100010123")), "connect: stock TFO id format accepted");
 	Check(Connectionless_ConnectIdAccepted(Connectionless_Connect("x", "", "18446744073709551615")), "connect: 2^64-1 accepted");
+	Check(Connectionless_ConnectIdAccepted(Connectionless_Connect("x", "", "-1234567890123456789")), "connect: derived negative id accepted");
+	Check(Connectionless_ConnectIdAccepted(Connectionless_Connect("x", "", "-1")), "connect: small negative id accepted");
+	Check(Connectionless_ConnectIdAccepted(Connectionless_Connect("x", "", "-9223372036854775808")), "connect: INT64_MIN accepted");
+	Check(Connectionless_ConnectIdAccepted(Connectionless_Connect("x", "", "-18446744073709551615")), "connect: -(2^64-1) accepted");
 
-	// Every id below makes std::stoull throw in the stock handler.
+	// Every id below is malformed or makes std::stoull throw in the stock handler.
+	Check(!Sec_IsValidPlatformUserId(nullptr), "connect: null id refused");
 	Check(!Connectionless_ConnectIdAccepted(Connectionless_Connect("x", "", "")), "connect: empty id refused");
 	Check(!Connectionless_ConnectIdAccepted(Connectionless_Connect("x", "", "x")), "connect: non-numeric id refused");
+	Check(!Connectionless_ConnectIdAccepted(Connectionless_Connect("x", "", "-")), "connect: bare minus refused");
+	Check(!Connectionless_ConnectIdAccepted(Connectionless_Connect("x", "", "--1")), "connect: double minus refused");
+	Check(!Connectionless_ConnectIdAccepted(Connectionless_Connect("x", "", "+1")), "connect: plus sign refused");
 	Check(!Connectionless_ConnectIdAccepted(Connectionless_Connect("x", "", "18446744073709551616")), "connect: 2^64 refused (out of range)");
+	Check(!Connectionless_ConnectIdAccepted(Connectionless_Connect("x", "", "-18446744073709551616")), "connect: -2^64 refused (out of range)");
 	Check(!Connectionless_ConnectIdAccepted(Connectionless_Connect("x", "", "123456789012345678901")), "connect: 21 digits refused");
+	Check(!Connectionless_ConnectIdAccepted(Connectionless_Connect("x", "", "-123456789012345678901")), "connect: negative 21 digits refused");
 	Check(!Connectionless_ConnectIdAccepted(Connectionless_Connect("x", "", " 12")), "connect: leading space refused");
-	Check(!Connectionless_ConnectIdAccepted(Connectionless_Connect("x", "", "-1")), "connect: sign refused");
+	Check(!Connectionless_ConnectIdAccepted(Connectionless_Connect("x", "", " -1")), "connect: leading space before minus refused");
+	Check(!Connectionless_ConnectIdAccepted(Connectionless_Connect("x", "", "- 1")), "connect: space after minus refused");
 	Check(!Connectionless_ConnectIdAccepted(Connectionless_Connect("x", "", "123", false)), "connect: unterminated id refused");
 
 	std::vector<uint8> truncated = legit;

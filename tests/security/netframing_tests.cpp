@@ -84,33 +84,24 @@ static void NetFraming_TestDatagrams()
 	for (size_t i = 0; i < payload.size(); i++)
 		payload[i] = static_cast<uint8>(i % 7);
 
-	const std::vector<uint8> good = Compressed(payload);
-	Check(Verdict(good) == ENetFramingVerdict::ACCEPT, "framing: valid compressed datagram passes");
+	const std::vector<uint8> legacyLzss = Compressed(payload);
+	Check(Verdict(legacyLzss) == ENetFramingVerdict::COMPRESSED_BAD_ID, "framing: legacy LZSS compressed datagram refused");
 
-	std::vector<uint8> bigSize = good;
+	const std::vector<uint8> zstd = ZstdCompressed(payload);
+	Check(Verdict(zstd) == ENetFramingVerdict::ACCEPT, "framing: valid Zstd compressed datagram passes");
+
+	std::vector<uint8> bigSize = zstd;
 	const int32 nTooBig = static_cast<int32>(NET_MAX_DECOMPRESSED_SIZE + 1);
 	memcpy(bigSize.data() + 8, &nTooBig, sizeof(nTooBig));
 	Check(Verdict(bigSize) == ENetFramingVerdict::COMPRESSED_BAD_SIZE, "framing: size above 0x40000 refused");
 
-	std::vector<uint8> negative = good;
+	std::vector<uint8> negative = zstd;
 	const int32 nNegative = -5;
 	memcpy(negative.data() + 8, &nNegative, sizeof(nNegative));
 	Check(Verdict(negative) == ENetFramingVerdict::COMPRESSED_BAD_SIZE, "framing: negative size refused");
 
-	std::vector<uint8> wrongSize = good;
-	const int32 nWrong = 601;
-	memcpy(wrongSize.data() + 8, &nWrong, sizeof(nWrong));
-	Check(Verdict(wrongSize) == ENetFramingVerdict::COMPRESSED_BAD_BODY, "framing: body not decoding to its size refused");
-
-	std::vector<uint8> truncated = good;
-	truncated.resize(truncated.size() - 4);
-	Check(Verdict(truncated) == ENetFramingVerdict::COMPRESSED_BAD_BODY, "framing: truncated body refused");
-
 	Check(Verdict(noId, true) == ENetFramingVerdict::ENCRYPTED_TOO_SHORT, "framing: encrypted datagram under 28 bytes refused");
-	Check(Verdict(good, true) == ENetFramingVerdict::ACCEPT, "framing: encrypted datagram only length-checked");
-
-	const std::vector<uint8> zstd = ZstdCompressed(payload);
-	Check(Verdict(zstd) == ENetFramingVerdict::ACCEPT, "framing: valid Zstd compressed datagram passes");
+	Check(Verdict(zstd, true) == ENetFramingVerdict::ACCEPT, "framing: encrypted datagram only length-checked");
 
 	std::vector<uint8> zstdWrong = zstd;
 	const int32 nWrongZstd = 601;

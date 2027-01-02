@@ -246,7 +246,7 @@ public:
 	static constexpr size_t MAX_BASELINE_ENTITIES = 4096;
 	static constexpr size_t ENCRYPTION_KEY_BYTES = 2048;
 	static constexpr size_t LEVEL_NAME_BYTES = 64;
-	static constexpr size_t DISCONNECT_REASON_BYTES = 1024;
+	static constexpr size_t RETRY_ADDRESS_BYTES = 1024;
 
 	CBaseClientState() = delete;
 	~CBaseClientState() override;
@@ -452,7 +452,7 @@ public:
 	bool m_bRestrictServerCommands; // If true, then the server is only allowed to execute commands marked with FCVAR_SERVER_CAN_EXECUTE on the client.
 	bool m_bRestrictClientCommands; // If true, then IVEngineClient::ClientCmd is only allowed to execute commands marked with FCVAR_CLIENTCMD_CAN_EXECUTE on the client.
 	bool m_bServerInfoProcessed;
-	char m_szDisconnectReason[DISCONNECT_REASON_BYTES];
+	char m_szRetryAddress[RETRY_ADDRESS_BYTES];
 	bool m_bUnknownInviteConnect;
 	bool m_bUnknownConnectionTail;
 	ClientDataBlockReceiver m_DataBlockReceiver;
@@ -476,6 +476,7 @@ static_assert(offsetof(CBaseClientState, m_nServerClasses) == 0x10360);
 static_assert(offsetof(CBaseClientState, m_nServerClassBits) == 0x10364);
 static_assert(offsetof(CBaseClientState, m_StringTableContainer) == 0x10B70);
 static_assert(offsetof(CBaseClientState, m_bRestrictServerCommands) == 0x10B78);
+static_assert(offsetof(CBaseClientState, m_szRetryAddress) == 0x10B7B);
 static_assert(offsetof(CBaseClientState, m_DataBlockReceiver) == 0x10F80);
 static_assert(sizeof(CBaseClientState) == 0x10FB8);
 

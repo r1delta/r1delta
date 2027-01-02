@@ -1,10 +1,12 @@
 //=============================================================================//
 //
 // Purpose: Hook engine network compression entry points and stream-id checks
-//          so packets use the Zstd stream format.
+//          so packets use the Zstd stream format with bounded input sizes.
 //
 //=============================================================================//
 #include "core/stdafx.h"
+#include "security/bounded_lzss.h"
+#include "security/datagram_policy.h"
 #include "tier1/net_compress.h"
 #include "tier1/lzss.h"
 
@@ -47,19 +49,43 @@ DECLARE_HOOK(NetCompressLzssCompress, "engine.dll + 0x287550 : 4C 89 4C 24 20 55
 	return pDest;
 });
 
-// Engine's alternate LZSS decoder (engine.dll+0x287920), used by the buffered
-// message reader (sub_1801AE130). Its caller allocates the declared size.
-DECLARE_HOOK(NetCompressLzssDecodeUnbounded, "engine.dll + 0x287920 : 48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 33 ED 8B FD 8B DD 44 8B DD 48 85 D2",
-	[](auto& hook, void* /*pContext*/, const uint8* pInput, uint8* pOutput) -> uint32
+// Buffered-message reader (engine.dll+0x1AE130): propagates the exact
+// compressed buffer length *(size_t*)(a2 + 16) for **(void**)(a2 + 32) so
+// NetCompressLzssDecodeUnbounded (0x287920) never passes SIZE_MAX to Zstd.
+DECLARE_HOOK(NetCompressBufferedMessageReader,
+	"engine.dll + 0x1AE130 : 48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 30 48 8B 5A 18 33 FF 48 8B F2",
+	[](auto& hook, void* pThis, void* pBufferObj) -> int64
 {
-	if (pInput && pOutput && NetCompress_IsZstdStream(pInput, SIZE_MAX))
+	if (pBufferObj)
+	{
+		const uint8* const pBytes = static_cast<const uint8*>(pBufferObj);
+		const size_t nBufferSize = *reinterpret_cast<const size_t*>(pBytes + 16);
+		const void* const* const ppSource = *reinterpret_cast<const void* const* const*>(pBytes + 32);
+		const void* const pInput = ppSource ? *ppSource : nullptr;
+		if (pInput && nBufferSize > 0)
+		{
+			CSecLzssInputScope scope(pInput, nBufferSize);
+			return hook.Original(pThis, pBufferObj);
+		}
+	}
+
+	return hook.Original(pThis, pBufferObj);
+});
+
+// Engine's alternate LZSS decoder (engine.dll+0x287920), used by the buffered
+// message reader (sub_1801AE130). Uses the bounded input scope from above.
+DECLARE_HOOK(NetCompressLzssDecodeUnbounded, "engine.dll + 0x287920 : 48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 33 ED 8B FD 8B DD 44 8B DD 48 85 D2",
+	[](auto& hook, void* pContext, const uint8* pInput, uint8* pOutput) -> uint32
+{
+	const size_t nInputSize = CSecLzssInputScope::CurrentSizeFor(pInput);
+	if (pInput && pOutput && NetCompress_IsZstdStream(pInput, nInputSize))
 	{
 		uint32 nDeclared = 0;
 		memcpy(&nDeclared, pInput + sizeof(uint32), sizeof(nDeclared));
-		if (nDeclared == 0)
+		if (nDeclared == 0 || nDeclared > NET_MAX_DECOMPRESSED_SIZE)
 			return 0;
-		return NetCompress_DecodeZstd(pInput, SIZE_MAX, pOutput, nDeclared);
+		return NetCompress_DecodeZstd(pInput, nInputSize, pOutput, nDeclared);
 	}
 
-	return hook.Original(nullptr, pInput, pOutput);
+	return hook.Original(pContext, pInput, pOutput);
 });

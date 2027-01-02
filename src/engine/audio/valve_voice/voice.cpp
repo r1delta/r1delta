@@ -52,7 +52,6 @@ static CMemory g_pSoundRestartVoiceByteRate;
 static CMemory g_pVoice_InitFallbackRate;
 static CMemory g_pVoice_DeinitFallbackRate;
 static CMemory g_pVoice_SendFallbackRate;
-static CMemory g_pVoice_EntryPcmRingBytes;
 
 // Native output storage is 19 channel records of 0xC8 bytes with one source
 // voice each. The native PCM rings are 0x4000 samples (0.68 s at 24 kHz) and
@@ -270,10 +269,15 @@ DECLARE_HOOK(Voice_AddIncomingData, "engine.dll + 0x50A30 : 48 8B C4 57 41 54 41
 			pSourceVoice->GetState(&state);
 			if (bNewVoice || bReassigned || state.BuffersQueued >= XAUDIO2_MAX_QUEUED_BUFFERS)
 			{
-				// Native flushes all queued voice at 64 buffers and drops the new
-				// packet; flush the stale backlog and still play the new audio.
+				// Stop before FlushSourceBuffers so XAudio2 drops the currently-
+				// playing buffer as well, ensuring slot 0 of s_PcmRings is not
+				// overwritten while the audio thread is still reading it.
 				if (state.BuffersQueued > 0)
+				{
+					pSourceVoice->Stop(0, 0);
 					pSourceVoice->FlushSourceBuffers();
+					pSourceVoice->Start(0, 0);
+				}
 				s_nChannelWriteCursor[nChannel] = 0;
 			}
 
@@ -348,20 +352,13 @@ constexpr ptrdiff_t MOV_R32_IMM32_OFFSET = 1;       // BF/B9 imm32
 //          The codec is always the Opus one this DLL serves under the stock
 //          name, so no convar value can make the engine load another module.
 //-----------------------------------------------------------------------------
-// Per-sender voice records built at engine startup (+0x54?470): the decoded
-// PCM ring capacity at +0x10 was one second at 11025 Hz (22050 bytes). The
-// code immediate and any already constructed records both need the 24 kHz size.
-constexpr ptrdiff_t VOICE_ENTRY_PCM_RING_BYTES_OFFSET = 0x10;
-constexpr ptrdiff_t VOICE_ENTRY_SIZE = 0x56A8;
-constexpr int VOICE_ENTRY_COUNT = 16;
-
+// Note: g_VoiceEntries[16] (engine.dll+0x2330500, stride 0x56A8) embeds an
+// inline m_chData[22050] buffer right before m_pVoiceCodec at +0x5660. Never
+// increase its +0x10 capacity beyond 22050; our own s_PcmRings handles 24 kHz
+// playback buffering in Voice_AddIncomingData without overflowing BSS.
 DECLARE_HOOK(Voice_Init, "engine.dll + 0x54530 : 40 57 48 83 EC 20 48 8B 05 ?? ?? ?? ?? 48 8B F9 83 78 64 00",
 	[](auto& hook, const char* /*pszCodecName*/) -> bool
 {
-	uint8* const pEntries = g_EngineDll.Offset(0x2330500).RCast<uint8*>();
-	for (int i = 0; i < VOICE_ENTRY_COUNT; i++)
-		*reinterpret_cast<uint32*>(pEntries + i * VOICE_ENTRY_SIZE + VOICE_ENTRY_PCM_RING_BYTES_OFFSET) = VOICE_OPUS_BYTE_RATE;
-
 	return hook.Original(VOICE_CODEC_MODULE_NAME);
 }, [] { return !IsDedicated(); });
 
@@ -386,7 +383,6 @@ ON_DLL_LOAD("engine.dll", VVoiceEngineBindings, [](CModule&)
 	g_pVoice_InitFallbackRate = Module_CheckedRVA(g_EngineDll, 0x54594, "41 BE 11 2B 00 00");
 	g_pVoice_DeinitFallbackRate = Module_CheckedRVA(g_EngineDll, 0x54D29, "BF 11 2B 00 00");
 	g_pVoice_SendFallbackRate = Module_CheckedRVA(g_EngineDll, 0x55096, "B9 11 2B 00 00");
-	g_pVoice_EntryPcmRingBytes = Module_CheckedRVA(g_EngineDll, 0x54494, "C7 43 10 22 56 00 00");
 	LogVarAdr("g_pVoiceWaveFormat", g_pVoiceWaveFormat);
 });
 
@@ -413,8 +409,4 @@ ON_DLL_LOAD_CLIENT_RELIESON("engine.dll", VVoiceEnginePatches, VVoiceEngineBindi
 	Voice_PatchImmediate(g_pVoice_InitFallbackRate, MOV_R14D_IMM32_OFFSET, VOICE_OPUS_SAMPLE_RATE);
 	Voice_PatchImmediate(g_pVoice_DeinitFallbackRate, MOV_R32_IMM32_OFFSET, VOICE_OPUS_SAMPLE_RATE);
 	Voice_PatchImmediate(g_pVoice_SendFallbackRate, MOV_R32_IMM32_OFFSET, VOICE_OPUS_SAMPLE_RATE);
-
-	// The per-sender decoded voice ring kept one second at 11025 Hz (22050
-	// bytes); keep one second at 24 kHz as well.
-	Voice_PatchImmediate(g_pVoice_EntryPcmRingBytes, 3, VOICE_OPUS_BYTE_RATE);
 });

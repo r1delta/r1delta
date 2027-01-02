@@ -141,11 +141,13 @@ std::vector<uint8> BuildPunchReqAck(const Id16& ticket, const Ipv4Endpoint& clie
 	return b;
 }
 
-std::vector<uint8> BuildPing(uint64 probeId, uint64 timestampUs)
+std::vector<uint8> BuildPing(uint64 probeId, uint64 timestampUs, size_t padBytes)
 {
 	auto b = Header(PacketType::Ping);
 	AppendU64(b, probeId);
 	AppendU64(b, timestampUs);
+	if (padBytes > 0)
+		b.resize(b.size() + padBytes, 0);
 	return b;
 }
 

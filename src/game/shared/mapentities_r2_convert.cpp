@@ -507,7 +507,7 @@ struct ValuePatch {
     std::string_view replacement;
 };
 
-void SortPatches(std::array<ValuePatch, 5>& patches, size_t count)
+void SortPatches(std::array<ValuePatch, 6>& patches, size_t count)
 {
     for (size_t i = 1; i < count; ++i) {
         ValuePatch value = patches[i];
@@ -901,6 +901,57 @@ const SpawnModeRule& GetSpawnModeRule(SpawnMode mode) noexcept
     return kSpawnModeRules[index < kSpawnModeRules.size() ? index : 0];
 }
 
+bool EndsWithIgnoreCase(std::string_view text, std::string_view suffix)
+{
+    if (text.size() < suffix.size())
+        return false;
+    const size_t offset = text.size() - suffix.size();
+    for (size_t i = 0; i < suffix.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(text[offset + i]))
+            != std::tolower(static_cast<unsigned char>(suffix[i])))
+            return false;
+    }
+    return true;
+}
+
+// Campaign maps place script-swapped LOD / alternate-state func_brush copies at the exact
+// same world coordinates as their active geometry (e.g. sp_s2s GEO_CHUNK_*_FAKE /
+// DRACONIS_CHUNK_LOWDEF / GIBRALTAR_CHUNK_INTERIOR / bridgeBackShield overlapping the real
+// ship chunks, sp_beacon PipeCollisionConnected / SatDishHatch, sp_hub_timeshift and
+// sp_timeshift_spoke02 init-hidden blockers). Maps with ported SP campaign scripts
+// (sp_crashsite, sp_training) manage their own alternate-state brushes dynamically on
+// EntitiesDidLoad().
+bool IsHiddenOrProxyCampaignBrush(const EntityView& entity, std::string_view mapName)
+{
+    if (mapName.size() < 3 || mapName.compare(0, 3, "sp_") != 0)
+        return false;
+    if (entity.classname != "func_brush" || !entity.hasScriptName)
+        return false;
+    const std::string_view name = entity.scriptName;
+    if (EndsWithIgnoreCase(name, "_fake") || EndsWithIgnoreCase(name, "_lowdef"))
+        return true;
+    if (mapName == "sp_beacon"
+        && (name == "PipeCollisionConnected" || name == "SatDishHatch"))
+        return true;
+    if (mapName == "sp_s2s"
+        && (name == "GIBRALTAR_CHUNK_INTERIOR" || name == "bridgeBackShield"))
+        return true;
+    if (mapName == "sp_hub_timeshift"
+        && (name == "blocker_fan_start" || name == "blocker_fan_intro"
+            || name == "blocker_overgrown_start_vista"
+            || name == "blockers_startlab_backtrack"
+            || name == "blockers_lecture_backtrack"
+            || name == "seat_blocker_overgrown_lecturehall"))
+        return true;
+    if (mapName == "sp_timeshift_spoke02"
+        && (name == "human_bridge_overgrown"
+            || name == "elevator_doors_upper_overgrown"
+            || name == "blocker_fandrop_pristine"
+            || name == "blocker_fandrop_overgrown"))
+        return true;
+    return false;
+}
+
 std::string RewriteEntityLump(std::string_view input,
                               const RewriteOptions& options,
                               RewriteReport* report)
@@ -916,6 +967,10 @@ std::string RewriteEntityLump(std::string_view input,
     const std::map<std::string, std::string> spinSequences = CollectSpinSequences(input);
     std::map<std::string, uint64> unsupportedClasses;
     const SunStateFix sunStateFix = CollectSunStateFix(input);
+    uint64 unnamedSpParticlesKept = 0;
+    uint64 unnamedSpAmbientsKept = 0;
+    constexpr uint64 kMaxUnnamedSpParticles = 200;
+    constexpr uint64 kMaxUnnamedSpAmbients = 120;
 
     const bool parsed = ScanEntityLump(
         input,
@@ -925,32 +980,66 @@ std::string RewriteEntityLump(std::string_view input,
             ++result.entitiesIn;
             CountSpawnModes(entity, result.spawnModes);
 
+            const bool isSpMap = options.mapName.size() >= 3 && options.mapName.compare(0, 3, "sp_") == 0;
+            const bool isReferenced = entity.hasScriptName || entity.hasTargetname || entity.hasLinkGuid;
+            const bool preserveSpSpawner = isSpMap && entity.isSpawner && (entity.hasScriptName || entity.hasTargetname);
             const bool dropScriptMover = entity.classname == "script_mover_lightweight";
             const bool dropLightVolume = entity.classname == "light_environment_volume";
-            // Campaign NPCs (placed npc_* on sp_ maps) exist for the campaign scripts, which do not run. On a one-player listen
-            // server an ally NPC's death ends the game with GAMEOVER_ALLY and reloads the level (server_local 0x3789B0, cvar
-            // npc_ally_deathmessage); sp_training's two placed npc_soldier did that right after the player spawned.
-            const bool dropCampaignNpc = options.mapName.substr(0, 3) == "sp_" && entity.classname.substr(0, 4) == "npc_";
-            if (dropScriptMover || dropLightVolume || entity.isSpawner || dropCampaignNpc) {
+            // Placed (non-spawner) campaign NPCs on sp_ maps exist for campaign scripts;
+            // keep dropping them so unscripted SP maps never trigger GAMEOVER_ALLY, while
+            // named spawner="1" entities on sp_ maps are preserved below as inert info_target
+            // markers carrying "r2_spawner_class" for the ported SP scripts to spawn on demand.
+            const bool dropCampaignNpc = isSpMap && !entity.isSpawner && entity.classname.substr(0, 4) == "npc_";
+            const bool dropProxyBrush = IsHiddenOrProxyCampaignBrush(entity, options.mapName);
+            // Large TF2 campaign maps (e.g. sp_sewers1: 1,563 info_particle_system + 1,204
+            // ambient_generic) exceed Titanfall 1's 2,048 networked edict cap (ED_Alloc: no
+            // free edicts). Keep all script/target-named FX/audio emitters and cap excess
+            // unnamed decorative emitters so SP maps load with ample headroom for Titans/NPCs.
+            bool dropSpEdictOverflow = false;
+            if (isSpMap && !isReferenced) {
+                if (entity.classname == "info_particle_system") {
+                    if (unnamedSpParticlesKept >= kMaxUnnamedSpParticles)
+                        dropSpEdictOverflow = true;
+                    else
+                        ++unnamedSpParticlesKept;
+                } else if (entity.classname == "ambient_generic") {
+                    if (unnamedSpAmbientsKept >= kMaxUnnamedSpAmbients)
+                        dropSpEdictOverflow = true;
+                    else
+                        ++unnamedSpAmbientsKept;
+                } else if (entity.classname == "info_target") {
+                    dropSpEdictOverflow = true;
+                }
+            }
+            if (dropScriptMover || dropLightVolume || (entity.isSpawner && !preserveSpSpawner) || dropCampaignNpc || dropProxyBrush || dropSpEdictOverflow) {
                 AppendRange(output, input, appendCursor, entity.begin);
                 appendCursor = entity.end;
                 if (dropScriptMover)
                     ++result.droppedScriptMoverLightweight;
                 else if (dropLightVolume)
                     ++result.droppedLightEnvironmentVolume;
-                else
+                else if (entity.isSpawner || dropCampaignNpc)
                     ++result.droppedSpawners;
                 return;
             }
 
-            std::array<ValuePatch, 5> patches{};
+            std::array<ValuePatch, 6> patches{};
             std::string renamedEffect;
             std::string insertedKey;
+            std::string spawnerClassKey;
             size_t patchCount = 0;
             AppendRange(output, input, appendCursor, entity.begin);
             const size_t entityOutputBegin = output.size();
 
-            if (entity.classname == "prop_dynamic_lightweight") {
+            if (preserveSpSpawner) {
+                const bool crlf = entity.end >= 3 && input[entity.end - 2] == '\n' && input[entity.end - 3] == '\r';
+                patches[patchCount++] = {entity.classnameSpan, "info_target"};
+                spawnerClassKey.assign("\"r2_spawner_class\" \"").append(entity.classname).append("\"");
+                spawnerClassKey.append(crlf ? "\r\n" : "\n");
+                patches[patchCount++] = {{entity.end - 1, entity.end - 1}, spawnerClassKey};
+                ++result.renamedClassnames;
+                ++result.insertedKeys;
+            } else if (entity.classname == "prop_dynamic_lightweight") {
                 patches[patchCount++] = {entity.classnameSpan, "prop_dynamic"};
                 ++result.renamedClassnames;
             }

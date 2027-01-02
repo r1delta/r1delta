@@ -8,6 +8,7 @@
 #include "core/stdafx.h"
 #include "core/init.h"
 #include "tier1/convar.h"
+#include "game/client/r2look_dof.h"
 
 #include <algorithm>
 #include <cmath>
@@ -67,6 +68,7 @@ DECLARE_HOOK(WeaponSwayUpdate,
 		const uint32* pAngles, bool bZoomed, float flZoomFrac, bool bOnGround) -> void
 {
 	hook.Original(pSwayState, pSwaySettings, flFrameTime, pVelocity, pAngles, bZoomed, flZoomFrac, bOnGround);
+	R2LookDof_NoteWeaponZoom(pSwayState, bZoomed, flZoomFrac);
 
 	if (!delta_enable_ads_sway.GetBool() && pSwayState && std::isfinite(flZoomFrac) && flZoomFrac > 0.0f)
 	{

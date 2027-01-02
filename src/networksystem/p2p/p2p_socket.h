@@ -34,6 +34,11 @@ bool IsServerRunning();
 // hooks and the recvfrom handler. Main thread, after Host_Init.
 void Socket_Init();
 
+// Routes a raw datagram through the P2P/EOS layers when pTo is an overlay
+// (3ffd::) or EOS (3ffe::) address, otherwise sends directly over Winsock.
+// Safe from crash-notification worker threads (direct UDP path takes no locks).
+int SendToRaw(SOCKET hSocket, const char* pBuffer, int nLength, int nFlags, const sockaddr* pTo, int nToLength);
+
 } // namespace p2p
 
 // recvfrom of engine.dll's game sockets; installed as the handler of the

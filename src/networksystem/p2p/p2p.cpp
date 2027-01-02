@@ -24,9 +24,13 @@
 
 // Game port used when an overlay address comes without one.
 static constexpr uint16 P2P_DEFAULT_GAME_PORT = 37015;
-// delta_p2p_connect_timeout_ms is clamped to this range.
+// delta_p2p_connect_timeout_ms, probe_ms, probe_interval_ms clamp ranges.
 static constexpr int P2P_CONNECT_TIMEOUT_MIN_MS = 300;
 static constexpr int P2P_CONNECT_TIMEOUT_MAX_MS = 15000;
+static constexpr int P2P_PROBE_MIN_MS = 200;
+static constexpr int P2P_PROBE_MAX_MS = 10000;
+static constexpr int P2P_PROBE_INTERVAL_MIN_MS = 15;
+static constexpr int P2P_PROBE_INTERVAL_MAX_MS = 500;
 // Convar strings are read on the main thread; the snapshot other threads
 // read is refreshed this often.
 static constexpr double P2P_SETTINGS_REFRESH_INTERVAL = 1.0;
@@ -46,6 +50,10 @@ static ConVar* s_pServerTailcat = nullptr;
 static ConVar* s_pServerTurn = nullptr;
 static ConVar* s_pPunchSpray = nullptr;
 static ConVar* s_pConnectTimeout = nullptr;
+static ConVar* s_pProbeMs = nullptr;
+static ConVar* s_pProbeIntervalMs = nullptr;
+static ConVar* s_pMaxLoss = nullptr;
+static ConVar* s_pFailoverLoss = nullptr;
 static ConVar* s_pRelayPenalty = nullptr;
 static ConVar* s_pPrefer = nullptr;
 static ConVar* s_pIrohRelay = nullptr;
@@ -78,6 +86,10 @@ static p2p::Settings P2P_ReadSettings()
 	settings.serverTurn = s_pServerTurn->GetInt() != 0;
 	settings.punchSpray = s_pPunchSpray->GetInt();
 	settings.connectTimeoutMs = std::clamp(s_pConnectTimeout->GetInt(), P2P_CONNECT_TIMEOUT_MIN_MS, P2P_CONNECT_TIMEOUT_MAX_MS);
+	settings.probeMs = std::clamp(s_pProbeMs->GetInt(), P2P_PROBE_MIN_MS, P2P_PROBE_MAX_MS);
+	settings.probeIntervalMs = std::clamp(s_pProbeIntervalMs->GetInt(), P2P_PROBE_INTERVAL_MIN_MS, P2P_PROBE_INTERVAL_MAX_MS);
+	settings.maxLoss = std::clamp(s_pMaxLoss->GetFloat(), 0.0f, 1.0f);
+	settings.failoverLoss = std::clamp(s_pFailoverLoss->GetFloat(), 0.0f, 1.0f);
 	settings.relayPenaltyMs = s_pRelayPenalty->GetInt();
 	settings.prefer = s_pPrefer->GetString();
 	settings.irohRelayUrl = s_pIrohRelay->GetString();
@@ -131,6 +143,12 @@ void RefreshSettingsNumeric()
 	s_Settings.serverTailcat = s_pServerTailcat->GetInt() != 0;
 	s_Settings.serverTurn = s_pServerTurn->GetInt() != 0;
 	s_Settings.punchSpray = s_pPunchSpray->GetInt();
+	s_Settings.connectTimeoutMs = std::clamp(s_pConnectTimeout->GetInt(), P2P_CONNECT_TIMEOUT_MIN_MS, P2P_CONNECT_TIMEOUT_MAX_MS);
+	s_Settings.probeMs = std::clamp(s_pProbeMs->GetInt(), P2P_PROBE_MIN_MS, P2P_PROBE_MAX_MS);
+	s_Settings.probeIntervalMs = std::clamp(s_pProbeIntervalMs->GetInt(), P2P_PROBE_INTERVAL_MIN_MS, P2P_PROBE_INTERVAL_MAX_MS);
+	s_Settings.maxLoss = std::clamp(s_pMaxLoss->GetFloat(), 0.0f, 1.0f);
+	s_Settings.failoverLoss = std::clamp(s_pFailoverLoss->GetFloat(), 0.0f, 1.0f);
+	s_Settings.relayPenaltyMs = s_pRelayPenalty->GetInt();
 	s_Settings.requireIdentity = s_pRequireIdentity->GetInt();
 	s_Settings.debug = s_pDebug->GetInt() != 0;
 }
@@ -255,6 +273,8 @@ static void P2P_OnHostInit()
 
 static void P2P_OnHostFrame(const double flRealTime)
 {
+	p2p::ClientMonitorFrame(flRealTime);
+
 	if (flRealTime - s_flSettingsRefreshed < P2P_SETTINGS_REFRESH_INTERVAL)
 		return;
 
@@ -294,7 +314,15 @@ static void P2P_Init()
 		"Opt in to Cloudflare TURN when the master server provides credentials (disabled for this rollout)");
 	s_pPunchSpray = new ConVar("delta_p2p_punch_spray", "2", FCVAR_NONE,
 		"Extra ports above the client's mapped port to punch (sequential NAT port prediction)");
-	s_pConnectTimeout = new ConVar("delta_p2p_connect_timeout_ms", "2500", FCVAR_ARCHIVE, "How long delta_connect probes routes before connecting");
+	s_pConnectTimeout = new ConVar("delta_p2p_connect_timeout_ms", "3800", FCVAR_ARCHIVE, "How long delta_connect probes routes before connecting");
+	s_pProbeMs = new ConVar("delta_p2p_probe_ms", "1400", FCVAR_ARCHIVE,
+		"Per-route probe measurement window in milliseconds");
+	s_pProbeIntervalMs = new ConVar("delta_p2p_probe_interval_ms", "50", FCVAR_ARCHIVE,
+		"Interval between probe pings in milliseconds");
+	s_pMaxLoss = new ConVar("delta_p2p_max_loss", "0.25", FCVAR_ARCHIVE,
+		"Maximum packet loss fraction (0..1) for a probed route to be considered healthy");
+	s_pFailoverLoss = new ConVar("delta_p2p_failover_loss", "0.15", FCVAR_ARCHIVE,
+		"Rolling keepalive packet loss fraction (0..1) that triggers active P2P route failover");
 	s_pRelayPenalty = new ConVar("delta_p2p_relay_penalty_ms", "20", FCVAR_ARCHIVE,
 		"Latency handicap applied to relayed routes (TURN, iroh/tailcat relays) when choosing");
 	s_pPrefer = new ConVar("delta_p2p_prefer", "", FCVAR_ARCHIVE,
@@ -317,7 +345,9 @@ static void P2P_Init()
 
 	Host_AddInitCallback(&P2P_OnHostInit);
 	Host_AddFrameCallback(&P2P_OnHostFrame);
-	Host_AddShutdownCallback(&P2P_OnHostShutdown);
+	// Shut down P2P/EOS transports AFTER native Host_Shutdown completes so
+	// CNetChan::Shutdown can still transmit net_disconnect over P2P/EOS on exit.
+	Host_AddPostShutdownCallback(&P2P_OnHostShutdown);
 
 	s_bEnabled.store(true, std::memory_order_release);
 }

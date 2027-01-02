@@ -232,4 +232,7 @@ inline CStaticPropMgr* g_pStaticPropMgr;
 // converted maps, restoring (model, skin, cubemap) for stock maps.
 void StaticProp_ApplyBatchPolicy(const char* pszMap, bool bConverted);
 
+// Fade distance scale applied to static props on the current level (1.0 on stock maps).
+float R2LookPropFade_GetAppliedScale();
+
 #endif	// STATICPROPMGR_H

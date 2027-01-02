@@ -341,6 +341,11 @@ inline void(*v_S_Shutdown)(void);
 // reads the cache file and reloads scripts/game_sounds_manifest.txt.
 inline void(*v_S_LoadSoundCache)(void);
 
+// void S_WaitAsyncUpdate(void): joins any pending WT_AsyncCall(S_MixWorker)
+// queued by S_Update(false). Call before locking g_pSoundMutex.
+inline void(*v_S_WaitAsyncUpdate)(void);
+void S_WaitAsyncUpdate();
+
 class CThreadMutex;
 // The sound system's mutex. S_Init, S_Shutdown, voice playback and the stream
 // worker (engine.dll+0x4EF50, which starts the stream reads into the stream
@@ -356,6 +361,12 @@ inline const int* g_pnSoundPrefetchFrames;       // 1024
 // leaves the pointer set (engine.dll+0x4AD5F), see SoundDevice_ResetUnavailable.
 inline void** g_ppXAudio2;
 inline bool* g_pbSoundUnavailable;              // set by '-nosound' or a failed S_Init; S_Init never clears it
+
+// Active count (8 B) + 512 stream slots (0x7000 B) + stream buffer pointer
+// (8 B) at engine.dll+0x1ECD620; matches the memset in S_LoadSoundCache.
+constexpr size_t SOUND_STREAM_TABLE_BYTES = 0x7010;
+inline void* g_pStreamSlotTable;
+inline void** g_ppStreamBuffer;
 
 
 

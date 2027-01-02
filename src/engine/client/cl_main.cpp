@@ -16,11 +16,13 @@
 #include "tier1/cvar.h"
 #include "engine/baseserver.h"
 #include "engine/fastdl.h"
+#include "engine/common.h"
 #include "engine/client/cl_accounthold_logic.h"
 #include "filesystem/basefilesystem.h"
 #include "game/shared/dlc_ownership.h"
 #include "game/shared/dynamic_weapons.h"
 #include "game/shared/persistentdata.h"
+#include "networksystem/p2p/p2p_connect.h"
 #include <filesystem>
 
 #include "tier0/icommandline.h"
@@ -63,6 +65,23 @@ ON_DLL_LOAD_RELIESON("engine.dll", VSendMovePatches, CL_SendMoveClampBindings, [
 		0x2B, 0xDA,                         // sub   ebx, edx
 		0xFF, 0xC3,                         // inc   ebx                 ; first command to write
 		0x41, 0x3B, 0xDC,                   // cmp   ebx, r12d
+	});
+});
+
+static CMemory g_pCL_ReadPacketsEarlierTempEnts;
+ON_DLL_LOAD("engine.dll", CL_ReadPacketsEarlierTempEnts, [](CModule&)
+{
+	g_pCL_ReadPacketsEarlierTempEnts = Module_CheckedRVA(g_EngineDll, 0x85EA2,
+		"74 18 66 0F 6E 05");
+	LogVarAdr("CL_ReadPackets earlier temp ents", g_pCL_ReadPacketsEarlierTempEnts.RCast<void*>());
+});
+
+ON_DLL_LOAD_RELIESON("engine.dll", VReadPacketsPatches, CL_ReadPacketsEarlierTempEnts, [](CModule&)
+{
+	// Patch the jmp (jz short loc_180085EBC) to skip over not firing temp entities
+	// when net_earliertempents isn't set
+	g_pCL_ReadPacketsEarlierTempEnts.Patch({
+		0x66, 0x90, // nop
 	});
 });
 
@@ -377,9 +396,6 @@ static void CL_Connect_f(const CCommand& args)
 	// What this machine owns goes out in the connect packet's userinfo: recomputed from disk, never a saved value (docs/re/dlc.md).
 	Dlc_RefreshLocalPresence("connect");
 
-	// The weapon roster of this machine goes out in the same userinfo (game/shared/dynamic_weapons.h).
-	DynamicWeapons_PublishRosterToken();
-
 	// Signed FastDL addons installed and enabled on this client (docs/FASTDL.md).
 	FastDL_ClientPrepareConnect();
 
@@ -397,9 +413,21 @@ static void CL_Connect_f(const CCommand& args)
 		{
 			Msg(eDLL_T::ENGINE, "connect: disconnecting from the current server first\n");
 			PData_Flush(false);
+			CL_AccountHold_NoteVoluntaryDisconnect();
 			Host_Disconnect(false, nullptr);
 		}
+	}
 
+	// The weapon roster of this machine goes out in the connect packet's userinfo (game/shared/dynamic_weapons.h).
+	// Run after Host_Disconnect so the client is cleanly disconnected before publishing/reloading roster state.
+	DynamicWeapons_PublishRosterToken();
+
+	std::vector<std::pair<std::string, bool>> vecConnectAddresses;
+	if (CL_SplitAddresses(args.ArgS(), vecConnectAddresses))
+		p2p::OnEngineConnect(vecConnectAddresses.front().first.c_str());
+
+	if (g_pServer->GetState() == ss_dead)
+	{
 		// A running local server is what "localhost" means to the engine (the
 		// listen server's own client, a reconnect after a map change).
 		if (CL_BuildLoopbackCommand(args, svCommand) && rewrittenArgs.Tokenize(svCommand.c_str()))
@@ -421,6 +449,35 @@ static ConCommand s_ConnectCommand("connect", &CL_Connect_f, "Connect to specifi
 
 DECLARE_HOOK(CL_Connect, "engine.dll + 0x87100 : 48 8B C4 57 41 54 41 55 41 56 41 57 48 81 EC A0 00 00 00 48 C7 40 98 FE",
 	&v_CL_Connect_f, &CL_Connect_f);
+
+//-----------------------------------------------------------------------------
+// Purpose: hooks CL_Retry (engine.dll+0x86DD0) so retrying a P2P route
+//          re-probes via delta_connect instead of re-dialing a stale overlay
+//          or NAT address, and clears cached EOS identity state before retry.
+//-----------------------------------------------------------------------------
+static void(*v_CL_Retry_f)(void);
+static void CL_Retry_Hook(void)
+{
+	if (g_pClientState && g_pClientState->m_Remote.Count() > 0)
+	{
+		const char* const pszRetryAddress = g_pClientState->m_szRetryAddress;
+		p2p::PrepareRetry(pszRetryAddress);
+
+		std::string svCommand;
+		if (p2p::ClientRetryCommand(pszRetryAddress, svCommand))
+		{
+			Msg(eDLL_T::ENGINE, "retry: re-probing P2P route via %s\n", svCommand.c_str());
+			svCommand += '\n';
+			Cbuf_AddText(ECommandTarget_t::CBUF_FIRST_PLAYER, svCommand.c_str());
+			return;
+		}
+	}
+
+	v_CL_Retry_f();
+}
+
+DECLARE_HOOK(CL_Retry, "engine.dll + 0x86DD0 : 48 83 EC 28 83 3D 65 0C 41 02 00 7E 70 48 8B 05 BC A3 65 00 48 8D 0D B5 69 4A 00",
+	&v_CL_Retry_f, &CL_Retry_Hook);
 
 // TFO's MatchIsOver usermessage handler executes "disconnect" on the client so
 // players return to Nexon's external lobby between matches. In R1Delta servers

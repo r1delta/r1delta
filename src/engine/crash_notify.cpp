@@ -20,6 +20,7 @@
 #include "engine/net_ws.h"
 #include "engine/server/sv_client.h"
 #include "engine/server/sv_server.h"
+#include "networksystem/p2p/p2p_socket.h"
 #include "common/netmessages.h"
 #include "common/protocol.h"
 #include "inetchannel.h"
@@ -30,8 +31,15 @@ namespace
 {
 
 constexpr int MAX_TARGETS = 64;
-constexpr DWORD CRASH_NOTIFY_WAIT_MS = 300;
+constexpr DWORD CRASH_NOTIFY_WAIT_MS = 350;
+constexpr int CRASH_NOTIFY_BURST_COUNT = 3;
+constexpr int NET_DISCONNECT_BURST_EXTRA = 2; // +1 by native CNetChan::Shutdown = 3 total
 constexpr ptrdiff_t BASE_CLIENT_USERID_OFFSET = 0x98; // CBaseClient::m_UserID
+constexpr size_t NETCHAN_CLEAR_SLOT = 280 / sizeof(void*);
+constexpr size_t NETCHAN_TRANSMIT_SLOT = 432 / sizeof(void*);
+constexpr size_t NETCHAN_IS_TIMED_OUT_SLOT = 520 / sizeof(void*);
+constexpr ptrdiff_t NETCHAN_SOCKET_OFFSET = 216;
+constexpr ptrdiff_t NETCHAN_UNRELIABLE_STREAM_OFFSET = 104;
 
 enum : uint32_t
 {
@@ -40,25 +48,23 @@ enum : uint32_t
 };
 
 // A target address and session token, written on the engine thread and read
-// by the notifier thread. Double buffered so the reader always copies a slot
-// the writer is not modifying.
+// by the notifier thread. Protected by a lock-free seqlock so the crash worker
+// never observes a torn sockaddr_in6 or mismatched token.
 struct CrashTargetData_t
 {
 	uint8_t m_bValid;
 	uint32_t m_nAddrLen;
 	uint64_t m_nToken;
 	int32_t m_hSocket;
-	sockaddr_storage m_Addr;
+	sockaddr_in6 m_Addr;
 };
 
 struct CrashTarget_t
 {
-	std::atomic<uint32_t> m_nActive{ 0 };
-	CrashTargetData_t m_Buffers[2];
+	std::atomic<uint32_t> m_nSeq{ 0 };
+	CrashTargetData_t m_Data{};
 };
 
-// CrashTarget_t is zero-initialized statically below; the double buffer is
-// written before the active index is published.
 static CrashTarget_t s_ClientTarget;
 static CrashTarget_t s_ServerTargets[MAX_TARGETS];
 
@@ -82,14 +88,29 @@ static std::atomic<bool> s_bNoticeSent{ false };
 static INetChannel* s_pTokenChannel = nullptr;
 static netadr_t s_TokenRemote = {};
 static std::atomic<uint64_t> s_nLocalToken{ 0 };
-static bool s_bTokenSent = false;
+static bool s_bTokenSentPrespawn = false;
+static bool s_bTokenSentFull = false;
 static uint64_t s_nTokenSeed = 0;
 
 // Pending incoming notifications, drained by the host frame callback.
+struct PendingClientCrash_t
+{
+	int m_nUserID = -1;
+	uint32_t m_nExceptionCode = 0;
+	uint64_t m_nFaultAddress = 0;
+	uint32_t m_nKind = 0;
+	char m_szMessage[64] = {};
+};
+
+static std::mutex s_PendingCrashMutex;
+static PendingClientCrash_t s_PendingClientCrashes[MAX_TARGETS] = {};
+static int s_nPendingClientCrashCount = 0;
+
 static std::atomic<bool> s_bPendingServerCrash{ false };
-static std::atomic<int> s_nPendingCrashUserID{ -1 };
-static std::atomic<uint32_t> s_nPendingCrashCode{ 0 };
-static std::atomic<uint64_t> s_nPendingCrashAddress{ 0 };
+static uint32_t s_nPendingServerCrashKind = 0;
+static uint32_t s_nPendingServerCrashCode = 0;
+static uint64_t s_nPendingServerCrashAddr = 0;
+static char s_szPendingServerCrashMsg[64] = {};
 
 // Per-client session tokens received from clients (server side).
 struct ClientToken_t
@@ -102,7 +123,7 @@ static ClientToken_t s_ClientTokens[MAX_TARGETS] = {};
 static int s_nNextClientToken = 0;
 static std::mutex s_TokenMutex;
 
-// Last disconnect reason per userid (server side, for the script notification).
+// Authoritative disconnect classification state (server side).
 struct DisconnectReasonEntry_t
 {
 	int m_nUserID;
@@ -112,9 +133,17 @@ struct DisconnectReasonEntry_t
 static DisconnectReasonEntry_t s_DisconnectReasons[MAX_TARGETS] = {};
 static uint32_t s_nReasonSequence = 0;
 static int s_nNextReasonEntry = 0;
+static int s_VerifiedCrashUserIDs[MAX_TARGETS] = {};
+static int s_nVerifiedCrashCount = 0;
 static std::mutex s_ReasonMutex;
 
+static thread_local bool s_bInAdminKick = false;
+static thread_local bool s_bInClientNetDisconnect = false;
+
 static void(*v_CrashNotify_CloseAllSockets)() = nullptr;
+static void(*v_NetChan_WriteMsgType)(int nType, void* pBuf) = nullptr;
+static void(*v_NetChan_WriteString)(void* pBuf, const char* pszText) = nullptr;
+static const uint8* const* g_ppNetNoDisconnectCvar = nullptr;
 
 //-----------------------------------------------------------------------------
 // Purpose: copies a bounded NUL-terminated message without CRT formatting
@@ -137,49 +166,82 @@ static void CopyMessage(char (&dest)[64], const char* const src)
 }
 
 //-----------------------------------------------------------------------------
-// Purpose: target snapshot writer (engine thread)
+// Purpose: always formats a 28-byte AF_INET6 sockaddr_in6 matching TFO's
+//          dual-stack AF_INET6 UDP sockets (::ffff:a.b.c.d for IPv4, native
+//          IPv6, 3ffd:: overlay, or 3ffe:: EOS). Fixes WSAEAFNOSUPPORT when
+//          sending IPv4 crash notices on an AF_INET6 socket.
 //-----------------------------------------------------------------------------
-static void Target_Set(CrashTarget_t& target, const sockaddr_storage& addr, const uint32_t nAddrLen,
-	const uint64_t nToken, const int32_t hSocket)
+static bool NetAdrToDualStackSockAddr6(const netadr_t& adr, sockaddr_in6& out)
 {
-	const uint32_t nActive = target.m_nActive.load(std::memory_order_relaxed);
-	const uint32_t nNext = nActive ^ 1u;
-	CrashTargetData_t& data = target.m_Buffers[nNext];
+	memset(&out, 0, sizeof(out));
+	if (adr.GetType() != NA_IP || adr.GetPort() == 0)
+		return false;
 
-	data.m_bValid = 1;
-	data.m_nAddrLen = nAddrLen;
-	data.m_nToken = nToken;
-	data.m_hSocket = hSocket;
-	data.m_Addr = addr;
+	out.sin6_family = AF_INET6;
+	out.sin6_port = adr.port; // already network byte order
+	memcpy(&out.sin6_addr, adr.ip, sizeof(out.sin6_addr));
+	return true;
+}
 
-	target.m_nActive.store(nNext, std::memory_order_release);
+//-----------------------------------------------------------------------------
+// Purpose: lock-free seqlock target snapshot writer (engine thread)
+//-----------------------------------------------------------------------------
+static void Target_Set(CrashTarget_t& target, const sockaddr_in6& addr, const uint64_t nToken, const int32_t hSocket)
+{
+	const uint32_t nSeq = target.m_nSeq.load(std::memory_order_relaxed);
+	target.m_nSeq.store(nSeq + 1u, std::memory_order_release); // odd = write in progress
+
+	target.m_Data.m_bValid = 1;
+	target.m_Data.m_nAddrLen = static_cast<uint32_t>(sizeof(sockaddr_in6));
+	target.m_Data.m_nToken = nToken;
+	target.m_Data.m_hSocket = hSocket;
+	target.m_Data.m_Addr = addr;
+
+	target.m_nSeq.store(nSeq + 2u, std::memory_order_release); // even = stable
 }
 
 static void Target_Clear(CrashTarget_t& target)
 {
-	const uint32_t nActive = target.m_nActive.load(std::memory_order_relaxed);
-	const uint32_t nNext = nActive ^ 1u;
-	CrashTargetData_t& data = target.m_Buffers[nNext];
+	const uint32_t nSeq = target.m_nSeq.load(std::memory_order_relaxed);
+	if (target.m_Data.m_bValid == 0 && (nSeq & 1u) == 0)
+		return;
 
-	data.m_bValid = 0;
-	data.m_nAddrLen = 0;
-	data.m_nToken = 0;
-	data.m_hSocket = 0;
-	memset(&data.m_Addr, 0, sizeof(data.m_Addr));
+	target.m_nSeq.store(nSeq + 1u, std::memory_order_release);
 
-	target.m_nActive.store(nNext, std::memory_order_release);
+	target.m_Data.m_bValid = 0;
+	target.m_Data.m_nAddrLen = 0;
+	target.m_Data.m_nToken = 0;
+	target.m_Data.m_hSocket = 0;
+	memset(&target.m_Data.m_Addr, 0, sizeof(target.m_Data.m_Addr));
+
+	target.m_nSeq.store(nSeq + 2u, std::memory_order_release);
 }
 
 static bool Target_Read(const CrashTarget_t& target, CrashTargetData_t& out)
 {
-	const uint32_t nActive = target.m_nActive.load(std::memory_order_acquire);
-	out = target.m_Buffers[nActive];
-	return out.m_bValid != 0 && out.m_nToken != 0 && out.m_hSocket != 0 &&
-		out.m_nAddrLen > 0 && out.m_nAddrLen <= sizeof(sockaddr_storage);
+	for (int nTry = 0; nTry < 8; ++nTry)
+	{
+		const uint32_t nSeq1 = target.m_nSeq.load(std::memory_order_acquire);
+		if (nSeq1 & 1u)
+			continue;
+
+		out = target.m_Data;
+		std::atomic_thread_fence(std::memory_order_acquire);
+
+		const uint32_t nSeq2 = target.m_nSeq.load(std::memory_order_acquire);
+		if (nSeq1 == nSeq2)
+		{
+			return out.m_bValid != 0 && out.m_nToken != 0 && out.m_hSocket != 0 &&
+				out.m_nAddrLen == sizeof(sockaddr_in6);
+		}
+	}
+
+	return false;
 }
 
 //-----------------------------------------------------------------------------
-// Purpose: sends one connectionless crash packet from the notifier thread
+// Purpose: sends a connectionless crash packet burst from the notifier thread
+//          through the P2P/EOS + dual-stack Winsock transport
 //-----------------------------------------------------------------------------
 static void BuildCrashPacket(uint8_t* const pBuffer, const uint8_t nType, const uint64_t nToken,
 	const uint32_t nExceptionCode, const uint64_t nFaultAddress, const uint32_t nKind,
@@ -215,9 +277,12 @@ static void SendCrashPacket(const CrashTargetData_t& target, const uint8_t nType
 	uint8_t buffer[CRASH_NOTIFY_PACKET_SIZE];
 	BuildCrashPacket(buffer, nType, target.m_nToken, nExceptionCode, nFaultAddress, nKind, pszMessage);
 
-	::sendto(static_cast<SOCKET>(static_cast<intptr_t>(target.m_hSocket)),
-		reinterpret_cast<const char*>(buffer), static_cast<int>(sizeof(buffer)), 0,
-		reinterpret_cast<const sockaddr*>(&target.m_Addr), static_cast<int>(target.m_nAddrLen));
+	const SOCKET hSock = static_cast<SOCKET>(static_cast<intptr_t>(target.m_hSocket));
+	for (int nBurst = 0; nBurst < CRASH_NOTIFY_BURST_COUNT; ++nBurst)
+	{
+		p2p::SendToRaw(hSock, reinterpret_cast<const char*>(buffer), static_cast<int>(sizeof(buffer)), 0,
+			reinterpret_cast<const sockaddr*>(&target.m_Addr), static_cast<int>(target.m_nAddrLen));
+	}
 }
 
 //-----------------------------------------------------------------------------
@@ -344,15 +409,6 @@ static int32_t GetChannelSocketHandle(INetChannel* const pChannel, const int nFa
 	return hSocket;
 }
 
-static uint32_t SockAddrLength(const sockaddr_storage& addr)
-{
-	if (addr.ss_family == AF_INET)
-		return sizeof(sockaddr_in);
-	if (addr.ss_family == AF_INET6)
-		return sizeof(sockaddr_in6);
-	return 0;
-}
-
 //-----------------------------------------------------------------------------
 // Purpose: per-session token (KEK)
 //-----------------------------------------------------------------------------
@@ -383,7 +439,8 @@ static void UpdateClientSession()
 		{
 			s_pTokenChannel = nullptr;
 			s_nLocalToken.store(0, std::memory_order_release);
-			s_bTokenSent = false;
+			s_bTokenSentPrespawn = false;
+			s_bTokenSentFull = false;
 		}
 		Target_Clear(s_ClientTarget);
 		return;
@@ -396,7 +453,8 @@ static void UpdateClientSession()
 		{
 			s_pTokenChannel = nullptr;
 			s_nLocalToken.store(0, std::memory_order_release);
-			s_bTokenSent = false;
+			s_bTokenSentPrespawn = false;
+			s_bTokenSentFull = false;
 		}
 		Target_Clear(s_ClientTarget);
 		return;
@@ -409,34 +467,53 @@ static void UpdateClientSession()
 		s_pTokenChannel = pChannel;
 		s_TokenRemote = remote;
 		s_nLocalToken.store(nToken, std::memory_order_release);
-		s_bTokenSent = false;
+		s_bTokenSentPrespawn = false;
+		s_bTokenSentFull = false;
 	}
 
 	const uint64_t nToken = s_nLocalToken.load(std::memory_order_acquire);
 	const SIGNONSTATE signonState = g_pClientState->GetSignonState();
 
-	if (signonState < SIGNONSTATE::SIGNONSTATE_CONNECTED)
-		s_bTokenSent = false;
+	// CBaseClientState::Clear() resets m_NetChannel when SVC_ServerInfo is
+	// processed (SIGNONSTATE_CONNECTED -> SIGNONSTATE_NEW), wiping any message
+	// queued earlier. Send once at PRESPAWN (for load-time crashes) and again
+	// at FULL (after signon/changelevel) so the server always has the token.
+	if (signonState < SIGNONSTATE::SIGNONSTATE_PRESPAWN)
+	{
+		s_bTokenSentPrespawn = false;
+		s_bTokenSentFull = false;
+	}
+	else if (signonState < SIGNONSTATE::SIGNONSTATE_FULL)
+	{
+		s_bTokenSentFull = false;
+	}
 
-	if (!s_bTokenSent && nToken && signonState >= SIGNONSTATE::SIGNONSTATE_CONNECTED
-		&& remote.GetType() == NA_IP && remote.GetPort() != 0)
+	const bool bNeedSend = (!s_bTokenSentPrespawn && signonState >= SIGNONSTATE::SIGNONSTATE_PRESPAWN)
+		|| (!s_bTokenSentFull && signonState >= SIGNONSTATE::SIGNONSTATE_FULL);
+
+	if (bNeedSend && nToken && remote.GetType() == NA_IP && remote.GetPort() != 0)
 	{
 		char szCommand[64];
 		snprintf(szCommand, sizeof(szCommand), "r1d_crashtoken %016llx", static_cast<unsigned long long>(nToken));
 		NET_StringCmd message(szCommand);
-		if (pChannel->SendNetMsg(message, false, false))
-			s_bTokenSent = true;
+		if (pChannel->SendNetMsg(message, true, false))
+		{
+			if (signonState >= SIGNONSTATE::SIGNONSTATE_PRESPAWN)
+				s_bTokenSentPrespawn = true;
+			if (signonState >= SIGNONSTATE::SIGNONSTATE_FULL)
+				s_bTokenSentFull = true;
+			DevMsg(eDLL_T::CLIENT, "CrashNotify: sent token %016llx at signon=%d to %s (sock=%d)\n",
+				static_cast<unsigned long long>(nToken), static_cast<int>(signonState),
+				remote.ToString(), GetChannelSocketHandle(pChannel, NS_CLIENT));
+		}
 	}
 
-	sockaddr_storage addr = {};
-	if (nToken && remote.GetType() == NA_IP && remote.GetPort() != 0)
-		remote.ToSockadr(reinterpret_cast<sockaddr*>(&addr));
-
-	const uint32_t nAddrLen = SockAddrLength(addr);
+	sockaddr_in6 addr = {};
+	const bool bHasAddr = nToken && NetAdrToDualStackSockAddr6(remote, addr);
 	const int32_t hSocket = GetChannelSocketHandle(pChannel, NS_CLIENT);
 
-	if (nToken && nAddrLen && hSocket)
-		Target_Set(s_ClientTarget, addr, nAddrLen, nToken, hSocket);
+	if (bHasAddr && hSocket)
+		Target_Set(s_ClientTarget, addr, nToken, hSocket);
 	else
 		Target_Clear(s_ClientTarget);
 }
@@ -475,15 +552,12 @@ static void UpdateServerTargets()
 
 		const uint64_t nToken = FindClientToken(pClient, pChannel);
 		const netadr_t& remote = pChannel->GetRemoteAddress();
-		sockaddr_storage addr = {};
-		if (nToken && remote.GetType() == NA_IP && remote.GetPort() != 0)
-			remote.ToSockadr(reinterpret_cast<sockaddr*>(&addr));
-
-		const uint32_t nAddrLen = SockAddrLength(addr);
+		sockaddr_in6 addr = {};
+		const bool bHasAddr = nToken && NetAdrToDualStackSockAddr6(remote, addr);
 		const int32_t hSocket = GetChannelSocketHandle(pChannel, NS_SERVER);
 
-		if (nToken && nAddrLen && hSocket)
-			Target_Set(s_ServerTargets[i], addr, nAddrLen, nToken, hSocket);
+		if (bHasAddr && hSocket)
+			Target_Set(s_ServerTargets[i], addr, nToken, hSocket);
 		else
 			Target_Clear(s_ServerTargets[i]);
 	}
@@ -519,6 +593,22 @@ static void StoreClientToken(void* const pClient, INetChannel* const pChannel, c
 	s_nNextClientToken = (s_nNextClientToken + 1) % MAX_TARGETS;
 }
 
+static void ClearClientToken(void* const pClient)
+{
+	if (!pClient)
+		return;
+
+	std::lock_guard<std::mutex> lock(s_TokenMutex);
+	for (int i = 0; i < MAX_TARGETS; i++)
+	{
+		if (s_ClientTokens[i].m_pClient == pClient)
+		{
+			s_ClientTokens[i] = {};
+			return;
+		}
+	}
+}
+
 static uint64_t FindClientToken(void* const pClient, INetChannel* const pChannel)
 {
 	std::lock_guard<std::mutex> lock(s_TokenMutex);
@@ -530,6 +620,39 @@ static uint64_t FindClientToken(void* const pClient, INetChannel* const pChannel
 	}
 
 	return 0;
+}
+
+//-----------------------------------------------------------------------------
+// Purpose: authoritative verified-crash userid tracker (server side)
+//-----------------------------------------------------------------------------
+static void MarkVerifiedCrashUserID(const int nUserID)
+{
+	if (nUserID < 0)
+		return;
+	std::lock_guard<std::mutex> lock(s_ReasonMutex);
+	for (int i = 0; i < s_nVerifiedCrashCount; ++i)
+	{
+		if (s_VerifiedCrashUserIDs[i] == nUserID)
+			return;
+	}
+	if (s_nVerifiedCrashCount < MAX_TARGETS)
+		s_VerifiedCrashUserIDs[s_nVerifiedCrashCount++] = nUserID;
+}
+
+static bool ConsumeVerifiedCrashUserID(const int nUserID)
+{
+	if (nUserID < 0)
+		return false;
+	std::lock_guard<std::mutex> lock(s_ReasonMutex);
+	for (int i = 0; i < s_nVerifiedCrashCount; ++i)
+	{
+		if (s_VerifiedCrashUserIDs[i] == nUserID)
+		{
+			s_VerifiedCrashUserIDs[i] = s_VerifiedCrashUserIDs[--s_nVerifiedCrashCount];
+			return true;
+		}
+	}
+	return false;
 }
 
 //-----------------------------------------------------------------------------
@@ -552,11 +675,17 @@ static void HandleIncomingCrashPacket(const int nSocket, const netpacket_t* cons
 	memcpy(&nKind, pData + 20, sizeof(nKind));
 	memcpy(&nFaultAddress, pData + 24, sizeof(nFaultAddress));
 
+	char szMessage[64] = {};
+	memcpy(szMessage, pData + 32, 63);
+	szMessage[63] = '\0';
+
 	if (!nToken)
 		return;
 
 	if (nSocket == NS_SERVER && pData[4] == C2S_CRASH_NOTIFY)
 	{
+		DevMsg(eDLL_T::SERVER, "CrashNotify: rx C2S_CRASH_NOTIFY from %s token=%016llx code=0x%08X\n",
+			pPacket->from.ToString(), static_cast<unsigned long long>(nToken), nExceptionCode);
 		if (!g_pnSvClientSlotCount || !g_pSvClientSlots)
 			return;
 
@@ -575,15 +704,29 @@ static void HandleIncomingCrashPacket(const int nSocket, const netpacket_t* cons
 			if (!nStored || nStored != nToken)
 				continue;
 
-			s_nPendingCrashCode.store(nExceptionCode, std::memory_order_relaxed);
-			s_nPendingCrashAddress.store(nFaultAddress, std::memory_order_relaxed);
-			s_nPendingCrashUserID.store(pClient->GetUserID(), std::memory_order_release);
-			(void)nKind;
+			const int nUserID = pClient->GetUserID();
+			std::lock_guard<std::mutex> lock(s_PendingCrashMutex);
+			for (int j = 0; j < s_nPendingClientCrashCount; ++j)
+			{
+				if (s_PendingClientCrashes[j].m_nUserID == nUserID)
+					return; // Deduplicate burst packets.
+			}
+			if (s_nPendingClientCrashCount < MAX_TARGETS)
+			{
+				PendingClientCrash_t& entry = s_PendingClientCrashes[s_nPendingClientCrashCount++];
+				entry.m_nUserID = nUserID;
+				entry.m_nExceptionCode = nExceptionCode;
+				entry.m_nFaultAddress = nFaultAddress;
+				entry.m_nKind = nKind;
+				CopyMessage(entry.m_szMessage, szMessage);
+			}
 			return;
 		}
 	}
 	else if (nSocket == NS_CLIENT && pData[4] == S2C_SERVER_CRASH)
 	{
+		DevMsg(eDLL_T::CLIENT, "CrashNotify: rx S2C_SERVER_CRASH from %s token=%016llx code=0x%08X\n",
+			pPacket->from.ToString(), static_cast<unsigned long long>(nToken), nExceptionCode);
 		if (!g_pClientState)
 			return;
 
@@ -595,6 +738,11 @@ static void HandleIncomingCrashPacket(const int nSocket, const netpacket_t* cons
 		if (!nLocal || nLocal != nToken)
 			return;
 
+		std::lock_guard<std::mutex> lock(s_PendingCrashMutex);
+		s_nPendingServerCrashKind = nKind;
+		s_nPendingServerCrashCode = nExceptionCode;
+		s_nPendingServerCrashAddr = nFaultAddress;
+		CopyMessage(s_szPendingServerCrashMsg, szMessage);
 		s_bPendingServerCrash.store(true, std::memory_order_release);
 	}
 }
@@ -606,31 +754,69 @@ static void ReadPendingCrashNotifications()
 {
 	if (s_bPendingServerCrash.exchange(false, std::memory_order_acq_rel))
 	{
+		uint32_t nKind = 0;
+		uint32_t nCode = 0;
+		uint64_t nAddr = 0;
+		char szMsg[64] = {};
+		{
+			std::lock_guard<std::mutex> lock(s_PendingCrashMutex);
+			nKind = s_nPendingServerCrashKind;
+			nCode = s_nPendingServerCrashCode;
+			nAddr = s_nPendingServerCrashAddr;
+			CopyMessage(szMsg, s_szPendingServerCrashMsg);
+		}
+
 		if (g_pClientState && g_pClientState->GetNetChannel())
 		{
+			if (nKind == 1)
+				Msg(eDLL_T::CLIENT, "Server fatal engine error: %s\n", szMsg[0] ? szMsg : "Server crashed");
+			else
+				Msg(eDLL_T::CLIENT, "Server crashed: exception 0x%08X at 0x%016llX (%s)\n",
+					nCode, static_cast<unsigned long long>(nAddr), szMsg[0] ? szMsg : "Server crashed");
+
 			COM_ExplainDisconnection(true, "%s", DISCONNECT_REASON_SERVER_CRASHED);
 			Host_Disconnect(true, DISCONNECT_REASON_SERVER_CRASHED);
 		}
 	}
 
-	const int nUserID = s_nPendingCrashUserID.exchange(-1, std::memory_order_acq_rel);
-	if (nUserID >= 0 && g_pnSvClientSlotCount && g_pSvClientSlots)
+	PendingClientCrash_t localBatch[MAX_TARGETS];
+	int nBatchCount = 0;
+	{
+		std::lock_guard<std::mutex> lock(s_PendingCrashMutex);
+		nBatchCount = s_nPendingClientCrashCount;
+		for (int i = 0; i < nBatchCount; ++i)
+			localBatch[i] = s_PendingClientCrashes[i];
+		s_nPendingClientCrashCount = 0;
+	}
+
+	if (nBatchCount > 0 && g_pnSvClientSlotCount && g_pSvClientSlots)
 	{
 		const int nClients = SV_GetClientCount();
-		for (int i = 0; i < nClients; i++)
+		for (int b = 0; b < nBatchCount; ++b)
 		{
-			IClient* const pClient = SV_GetClient(i);
-			if (!pClient || !pClient->IsConnected() || pClient->GetUserID() != nUserID)
-				continue;
+			const PendingClientCrash_t& crash = localBatch[b];
+			for (int i = 0; i < nClients; i++)
+			{
+				IClient* const pClient = SV_GetClient(i);
+				if (!pClient || !pClient->IsConnected() || pClient->GetUserID() != crash.m_nUserID)
+					continue;
 
-			const uint32_t nExceptionCode = s_nPendingCrashCode.load(std::memory_order_relaxed);
-			const uint64_t nFaultAddress = s_nPendingCrashAddress.load(std::memory_order_relaxed);
+				if (crash.m_nKind == 1)
+				{
+					Msg(eDLL_T::SERVER, "Client '%s' (userid %d) crashed (engine error): %s\n",
+						pClient->GetClientName(), crash.m_nUserID, crash.m_szMessage);
+				}
+				else
+				{
+					Msg(eDLL_T::SERVER, "Client '%s' (userid %d) crashed: exception 0x%08X at 0x%016llX\n",
+						pClient->GetClientName(), crash.m_nUserID, crash.m_nExceptionCode,
+						static_cast<unsigned long long>(crash.m_nFaultAddress));
+				}
 
-			Msg(eDLL_T::SERVER, "Client '%s' (userid %d) crashed: exception 0x%08X at 0x%016llX\n",
-				pClient->GetClientName(), nUserID, nExceptionCode,
-				static_cast<unsigned long long>(nFaultAddress));
-			pClient->Disconnect(1, "%s", DISCONNECT_REASON_CRASHED);
-			break;
+				MarkVerifiedCrashUserID(crash.m_nUserID);
+				pClient->Disconnect(1, "%s", DISCONNECT_REASON_CRASHED);
+				break;
+			}
 		}
 	}
 }
@@ -647,32 +833,16 @@ static void CrashNotify_Frame(double)
 }
 
 //-----------------------------------------------------------------------------
-// Purpose: disconnect reason classification (left / timed out / crashed)
+// Purpose: authoritative disconnect reason classification (unspoofable)
 //-----------------------------------------------------------------------------
-static bool ContainsNoCase(const char* const pszText, const char* const pszNeedle)
+static int ClassifyDisconnectReason(const int nUserID, const char* const pszReason)
 {
-	const size_t nNeedleLen = strlen(pszNeedle);
-	if (nNeedleLen == 0)
-		return true;
-
-	for (const char* p = pszText; *p; ++p)
-	{
-		if (_strnicmp(p, pszNeedle, nNeedleLen) == 0)
-			return true;
-	}
-
-	return false;
-}
-
-static int ClassifyDisconnectReason(const char* const pszReason)
-{
-	if (!pszReason || !*pszReason)
-		return PLAYER_DISCONNECT_LEFT;
-
-	if (ContainsNoCase(pszReason, "crashed") || ContainsNoCase(pszReason, "DISCONNECT_CRASHED"))
+	// Only token-authenticated C2S_CRASH_NOTIFY packets produce CRASHED.
+	if (ConsumeVerifiedCrashUserID(nUserID))
 		return PLAYER_DISCONNECT_CRASHED;
 
-	if (ContainsNoCase(pszReason, "DISCONNECT_TIMEDOUT") || ContainsNoCase(pszReason, "timed out"))
+	// Admin kicks and client-sent net_disconnect messages can never claim timeout.
+	if (!s_bInAdminKick && !s_bInClientNetDisconnect && pszReason && strcmp(pszReason, "#DISCONNECT_TIMEDOUT") == 0)
 		return PLAYER_DISCONNECT_TIMEDOUT;
 
 	return PLAYER_DISCONNECT_LEFT;
@@ -698,15 +868,35 @@ static void CrashNotify_RegisterServerFunctions(CSquirrelVM* const s)
 		"int", "int userid", ".i", 2);
 }
 
+static bool NetChan_IsTimedOut(INetChannel* const pChannel)
+{
+	if (!pChannel)
+		return false;
+	void** const pVtable = *reinterpret_cast<void***>(pChannel);
+	if (!pVtable || !pVtable[NETCHAN_IS_TIMED_OUT_SLOT])
+		return false;
+	using IsTimedOutFn = bool(__fastcall*)(INetChannel*);
+	return reinterpret_cast<IsTimedOutFn>(pVtable[NETCHAN_IS_TIMED_OUT_SLOT])(pChannel);
+}
+
 } // namespace
 
 //-----------------------------------------------------------------------------
 // Public interface
 //-----------------------------------------------------------------------------
+CCrashNotifyAdminKickScope::CCrashNotifyAdminKickScope()
+	: m_bPrev(s_bInAdminKick)
+{
+	s_bInAdminKick = true;
+}
+
+CCrashNotifyAdminKickScope::~CCrashNotifyAdminKickScope()
+{
+	s_bInAdminKick = m_bPrev;
+}
+
 void CrashNotify_OnFatalException(const uint32_t nExceptionCode, const uint64_t nFaultAddress)
 {
-	// A controlled Sys_ErrorV already sent its notice before the engine
-	// raised the fatal-error exception.
 	if (s_bNoticeSent.exchange(true, std::memory_order_acq_rel))
 		return;
 
@@ -726,6 +916,8 @@ void CrashNotify_OnEngineError(const char* const pszMessage, const bool bDedicat
 		return;
 	}
 
+	// Listen server or client: notify both any remote server and any remote
+	// clients connected to this process, then cleanly shut down channels.
 	CrashNotify_Signal(CRASH_FLAG_CLIENT | CRASH_FLAG_SERVER, 0, 0, 1,
 		pszMessage ? pszMessage : "Client engine error");
 
@@ -769,14 +961,18 @@ bool CrashNotify_HandleClientCommand(void* const pClient, const char* const pszC
 
 	INetChannel* const pChannel = pIClient->GetNetChannel();
 	if (nDigits == 16 && *p == '\0' && nToken != 0 && pChannel)
+	{
 		StoreClientToken(pClient, pChannel, nToken);
+		DevMsg(eDLL_T::SERVER, "CrashNotify: stored token %016llx for userid=%d remote=%s\n",
+			static_cast<unsigned long long>(nToken), pIClient->GetUserID(), pChannel->GetRemoteAddress().ToString());
+	}
 
 	return true;
 }
 
 void CrashNotify_RecordDisconnectReason(const int nUserID, const char* const pszReason)
 {
-	const int nReason = ClassifyDisconnectReason(pszReason);
+	const int nReason = ClassifyDisconnectReason(nUserID, pszReason);
 
 	std::lock_guard<std::mutex> lock(s_ReasonMutex);
 
@@ -826,10 +1022,8 @@ int CrashNotify_GetDisconnectReason(const int nUserID)
 // Hooks
 //-----------------------------------------------------------------------------
 
-// Net_GetPacket (engine.dll + 0x200920): every received datagram enters
-// through here, including server_local's engine-server interface and the
-// client's socket loop. Crash packets are consumed before the native OOB
-// handlers see them.
+// Net_GetPacket (engine.dll + 0x200920): consumes crash packets before native
+// OOB handlers see them.
 static char*(__fastcall* v_CrashNotify_NET_GetPacket)(int, void*, char);
 
 static char* __fastcall CrashNotify_NET_GetPacket_Hook(const int nSocket, void* const pBuffer, const char bEncrypted)
@@ -863,17 +1057,22 @@ static char* __fastcall CrashNotify_NET_GetPacket_Hook(const int nSocket, void* 
 DECLARE_HOOK(VCrashNotify_NET_GetPacket, "engine.dll + 0x200920 : 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 20 48 63 F1 41 0F B6 E8 48 8B",
 	&v_CrashNotify_NET_GetPacket, &CrashNotify_NET_GetPacket_Hook);
 
-// CBaseClientState::Disconnect (engine.dll + 0x5FD60): native callers
-// pass a null reason (notably the disconnect command and changelevel), and
-// CNetChan::Shutdown only sends net_disconnect when the reason is non-null.
-// Give every client-initiated disconnect a reason so the server sees it and
-// does not fall back to #DISCONNECT_TIMEDOUT.
+// CBaseClientState::Disconnect (engine.dll + 0x5FD60): native callers pass a
+// null reason (notably disconnect, quit, changelevel), so CNetChan::Shutdown
+// skipped sending net_disconnect. Provide "Disconnect by user." when null,
+// while preserving "#DISCONNECT_TIMEDOUT" if the channel already timed out.
 static char(__fastcall* v_CrashNotify_CBaseClientState_Disconnect)(CBaseClientState*, char, const char*);
 
 static char __fastcall CrashNotify_CBaseClientState_Disconnect_Hook(CBaseClientState* const pState, const char bShowMainMenu, const char* pszReason)
 {
 	if (!pszReason || !*pszReason)
-		pszReason = "Disconnect by user.";
+	{
+		CNetChan* const pChannel = pState ? pState->GetNetChannel() : nullptr;
+		if (pChannel && NetChan_IsTimedOut(pChannel))
+			pszReason = "#DISCONNECT_TIMEDOUT";
+		else
+			pszReason = "Disconnect by user.";
+	}
 
 	return v_CrashNotify_CBaseClientState_Disconnect(pState, bShowMainMenu, pszReason);
 }
@@ -881,9 +1080,60 @@ static char __fastcall CrashNotify_CBaseClientState_Disconnect_Hook(CBaseClientS
 DECLARE_HOOK(VCrashNotify_CBaseClientState__Disconnect, "engine.dll + 0x5FD60 : 48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 40 33 ED C7 81",
 	&v_CrashNotify_CBaseClientState_Disconnect, &CrashNotify_CBaseClientState_Disconnect_Hook);
 
+// CNetChan::Shutdown (engine.dll + 0x1EFBF0): native sends net_disconnect
+// once on the unreliable stream and immediately tears down the channel, so a
+// single lost UDP packet left the server waiting ~60s to time the client out.
+// Transmit 2 extra unreliable copies before native sends the 3rd.
+DECLARE_HOOK(VCrashNotify_CNetChan__Shutdown,
+	"engine.dll + 0x1EFBF0 : 44 88 44 24 18 48 89 54 24 10 48 89 4C 24 08 48 83 EC 58 48 8B 44 24 60",
+	[](auto& hook, void* pChannel, const char* pszReason, uint8_t bSendDisconnect) -> void*
+{
+	const uint8* const pNoDisc = g_ppNetNoDisconnectCvar ? *g_ppNetNoDisconnectCvar : nullptr;
+	const bool bNoDisc = pNoDisc && (*reinterpret_cast<const int*>(pNoDisc + 0x64) != 0);
+	if (pChannel && pszReason && pszReason[0] && v_NetChan_WriteMsgType && v_NetChan_WriteString && !bNoDisc)
+	{
+		uint8_t* const pBytes = static_cast<uint8_t*>(pChannel);
+		if (*reinterpret_cast<const int*>(pBytes + NETCHAN_SOCKET_OFFSET) >= 0)
+		{
+			void** const pVtable = *reinterpret_cast<void***>(pChannel);
+			if (pVtable && pVtable[NETCHAN_CLEAR_SLOT] && pVtable[NETCHAN_TRANSMIT_SLOT])
+			{
+				using ClearFn = void(__fastcall*)(void*);
+				using TransmitFn = bool(__fastcall*)(void*, bool);
+				const auto fnClear = reinterpret_cast<ClearFn>(pVtable[NETCHAN_CLEAR_SLOT]);
+				const auto fnTransmit = reinterpret_cast<TransmitFn>(pVtable[NETCHAN_TRANSMIT_SLOT]);
+				void* const pUnreliable = pBytes + NETCHAN_UNRELIABLE_STREAM_OFFSET;
+
+				for (int i = 0; i < NET_DISCONNECT_BURST_EXTRA; ++i)
+				{
+					fnClear(pChannel);
+					v_NetChan_WriteMsgType(1, pUnreliable);
+					v_NetChan_WriteString(pUnreliable, pszReason);
+					fnTransmit(pChannel, false);
+				}
+			}
+		}
+	}
+
+	return hook.Original(pChannel, pszReason, bSendDisconnect);
+});
+
+// CBaseClient::ConnectionClosing (engine.dll + 0x144A40): marks disconnects
+// initiated by a client-sent net_disconnect message so an untrusted client
+// cannot spoof "#DISCONNECT_TIMEDOUT" or "#DISCONNECT_CRASHED".
+DECLARE_HOOK(VCrashNotify_CBaseClient__ConnectionClosing,
+	"engine.dll + 0x144A40 : 48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 41 0F B6 F0 48 8B DA 48 8B",
+	[](auto& hook, void* pClient, const char* pszReason, uint8_t bSilent) -> int64
+{
+	const bool bPrev = s_bInClientNetDisconnect;
+	s_bInClientNetDisconnect = true;
+	const int64 nResult = hook.Original(pClient, pszReason, bSilent);
+	s_bInClientNetDisconnect = bPrev;
+	return nResult;
+});
+
 // CBaseClient::PerformDisconnection (engine.dll + 0x143460): records the
-// reason before the native event/cleanup runs so CodeCallback_OnClientDisconnected
-// can ask for it.
+// authoritative reason before native cleanup and clears the client's stale token.
 static __int64(__fastcall* v_CrashNotify_CBaseClient_PerformDisconnection)(void*, const char*, unsigned char);
 
 static __int64 __fastcall CrashNotify_CBaseClient_PerformDisconnection_Hook(void* const pClient, const char* const pszReason, const unsigned char nFlags)
@@ -892,6 +1142,7 @@ static __int64 __fastcall CrashNotify_CBaseClient_PerformDisconnection_Hook(void
 	{
 		const int nUserID = *reinterpret_cast<const int*>(static_cast<const uint8_t*>(pClient) + BASE_CLIENT_USERID_OFFSET);
 		CrashNotify_RecordDisconnectReason(nUserID, pszReason);
+		ClearClientToken(static_cast<uint8_t*>(pClient) + 8);
 	}
 
 	return v_CrashNotify_CBaseClient_PerformDisconnection(pClient, pszReason, nFlags);
@@ -906,4 +1157,7 @@ ON_DLL_LOAD("engine.dll", VCrashNotifyBindings, [](CModule&)
 	Host_AddFrameCallback(&CrashNotify_Frame);
 	Script_AddRegisterCallback(SQCONTEXT::SERVER, &CrashNotify_RegisterServerFunctions);
 	Module_CheckedRVA(g_EngineDll, 0x2024E0, "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 8B 0D ?? ?? ?? ??").GetPtr(v_CrashNotify_CloseAllSockets);
+	v_NetChan_WriteMsgType = g_EngineDll.Offset(0x205E00).RCast<void(*)(int, void*)>();
+	v_NetChan_WriteString = g_EngineDll.Offset(0x278CA0).RCast<void(*)(void*, const char*)>();
+	g_ppNetNoDisconnectCvar = g_EngineDll.Offset(0x2A73B20).RCast<const uint8* const*>();
 });

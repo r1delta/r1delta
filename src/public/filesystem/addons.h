@@ -81,6 +81,10 @@ bool Addons_SetEnabledByIndex(size_t nIndex, bool bEnabled);
 // Main thread only. False before the engine has loaded its search paths.
 bool Addons_Apply();
 
+// Queues a client UI, localization, playlist and HUD scheme reload after
+// runtime addon changes. No-op on dedicated servers or before engine init.
+void Addons_RequestScriptReload();
+
 // For crash reports: the enabled addon directories and mounted addon
 // archives. Never waits; false while the first index is still being built.
 bool Addons_TryGetEnabledPaths(std::vector<std::string>& vecPaths);

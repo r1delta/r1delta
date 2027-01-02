@@ -18,6 +18,7 @@
 #include "networksystem/p2p/p2p_connect.h"
 #include "security/guard.h"
 #include "tier1/strtools.h"
+#include <mutex>
 
 /*
 ============
@@ -74,7 +75,8 @@ constexpr const char* SEC_GUARD_DISCONNECT_FORMAT = "disconnect_reason_format";
 static ConVar* s_pAccountHoldFix = nullptr;
 static ConCommand* s_pAccountStatus = nullptr;
 
-// Main thread only (COM_ExplainDisconnection, SendConnectPacket, console commands).
+// Accessed from the main thread and P2P connect route setup.
+static std::mutex s_AccountHoldMutex;
 static CAccountHoldEpisode s_AccountHold;
 static char s_szLastConnectTarget[CONNECT_TARGET_SIZE] = {};
 
@@ -174,12 +176,21 @@ static void CL_RecoverFromHeldAccount(const char* const pszReason)
 	ConVar* const pPlatformUserId = g_pCVar ? g_pCVar->FindVar("platform_user_id") : nullptr;
 	const char* const pszCurrent = pPlatformUserId ? pPlatformUserId->GetString() : nullptr;
 
-	switch (s_AccountHold.OnHeldRefusal(pszCurrent, GetTickCount64()))
+	CAccountHoldEpisode::EVerdict eVerdict;
+	std::string svDerived;
+	{
+		std::lock_guard<std::mutex> lock(s_AccountHoldMutex);
+		eVerdict = s_AccountHold.OnHeldRefusal(pszCurrent, GetTickCount64());
+		if (eVerdict == CAccountHoldEpisode::EVerdict::Recover)
+			svDerived = s_AccountHold.DerivedId();
+	}
+
+	switch (eVerdict)
 	{
 	case CAccountHoldEpisode::EVerdict::Recover:
-		Msg(eDLL_T::CLIENT, "R1Delta: server still holds account \"%s\" after our connection timed out (%s); retrying as \"%s\".\n",
-			pszCurrent ? pszCurrent : "", pszReason ? pszReason : "", s_AccountHold.DerivedId().c_str());
-		pPlatformUserId->SetValue(s_AccountHold.DerivedId().c_str());
+		Msg(eDLL_T::CLIENT, "R1Delta: server still holds account \"%s\" after our previous connection dropped (%s); retrying as \"%s\".\n",
+			pszCurrent ? pszCurrent : "", pszReason ? pszReason : "", svDerived.c_str());
+		pPlatformUserId->SetValue(svDerived.c_str());
 		Cbuf_AddText(ECommandTarget_t::CBUF_FIRST_PLAYER, "retry\n");
 		break;
 
@@ -205,22 +216,55 @@ static void CL_RecoverFromHeldAccount(const char* const pszReason)
 // Purpose: called right before a connect packet is built; remembers the target
 //          and restores the original platform_user_id when an episode ends
 //-----------------------------------------------------------------------------
+void CL_AccountHold_NoteVoluntaryDisconnect()
+{
+	if (IsDedicated() || !g_pClientState)
+		return;
+
+	const int nSignonState = static_cast<int>(g_pClientState->GetSignonState());
+	std::lock_guard<std::mutex> lock(s_AccountHoldMutex);
+	if (nSignonState >= CAccountHoldEpisode::SIGNON_CONNECTED || s_AccountHold.ConnectPacketSent())
+		s_AccountHold.NoteLostConnection(GetTickCount64());
+}
+
+void CL_AccountHold_SetServerIdentity(const char* const pszServerKey)
+{
+	if (IsDedicated())
+		return;
+
+	std::lock_guard<std::mutex> lock(s_AccountHoldMutex);
+	s_AccountHold.SetServerIdentity(pszServerKey);
+}
+
 void CL_AccountHold_OnConnectPacket(const netadr_t& target)
 {
 	if (!IsDedicated())
 	{
 		target.ToString(s_szLastConnectTarget, sizeof(s_szLastConnectTarget));
 
-		if (s_AccountHold.BeginConnectAttempt(&target, GetTickCount64()))
+		bool bEpisodeEnded = false;
+		std::string svDerived;
+		std::string svOriginal;
+		{
+			std::lock_guard<std::mutex> lock(s_AccountHoldMutex);
+			bEpisodeEnded = s_AccountHold.BeginConnectAttempt(&target, GetTickCount64());
+			if (bEpisodeEnded)
+			{
+				svDerived = s_AccountHold.DerivedId();
+				svOriginal = s_AccountHold.OriginalId();
+			}
+		}
+
+		if (bEpisodeEnded)
 		{
 			ConVar* const pPlatformUserId = g_pCVar ? g_pCVar->FindVar("platform_user_id") : nullptr;
 			const char* const pszCurrent = pPlatformUserId ? pPlatformUserId->GetString() : nullptr;
 
-			if (pPlatformUserId && pszCurrent && s_AccountHold.DerivedId() == pszCurrent)
+			if (pPlatformUserId && pszCurrent && svDerived == pszCurrent)
 			{
-				pPlatformUserId->SetValue(s_AccountHold.OriginalId().c_str());
+				pPlatformUserId->SetValue(svOriginal.c_str());
 				Msg(eDLL_T::CLIENT, "R1Delta: account hold episode over, platform_user_id is back to \"%s\".\n",
-					s_AccountHold.OriginalId().c_str());
+					svOriginal.c_str());
 			}
 			else
 			{
@@ -294,13 +338,23 @@ void COM_ExplainDisconnection(bool bPrint, const char* pszFormat, ...)
 			CL_AppendUnansweredConnectDiagnostic(bPrint, nSignonState);
 
 		if (CL_ReasonIsTimeout(szReason))
+		{
+			std::lock_guard<std::mutex> lock(s_AccountHoldMutex);
 			s_AccountHold.NoteTimeout(nSignonState, GetTickCount64());
+		}
+
+		if (!COM_IsConnRejectCaller(pRetAddr) && CL_ReasonIsUserDisconnect(szReason))
+			CL_AccountHold_NoteVoluntaryDisconnect();
 
 		if (CL_ReasonIsHeldAccount(szReason))
 			CL_RecoverFromHeldAccount(szReason);
 
 		if (COM_IsConnRejectCaller(pRetAddr))
 		{
+			{
+				std::lock_guard<std::mutex> lock(s_AccountHoldMutex);
+				s_AccountHold.NoteConnectRejected();
+			}
 			bool bDownloading = false;
 			std::string svExplanation;
 
@@ -324,13 +378,28 @@ static void CL_AccountStatus_f(const CCommand& /*args*/)
 	const ConVar* const pPlatformUserId = g_pCVar ? g_pCVar->FindVar("platform_user_id") : nullptr;
 	const char* const pszCurrent = pPlatformUserId ? pPlatformUserId->GetString() : nullptr;
 
-	Msg(eDLL_T::CLIENT, "R1Delta account hold: enabled=%d hook=1 attempts=%d lastAttemptMs=%llu derived=%d platform_user_id=%s original=%s\n",
+	int nAttempts = 0;
+	uint64 nLastAttemptMs = 0;
+	bool bActive = false;
+	std::string svOriginal;
+	std::string svServerKey;
+	{
+		std::lock_guard<std::mutex> lock(s_AccountHoldMutex);
+		nAttempts = s_AccountHold.Attempts();
+		nLastAttemptMs = s_AccountHold.LastAttemptMs();
+		bActive = s_AccountHold.Active();
+		svOriginal = s_AccountHold.OriginalId();
+		svServerKey = s_AccountHold.ServerKey();
+	}
+
+	Msg(eDLL_T::CLIENT, "R1Delta account hold: enabled=%d hook=1 attempts=%d lastAttemptMs=%llu derived=%d platform_user_id=%s original=%s server=%s\n",
 		CL_AccountHold_IsEnabled() ? 1 : 0,
-		s_AccountHold.Attempts(),
-		s_AccountHold.LastAttemptMs(),
-		s_AccountHold.Active() ? 1 : 0,
+		nAttempts,
+		nLastAttemptMs,
+		bActive ? 1 : 0,
 		pszCurrent ? pszCurrent : "<null>",
-		s_AccountHold.Active() ? s_AccountHold.OriginalId().c_str() : "-");
+		bActive ? svOriginal.c_str() : "-",
+		svServerKey.empty() ? "-" : svServerKey.c_str());
 }
 
 void CL_AccountHold_Init(void)

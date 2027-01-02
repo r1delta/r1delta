@@ -55,8 +55,22 @@ void CrashNotify_OnEngineError(const char* pszMessage, bool bDedicated);
 bool CrashNotify_HandleClientCommand(void* pClient, const char* pszCommand);
 
 // Records and reads the reason a server client disconnected, keyed by userid.
-// The reason is classified from the engine's disconnect reason string.
+// Authoritative classification: only verified token crash packets yield
+// CRASHED and only server-initiated engine timeouts yield TIMEDOUT.
 void CrashNotify_RecordDisconnectReason(int nUserID, const char* pszReason);
 int CrashNotify_GetDisconnectReason(int nUserID);
+
+// RAII scope marking an admin kick (kick/kickid) on the current thread so
+// custom kick messages can never be misclassified as timeout or crash.
+class CCrashNotifyAdminKickScope
+{
+public:
+	CCrashNotifyAdminKickScope();
+	~CCrashNotifyAdminKickScope();
+	CCrashNotifyAdminKickScope(const CCrashNotifyAdminKickScope&) = delete;
+	CCrashNotifyAdminKickScope& operator=(const CCrashNotifyAdminKickScope&) = delete;
+private:
+	bool m_bPrev;
+};
 
 #endif // CRASH_NOTIFY_H

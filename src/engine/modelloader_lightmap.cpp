@@ -11,10 +11,12 @@
 #include "engine/host_transition_trace.h"
 #include "engine/zone.h"
 #include "public/filesystem.h"
+#include "materialsystem/cmaterialsystem.h"
 #include "materialsystem/shaderapidx11/gfx_textures.h"
 
 constexpr int LUMP_LIGHTMAP_DATA_REAL_TIME_LIGHTS = 0x69;
 static worldbrushdata_t** s_ppLoadWorldBrushData;
+static worldbrushdata_t** s_ppActiveWorldBrushData;
 static IFileSystem** s_ppEngineFileSystem;
 static void (*s_pMapLoadHelperConstruct)(CMapLoadHelper*, int);
 constexpr uint8 LIGHTMAP_TYPE_REAL_TIME_LIGHTS = 1;
@@ -25,6 +27,7 @@ constexpr int RTL_STOCK_MAX_BYTES_PER_TEXEL = 4;
 // Wide list data of the loaded map; replaced when the next map's lump loads
 // (the material system reads it again when it re-uploads the lightmaps).
 static std::unique_ptr<uint16[]> s_pWideData;
+static worldbrushdata_t* s_pWideOwnerBrush = nullptr;
 
 CMapLoadHelper::CMapLoadHelper(int nLump)
 {
@@ -46,6 +49,39 @@ int CMapLoadHelper::LumpSize() { return m_nLumpSize; }
 //-----------------------------------------------------------------------------
 void Mod_ReleaseR2LightmapData()
 {
+	const void* const pOld = s_pWideData.get();
+	if (pOld)
+	{
+		// Clear every worldbrushdata_t still holding the wide heap pointer
+		// BEFORE freeing s_pWideData: ShaderPacks_OnLevelShutdown() triggers
+		// ReloadMaterials() -> engine's lightmap restore (0xD27A0), which
+		// reads host_state.worldbrush->lightmapRealTimeLights (+0x160).
+		auto clearBrush = [pOld](worldbrushdata_t* pBrush)
+		{
+			if (pBrush && pBrush->lightmapRealTimeLights == pOld)
+				pBrush->lightmapRealTimeLights = nullptr;
+		};
+		clearBrush(s_pWideOwnerBrush);
+		if (s_ppLoadWorldBrushData)
+			clearBrush(*s_ppLoadWorldBrushData);
+		if (s_ppActiveWorldBrushData)
+			clearBrush(*s_ppActiveWorldBrushData);
+
+		// Flush and detach CLightmapManager (+0x438, pRtlData at +0x498) before
+		// releasing the backing buffer so no in-flight RenderThread upload
+		// (sub_1800A8330 -> CreateTexture2D) reads freed memory.
+		if (!IsDedicated() && g_pMaterialSystem)
+		{
+			uint8* const pMatsys = reinterpret_cast<uint8*>(g_pMaterialSystem);
+			if (*reinterpret_cast<const void* const*>(pMatsys + 0x498) == pOld)
+			{
+				auto** const pVtbl = *reinterpret_cast<void***>(g_pMaterialSystem);
+				auto pfnReleaseLightmaps = reinterpret_cast<void(__fastcall*)(void*)>(pVtbl[0x438 / sizeof(void*)]);
+				pfnReleaseLightmaps(g_pMaterialSystem);
+			}
+		}
+	}
+	s_pWideOwnerBrush = nullptr;
 	ShaderAPI_SetWideLightLevelData(nullptr, 0);
 	s_pWideData.reset();
 }
@@ -155,7 +191,10 @@ DECLARE_HOOK(Mod_LoadLightmapDataRealTimeLights, "engine.dll + 0xE1040 : 48 8B C
 			if (IsDedicated())
 				Msg(eDLL_T::ENGINE, "Real-time light lump 0x69: wide layout, not kept on a dedicated server\n");
 			else
+			{
 				pRtlData = RtlLump_LoadWide(pLump, nTexels);
+				s_pWideOwnerBrush = pBrush;
+			}
 		}
 		else
 		{
@@ -169,6 +208,8 @@ DECLARE_HOOK(Mod_LoadLightmapDataRealTimeLights, "engine.dll + 0xE1040 : 48 8B C
 ON_DLL_LOAD("engine.dll", ModelLightmapBindings, [](CModule& module)
 {
 	s_ppLoadWorldBrushData = module.Offset(0x22ED188).RCast<worldbrushdata_t**>();
+	s_ppActiveWorldBrushData = Module_CheckedRVA(module, 0xD27B4, "48 8B 15 45 64 60 00")
+		.ResolveRelativeAddress(3, 7).RCast<worldbrushdata_t**>();
 	s_ppEngineFileSystem = module.Offset(0x22EFB68).RCast<IFileSystem**>();
 	Module_CheckedRVA(module, 0xE0370, "40 53 57 48 83 EC 48 48 8B 05 02 5E 99 02").GetPtr(s_pMapLoadHelperConstruct);
 });

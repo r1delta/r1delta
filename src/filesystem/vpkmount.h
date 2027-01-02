@@ -39,6 +39,9 @@ void VPKMount_RemoveAllAddons();
 // Paths of the mounted addon archives, in mount order.
 void VPKMount_GetAddonPaths(std::vector<std::filesystem::path>& vecPaths);
 
+// Returns the already-mounted store for 'dirFile', or null if not mounted.
+std::shared_ptr<const CPackedStore> VPKMount_FindAddonStore(const std::filesystem::path& dirFile);
+
 std::unique_ptr<CPackedStoreFile> VPKMount_OpenAddonFile(const char* pszPath);
 std::unique_ptr<CPackedStoreFile> VPKMount_OpenBaseFile(const char* pszPath);
 

@@ -7,6 +7,8 @@
 #include "networksystem/p2p/p2p_connect.h"
 
 #include "engine/cmd.h"
+#include "engine/baseclientstate.h"
+#include "engine/common.h"
 #include "networksystem/httpclient.h"
 #include "networksystem/masterserver.h"
 #include "security/command_policy.h"
@@ -14,6 +16,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -24,6 +27,7 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
+#include <ws2tcpip.h>
 
 #include <nlohmann/json.hpp>
 
@@ -45,14 +49,26 @@ namespace
 using Clock = std::chrono::steady_clock;
 using json = nlohmann::json;
 
-constexpr auto kPingInterval = std::chrono::milliseconds(150);
-// Every route gets the same measurement window from its first probe, so a
-// transport that takes longer to bootstrap is not discarded before it answers.
-constexpr auto kCandidateWindow = std::chrono::milliseconds(750);
 constexpr auto kLoopStep = std::chrono::milliseconds(10);
-constexpr int kWantedAnswers = 3;
-constexpr double kLossPenaltyMs = 25.0; // score penalty per missing sample
+constexpr int kMaxProbeSamples = 32;
+// 26-byte Ping header+payload + 1074 zero padding = 1100 bytes (< 1170 EOS max, < 1472 UDP MTU).
+constexpr size_t kPaddedPingBytes = 1074;
+constexpr double kLossScoreWeightMs = 800.0;
+constexpr int kMinHealthyAnswers = 5;
+constexpr int kMinLateHealthyAnswers = 3;
 constexpr size_t kMaxCandidates = 64; // probe ids carry the index in 8 bits
+
+// Post-connect active P2P route keepalive monitor constants.
+constexpr uint64 kMonitorProbeFlag = 1ULL << 63;
+constexpr auto kMonitorPingInterval = std::chrono::milliseconds(500);     // 2 Hz keepalive pings
+constexpr auto kMonitorPingMaturity = std::chrono::milliseconds(500);     // in-flight grace before counting lost
+constexpr auto kMonitorWindow = std::chrono::milliseconds(3500);          // 3.0s matured rolling window (6 pings)
+constexpr auto kMonitorSustainedLossDuration = std::chrono::seconds(4);
+constexpr auto kMonitorNoPongDuration = std::chrono::seconds(3);
+constexpr double kMonitorFailoverCooldownSec = 20.0;
+constexpr double kMonitorFrameStepSec = 0.05;
+constexpr int kMonitorMinPingsForLoss = 6;
+constexpr int kMonitorMinPingsForNoPong = 4;
 
 enum class Kind
 {
@@ -120,8 +136,12 @@ struct Candidate
 
 	CandState state = CandState::Preparing;
 	bool relay = false;
-	double samples[kWantedAnswers] = {};
+	uint64 sentStamps[kMaxProbeSamples] = {};
+	bool answered[kMaxProbeSamples] = {};
+	double samples[kMaxProbeSamples] = {};
+	int sent = 0;
 	int answers = 0;
+	bool windowClosed = false;
 	Clock::time_point firstPing{};
 	Clock::time_point lastPing{};
 	uint64 muxId = 0;
@@ -129,7 +149,6 @@ struct Candidate
 	Ipv6Bytes eosAddress{};
 	uint16 eosPort = 0;
 	std::string note;
-
 	std::string ConnectAddress(uint16 serverPort) const
 	{
 		switch (kind)
@@ -144,19 +163,53 @@ struct Candidate
 	}
 };
 
-// Median RTT over the collected samples; for two samples the higher one wins
-// so a single lucky low ping cannot hide a jittery route.
-double MedianRtt(const Candidate& c)
+struct RttStats
 {
+	double p50 = -1.0;
+	double p90 = -1.0;
+	double effRtt = -1.0;
+};
+
+double CandidateLoss(const Candidate& c)
+{
+	return c.sent > 0 ? static_cast<double>(c.sent - c.answers) / static_cast<double>(c.sent) : 1.0;
+}
+
+double Percentile(const double* sorted, int n, double q)
+{
+	if (n <= 0)
+		return -1.0;
+	if (n == 1)
+		return sorted[0];
+	const double pos = q * static_cast<double>(n - 1);
+	const int lo = static_cast<int>(pos);
+	const int hi = std::min(lo + 1, n - 1);
+	const double frac = pos - static_cast<double>(lo);
+	return sorted[lo] + frac * (sorted[hi] - sorted[lo]);
+}
+
+RttStats ComputeRttStats(const Candidate& c)
+{
+	RttStats st;
 	if (c.answers <= 0)
-		return -1;
-	double a = c.samples[0];
-	double b = c.answers > 1 ? c.samples[1] : a;
-	double d = c.answers > 2 ? c.samples[2] : b;
-	if (a > b) std::swap(a, b);
-	if (b > d) std::swap(b, d);
-	if (a > b) std::swap(a, b);
-	return b;
+		return st;
+	double sorted[kMaxProbeSamples];
+	std::copy_n(c.samples, c.answers, sorted);
+	std::sort(sorted, sorted + c.answers);
+	st.p50 = Percentile(sorted, c.answers, 0.50);
+	st.p90 = Percentile(sorted, c.answers, 0.90);
+	st.effRtt = st.p50 + 0.5 * (st.p90 - st.p50);
+	return st;
+}
+
+bool IsCandidateHealthy(const Candidate& c, const Settings& settings)
+{
+	if (c.state != CandState::Answered || c.sent <= 0)
+		return false;
+	if (CandidateLoss(c) > static_cast<double>(settings.maxLoss))
+		return false;
+	const int minAnswers = c.sent < kMinHealthyAnswers ? kMinLateHealthyAnswers : kMinHealthyAnswers;
+	return c.answers >= minAnswers;
 }
 
 struct Session
@@ -168,6 +221,7 @@ struct Session
 	Id16 ticket{};
 	bool haveTicket = false;
 	Ipv4Endpoint rendezvous;
+	Ipv4Endpoint directServer;
 	std::vector<Candidate> candidates;
 	SOCKET socket = INVALID_SOCKET;
 	bool ownsSocket = false;
@@ -179,6 +233,57 @@ struct Session
 	Ipv6Bytes inviteAddress{};
 	uint16 invitePort = 0;
 	std::string inviteTarget;
+	std::string joinCommand;
+	std::string resolvedAddress;
+	bool p2pRoute = false;
+};
+
+enum class PendingConnectKind
+{
+	None,
+	P2pRoute,
+	PlainFallback,
+};
+
+struct MonitorPing
+{
+	uint64 timestampUs = 0;
+	Clock::time_point sentAt{};
+	double rttMs = -1.0;
+	bool answered = false;
+};
+
+struct ActiveRoute
+{
+	static constexpr size_t kRingSize = 16;
+
+	bool active = false;
+	uint64 generation = 0;
+	std::string target;
+	std::string joinCommand;
+	Kind kind = Kind::Direct;
+	std::string label;
+	Ipv4Endpoint udp;
+	uint64 muxId = 0;
+	Ipv6Bytes eosAddress{};
+	uint64 expectedTag = 0;
+	bool relay = false;
+
+	bool monitoring = false;
+	Clock::time_point lastPing{};
+	Clock::time_point lastPong{};
+	Clock::time_point highLossSince{};
+	uint64 lastSentStamp = 0;
+	int pingsSentSinceStart = 0;
+
+	MonitorPing ring[kRingSize] = {};
+	size_t ringHead = 0;
+	size_t ringCount = 0;
+
+	double lastLoss = 0.0;
+	double lastRttP50 = -1.0;
+	int lastWindowAnswered = 0;
+	int lastWindowTotal = 0;
 };
 
 std::mutex g_mutex;
@@ -188,6 +293,71 @@ std::string g_lastSummary;
 uint64 g_activeOverlayPeer = 0; // overlay route of the current/last connection
 std::map<Id16, uint8> g_identityAcks; // token nonce -> IdentityVerdict
 std::set<Ipv6Bytes> g_eosIdentityStarted;
+PendingConnectKind g_pendingConnectKind = PendingConnectKind::None;
+std::string g_pendingConnectAddress;
+ActiveRoute g_activeRoute;
+std::atomic<bool> g_hasActiveRoute{ false };
+double g_lastFailoverRealTime = -1000.0;
+double g_lastMonitorFrameTime = -1000.0;
+
+void ClearActiveRouteLocked()
+{
+	g_activeRoute = ActiveRoute{};
+	g_hasActiveRoute.store(false, std::memory_order_release);
+}
+
+std::string NormalizeConnectAddress(const char* pszText)
+{
+	if (!pszText)
+		return {};
+	std::string s(pszText);
+	while (!s.empty() && (std::isspace(static_cast<unsigned char>(s.front())) || s.front() == '"'))
+		s.erase(s.begin());
+	while (!s.empty() && (std::isspace(static_cast<unsigned char>(s.back())) || s.back() == '"'))
+		s.pop_back();
+	for (char& c : s)
+		c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+	return s;
+}
+
+bool SameConnectAddress(const char* pszA, const std::string& svB)
+{
+	const std::string a = NormalizeConnectAddress(pszA);
+	const std::string b = NormalizeConnectAddress(svB.c_str());
+	if (a.empty() || b.empty())
+		return false;
+	if (a == b)
+		return true;
+	const std::string defaultSuffix = ":" + std::to_string(kDefaultServerPort);
+	if (a.find(':') == std::string::npos && a + defaultSuffix == b)
+		return true;
+	if (b.find(':') == std::string::npos && b + defaultSuffix == a)
+		return true;
+	return false;
+}
+
+bool ParseIpv6ConnectAddress(const char* pszText, Ipv6Bytes& outAddr)
+{
+	const std::string s = NormalizeConnectAddress(pszText);
+	if (s.empty())
+		return false;
+	std::string literal;
+	if (s.front() == '[')
+	{
+		const size_t close = s.find(']');
+		if (close == std::string::npos || close <= 1)
+			return false;
+		literal = s.substr(1, close - 1);
+	}
+	else
+	{
+		const size_t firstColon = s.find(':');
+		if (firstColon == std::string::npos || s.find(':', firstColon + 1) == std::string::npos)
+			return false;
+		literal = s;
+	}
+	return inet_pton(AF_INET6, literal.c_str(), outAddr.data()) == 1;
+}
 
 std::shared_ptr<Session> CurrentSession()
 {
@@ -351,20 +521,19 @@ void AddCandidate(Session& s, Kind kind, const std::string& label)
 void BuildCandidates(Session& s, const Ipv4Endpoint& server, const MasterInfo& info, const json& transports,
 					 const Settings& settings)
 {
+	s.directServer = server;
 	AddCandidate(s, Kind::Direct, server.ToString());
 	s.candidates.back().udp = server;
 	s.candidates.back().state = CandState::Probing;
 
 	// A punched hole only exists for the socket that registered it; when we
 	// probe from a private socket it would not carry the engine's traffic.
-	// Even when the mapping equals the listed address the post-register path
-	// is punched reachability rather than direct, so it is probed as its own
-	// candidate after the direct window.
-	if (!s.ownsSocket)
+	// Dedupe Direct/Punch when serverMapped == server (if Direct fails on a
+	// port-preserving NAT, RunSession adds Punch once Direct's window closes).
+	if (!s.ownsSocket && info.serverMapped.Valid() && info.serverMapped != server)
 	{
-		const Ipv4Endpoint target = info.serverMapped.Valid() ? info.serverMapped : server;
-		AddCandidate(s, Kind::Punch, target.ToString());
-		s.candidates.back().udp = target;
+		AddCandidate(s, Kind::Punch, info.serverMapped.ToString());
+		s.candidates.back().udp = info.serverMapped;
 		s.candidates.back().state = CandState::Probing;
 	}
 	for (const auto& lan : info.lan)
@@ -527,11 +696,35 @@ void SendControl(Session& s, const Candidate& c, const std::vector<uint8>& pkt)
 	}
 }
 
-void SendPing(Session& s, const Candidate& c)
+struct PendingPing
 {
-	if (c.kind == Kind::Punch && s.haveTicket)
-		RealSendTo(s.socket, BuildPunch(s.ticket, 0), c.udp);
-	SendControl(s, c, BuildPing(c.probeId, NowMicros()));
+	Kind kind = Kind::Direct;
+	Ipv4Endpoint udp;
+	uint64 probeId = 0;
+	uint64 muxId = 0;
+	Ipv6Bytes eosAddress{};
+	uint64 timestampUs = 0;
+	size_t padBytes = 0;
+};
+
+void SendPendingPing(Session& s, const PendingPing& p)
+{
+	if (p.kind == Kind::Punch && s.haveTicket)
+		RealSendTo(s.socket, BuildPunch(s.ticket, 0), p.udp);
+	const auto pkt = BuildPing(p.probeId, p.timestampUs, p.padBytes);
+	switch (p.kind)
+	{
+	case Kind::Eos:
+		eos_bridge::SendTo(p.eosAddress, pkt.data(), pkt.size(), Route::Client);
+		break;
+	case Kind::Iroh:
+	case Kind::Tailcat:
+		SendToPeer(p.muxId, pkt.data(), pkt.size());
+		break;
+	default:
+		RealSendTo(s.socket, pkt, p.udp);
+		break;
+	}
 }
 
 void PollOwnSocket(Session& s)
@@ -560,7 +753,7 @@ void PollOwnSocket(Session& s)
 	}
 }
 
-std::string FormatSummary(const Session& s, const Candidate* chosen, double elapsedMs)
+std::string FormatSummary(const Session& s, const Candidate* chosen, double elapsedMs, const Settings& settings)
 {
 	std::string out;
 	char line[256];
@@ -571,10 +764,14 @@ std::string FormatSummary(const Session& s, const Candidate* chosen, double elap
 		std::string result;
 		if (c.state == CandState::Answered)
 		{
-			char rtt[96];
-			std::snprintf(rtt, sizeof(rtt), "%.1f ms median, %d/%d samples%s", MedianRtt(c), c.answers,
-						  kWantedAnswers, c.relay ? " (relayed)" : "");
-			result = rtt;
+			const RttStats rtt = ComputeRttStats(c);
+			const double lossPct = CandidateLoss(c) * 100.0;
+			char rttBuf[128];
+			std::snprintf(rttBuf, sizeof(rttBuf), "p50 %.1f / p90 %.1f ms, %d/%d (%.0f%% loss)%s%s",
+						  rtt.p50, rtt.p90, c.answers, c.sent, lossPct,
+						  c.relay ? " (relayed)" : "",
+						  IsCandidateHealthy(c, settings) ? "" : " [lossy]");
+			result = rttBuf;
 		}
 		else if (c.state == CandState::Failed)
 			result = "failed" + (c.note.empty() ? std::string() : ": " + c.note);
@@ -586,7 +783,6 @@ std::string FormatSummary(const Session& s, const Candidate* chosen, double elap
 	}
 	return out;
 }
-
 void RunSession(std::shared_ptr<Session> s, Settings settings, std::string fallbackTarget)
 {
 	bool plainFallback = false;
@@ -645,26 +841,16 @@ void RunSession(std::shared_ptr<Session> s, Settings settings, std::string fallb
 			statuses.emplace_back(index, (kind == Kind::Iroh ? IrohPlugin() : TailcatPlugin()).PeerStatus(handle));
 		}
 
-		std::vector<Candidate> toPing;
+		const auto probeWindow = std::chrono::milliseconds(settings.probeMs);
+		const auto pingInterval = std::chrono::milliseconds(settings.probeIntervalMs);
+		const auto drainWindow = std::chrono::milliseconds(std::min(200, settings.probeMs / 4));
+		const auto sendWindow = probeWindow - drainWindow;
+
+		std::vector<PendingPing> toPing;
 		bool sendRegister = false;
 		bool finished = false;
 		{
 			std::lock_guard lock(s->mutex);
-
-			// Register our client-socket mapping with the rendezvous so the
-			// master can tell the server where to punch. Punching is
-			// assistance: it opens the server's NAT toward us and would make
-			// "direct" probes pass on a path we created. Let the direct family
-			// have its measurement window first, and never ask the server to
-			// punch toward a throwaway probe socket that dies at hand-off.
-			const bool assistanceReady = !s->ownsSocket && now - s->started >= kCandidateWindow;
-			if (assistanceReady && s->haveTicket && s->rendezvous.Valid() && registerSends < 4 &&
-				now - lastRegister > std::chrono::milliseconds(200))
-			{
-				sendRegister = true;
-				lastRegister = now;
-				++registerSends;
-			}
 
 			for (const auto& [index, st] : statuses)
 			{
@@ -679,48 +865,104 @@ void RunSession(std::shared_ptr<Session> s, Settings settings, std::string fallb
 				c.relay = st.path == "relay";
 			}
 
+			// Close expired windows first so Direct's final state is known before
+			// deciding whether port-preserving NAT punch assistance is needed.
+			bool directFailed = false;
+			bool hasPunchCandidate = false;
+			bool hasPunchForDirect = false;
+			for (auto& c : s->candidates)
+			{
+				const bool windowOver =
+					c.firstPing.time_since_epoch().count() != 0 && now - c.firstPing >= probeWindow;
+				if (windowOver)
+				{
+					c.windowClosed = true;
+					if (c.state == CandState::Probing)
+					{
+						c.state = CandState::Failed;
+						c.note = "no answer";
+					}
+				}
+				if (c.kind == Kind::Direct && c.state == CandState::Failed)
+					directFailed = true;
+				if (c.kind == Kind::Punch)
+				{
+					if (c.state != CandState::Failed)
+						hasPunchCandidate = true;
+					if (c.udp == s->directServer)
+						hasPunchForDirect = true;
+				}
+			}
+
+			// Register our client-socket mapping with the rendezvous so the
+			// master can tell the server where to punch. Let Direct finish its
+			// window first; if Direct failed on a port-preserving NAT where
+			// serverMapped == server, add the Punch candidate now.
+			const bool assistanceReady = !s->ownsSocket && now - s->started >= probeWindow;
+			if (assistanceReady && directFailed && !hasPunchForDirect && s->haveTicket && s->rendezvous.Valid() &&
+				s->directServer.Valid() && s->candidates.size() < kMaxCandidates)
+			{
+				AddCandidate(*s, Kind::Punch, s->directServer.ToString());
+				s->candidates.back().udp = s->directServer;
+				s->candidates.back().state = CandState::Probing;
+				hasPunchCandidate = true;
+			}
+			if (assistanceReady && hasPunchCandidate && s->haveTicket && s->rendezvous.Valid() && registerSends < 4 &&
+				now - lastRegister > std::chrono::milliseconds(200))
+			{
+				sendRegister = true;
+				lastRegister = now;
+				++registerSends;
+			}
+
 			bool allDone = true;
 			for (auto& c : s->candidates)
 			{
 				if (c.kind == Kind::Eos)
 					eosCandidate = true;
-				const bool windowOver =
-					c.firstPing.time_since_epoch().count() != 0 && now - c.firstPing >= kCandidateWindow;
-				if (windowOver && c.state == CandState::Probing)
+				if ((c.state == CandState::Probing || c.state == CandState::Answered) && !c.windowClosed &&
+					c.sent < kMaxProbeSamples)
 				{
-					c.state = CandState::Failed;
-					c.note = "no answer";
-				}
-				if (c.state == CandState::Probing || (c.state == CandState::Answered && c.answers < kWantedAnswers))
-				{
-					// The punched path only opens after the register goes out;
-					// start the punch window there instead of failing it early.
 					const bool punchWaiting = c.kind == Kind::Punch && s->haveTicket && s->rendezvous.Valid() &&
-											 registerSends == 0;
-					if (!punchWaiting && !windowOver && now - c.lastPing >= kPingInterval)
+											  registerSends == 0;
+					const bool inSendWindow =
+						c.firstPing.time_since_epoch().count() == 0 || now - c.firstPing < sendWindow;
+					if (!punchWaiting && inSendWindow && (c.sent == 0 || now - c.lastPing >= pingInterval))
 					{
 						if (c.firstPing.time_since_epoch().count() == 0)
 							c.firstPing = now;
 						c.lastPing = now;
-						toPing.push_back(c);
+						const int pingIndex = c.sent++;
+						uint64 ts = NowMicros();
+						if (pingIndex > 0 && ts <= c.sentStamps[pingIndex - 1])
+							ts = c.sentStamps[pingIndex - 1] + 1;
+						c.sentStamps[pingIndex] = ts;
+						c.answered[pingIndex] = false;
+
+						PendingPing p;
+						p.kind = c.kind;
+						p.udp = c.udp;
+						p.probeId = c.probeId;
+						p.muxId = c.muxId;
+						p.eosAddress = c.eosAddress;
+						p.timestampUs = ts;
+						p.padBytes = (pingIndex % 3 == 2) ? kPaddedPingBytes : 0;
+						toPing.push_back(p);
 					}
 				}
-				const bool done = c.state == CandState::Failed ||
-								  (c.state == CandState::Answered && (c.answers >= kWantedAnswers || windowOver));
+				const bool done = c.state == CandState::Failed || c.windowClosed;
 				allDone &= done;
 			}
 
-			// Every route gets kCandidateWindow to produce samples; the probe
-			// ends once all had their window or the overall deadline expires.
-			// Overlay routes that are still bootstrapping keep the session
-			// open instead of losing to whoever answered first.
+			// Every route gets the full probe window so packet loss is measured
+			// rather than stopping after a few lucky answers.
 			finished = allDone || now >= deadline;
 		}
 
 		if (sendRegister)
 			RealSendTo(s->socket, BuildCliRegister(s->ticket), s->rendezvous);
-		for (const auto& c : toPing)
-			SendPing(*s, c);
+		for (const auto& p : toPing)
+			SendPendingPing(*s, p);
 		if (finished)
 			break;
 	}
@@ -743,6 +985,7 @@ void RunSession(std::shared_ptr<Session> s, Settings settings, std::string fallb
 
 	// Pick the winner.
 	std::string command;
+	std::string resolvedAddr;
 	std::string summary;
 	size_t bestIndex = SIZE_MAX;
 	std::vector<uint64> losers;
@@ -750,30 +993,57 @@ void RunSession(std::shared_ptr<Session> s, Settings settings, std::string fallb
 	uint16 invitePort = 0;
 	std::string inviteTarget;
 	uint64 invitePeer = 0;
+	ActiveRoute nextActiveRoute;
 	{
 		std::lock_guard lock(s->mutex);
-		const Candidate* best = nullptr;
-		double bestScore = 1e18;
+		for (auto& c : s->candidates)
+			c.windowClosed = true;
+
+		const Candidate* bestHealthy = nullptr;
+		double bestHealthyScore = 1e18;
+		const Candidate* bestFallback = nullptr;
+		double bestFallbackScore = 1e18;
+		const Candidate* preferred = nullptr;
+		double preferredScore = 1e18;
+
 		for (const auto& c : s->candidates)
 		{
 			if (c.state != CandState::Answered)
 				continue;
-			double score = MedianRtt(c) + KindBiasMs(c.kind) + (c.relay ? settings.relayPenaltyMs : 0) +
-						   (kWantedAnswers - c.answers) * kLossPenaltyMs;
+			const double loss = CandidateLoss(c);
+			const RttStats rtt = ComputeRttStats(c);
+			const double score = rtt.effRtt + loss * kLossScoreWeightMs + KindBiasMs(c.kind) +
+								 (c.relay ? settings.relayPenaltyMs : 0);
 			if (!settings.prefer.empty() && settings.prefer == KindName(c.kind))
-				score = -1; // forced by delta_p2p_prefer
-			if (score < bestScore)
 			{
-				bestScore = score;
-				best = &c;
+				if (score < preferredScore)
+				{
+					preferredScore = score;
+					preferred = &c;
+				}
+			}
+			if (IsCandidateHealthy(c, settings))
+			{
+				if (score < bestHealthyScore)
+				{
+					bestHealthyScore = score;
+					bestHealthy = &c;
+				}
+			}
+			if (score < bestFallbackScore)
+			{
+				bestFallbackScore = score;
+				bestFallback = &c;
 			}
 		}
+		const Candidate* best = preferred ? preferred : (bestHealthy ? bestHealthy : bestFallback);
 		const double elapsed = std::chrono::duration<double, std::milli>(Clock::now() - s->started).count();
-		summary = FormatSummary(*s, best, elapsed);
+		summary = FormatSummary(*s, best, elapsed, settings);
 		if (best)
 		{
-			command = "connect \"" + best->ConnectAddress(s->serverPort) + "\"";
-			summary += std::string("  -> connecting via ") + KindName(best->kind) + " (" + best->ConnectAddress(s->serverPort) + ")\n";
+			resolvedAddr = best->ConnectAddress(s->serverPort);
+			command = "connect \"" + resolvedAddr + "\"";
+			summary += std::string("  -> connecting via ") + KindName(best->kind) + " (" + resolvedAddr + ")\n";
 			inviteAddress = IsUdpKind(best->kind) ? MappedIpv4(best->udp.ip)
 				: best->kind == Kind::Eos ? best->eosAddress
 				: EncodeOverlayAddress(best->kind == Kind::Iroh ? Backend::Iroh : Backend::Tailcat, best->muxId);
@@ -783,19 +1053,39 @@ void RunSession(std::shared_ptr<Session> s, Settings settings, std::string fallb
 				? EncodeOverlayInvite(best->kind == Kind::Iroh ? Backend::Iroh : Backend::Tailcat, best->remote, s->serverPort)
 				: s->target;
 			invitePeer = best->muxId;
+
+			s->resolvedAddress = resolvedAddr;
+			s->p2pRoute = true;
+
+			nextActiveRoute.active = true;
+			nextActiveRoute.generation = s->generation;
+			nextActiveRoute.target = s->target;
+			nextActiveRoute.joinCommand = s->joinCommand;
+			nextActiveRoute.kind = best->kind;
+			nextActiveRoute.label = best->label;
+			nextActiveRoute.udp = best->udp;
+			nextActiveRoute.muxId = best->muxId;
+			nextActiveRoute.eosAddress = best->eosAddress;
+			nextActiveRoute.expectedTag = s->expectedTag;
+			nextActiveRoute.relay = best->relay;
 		}
 		else if (!fallbackTarget.empty())
 		{
+			resolvedAddr = fallbackTarget;
 			command = "connect \"" + fallbackTarget + "\"";
 			plainFallback = true;
 			summary += "  -> no path answered, falling back to a plain connect\n";
 			inviteAddress = MappedIpv4(s->candidates.front().udp.ip);
 			invitePort = s->serverPort;
 			inviteTarget = s->target;
+			s->resolvedAddress = fallbackTarget;
+			s->p2pRoute = false;
 		}
 		else
 		{
 			summary += "  -> no path answered\n";
+			s->resolvedAddress.clear();
+			s->p2pRoute = false;
 		}
 		for (const auto& c : s->candidates)
 			if (c.muxId && &c != best)
@@ -877,9 +1167,22 @@ void RunSession(std::shared_ptr<Session> s, Settings settings, std::string fallb
 			s->inviteAddress = inviteAddress;
 			s->invitePort = invitePort;
 			if (invitePeer)
-				SetPeerInviteTarget(invitePeer, std::move(inviteTarget));
+				SetPeerInviteTarget(invitePeer, inviteTarget);
+			s->inviteTarget = std::move(inviteTarget);
+		}
+		{
+			std::lock_guard lock(g_mutex);
+			g_pendingConnectKind = nextActiveRoute.active ? PendingConnectKind::P2pRoute : PendingConnectKind::PlainFallback;
+			g_pendingConnectAddress = resolvedAddr;
+			if (nextActiveRoute.active)
+			{
+				g_activeRoute = std::move(nextActiveRoute);
+				g_hasActiveRoute.store(true, std::memory_order_release);
+			}
 			else
-				s->inviteTarget = std::move(inviteTarget);
+			{
+				ClearActiveRouteLocked();
+			}
 		}
 		command += "\n";
 		Cbuf_AddText(ECommandTarget_t::CBUF_FIRST_PLAYER, command.c_str());
@@ -920,6 +1223,9 @@ std::shared_ptr<Session> NewSession(const std::string& target, uint16 port)
 		s->ownsSocket = s->socket != INVALID_SOCKET;
 	}
 	std::lock_guard lock(g_mutex);
+	ClearActiveRouteLocked();
+	g_pendingConnectKind = PendingConnectKind::None;
+	g_pendingConnectAddress.clear();
 	g_session = s;
 	return s;
 }
@@ -947,6 +1253,13 @@ void ConnectBest(const std::string& targetIn)
 	{
 		++g_generation;
 		ReleaseActiveOverlay();
+		{
+			std::lock_guard lock(g_mutex);
+			ClearActiveRouteLocked();
+			g_pendingConnectKind = PendingConnectKind::None;
+			g_pendingConnectAddress.clear();
+		}
+		CL_AccountHold_SetServerIdentity(nullptr);
 		// Hostnames, IPv6 literals and fake addresses go straight to the engine.
 		Cbuf_AddText(ECommandTarget_t::CBUF_FIRST_PLAYER, ("connect \"" + target + "\"\n").c_str());
 		return;
@@ -966,6 +1279,11 @@ void ConnectBest(const std::string& targetIn)
 
 	Log("Finding the best route to %s...\n", target.c_str());
 	auto s = NewSession(target, server->port);
+	{
+		std::lock_guard lock(s->mutex);
+		s->joinCommand = "delta_connect \"" + target + "\"";
+	}
+	CL_AccountHold_SetServerIdentity(target.c_str());
 	std::thread([s, target, server = *server, cached, settings] {
 		const MasterInfo info = QueryMaster(settings.masterServerUrl, target);
 		if (!StillCurrent(s))
@@ -987,6 +1305,14 @@ void ConnectBest(const std::string& targetIn)
 				s->inviteAddress = MappedIpv4(server.ip);
 				s->invitePort = server.port;
 				s->inviteTarget = target;
+				s->resolvedAddress = target;
+				s->p2pRoute = false;
+			}
+			{
+				std::lock_guard lock(g_mutex);
+				g_pendingConnectKind = PendingConnectKind::PlainFallback;
+				g_pendingConnectAddress = target;
+				ClearActiveRouteLocked();
 			}
 			Log("%s does not advertise p2p routes; connecting directly\n", target.c_str());
 			Cbuf_AddText(ECommandTarget_t::CBUF_FIRST_PLAYER, ("connect \"" + target + "\"\n").c_str());
@@ -1023,6 +1349,13 @@ void ConnectOverlay(Backend backend, const std::string& address, uint16 port)
 	}
 	settings.connectTimeoutMs = 20000; // overlay bootstrap can take a while
 	auto s = NewSession(std::string(BackendName(backend)) + " " + address.substr(0, 16) + "...", port);
+	const std::string joinCommand = std::string("delta_connect_") + (backend == Backend::Iroh ? "iroh" : "tailcat") +
+									" \"" + address + "\" " + std::to_string(port);
+	{
+		std::lock_guard lock(s->mutex);
+		s->joinCommand = joinCommand;
+	}
+	CL_AccountHold_SetServerIdentity(joinCommand.c_str());
 	std::thread([s, backend, address, port, settings] {
 		// Same names the server registers as identity targets.
 		const std::string target = backend == Backend::Iroh ? "iroh:" + address.substr(0, address.find('|'))
@@ -1062,6 +1395,39 @@ std::string ClientInviteTarget(const Ipv6Bytes& address, uint16 port)
 void ClientOnPong(uint64 probeId, uint64 timestampUs, const char* via, uint64 serverTag,
 				  bool viaEngineUdp, const Ipv4Endpoint& udpFrom)
 {
+	const uint64 nowUs = NowMicros();
+	if (timestampUs > nowUs)
+		return;
+	const double rtt = static_cast<double>(nowUs - timestampUs) / 1000.0;
+
+	if (probeId & kMonitorProbeFlag)
+	{
+		const uint64 gen = probeId & ~kMonitorProbeFlag;
+		std::lock_guard lock(g_mutex);
+		if (!g_activeRoute.active || !g_activeRoute.monitoring || g_activeRoute.generation != gen)
+			return;
+		if (g_activeRoute.expectedTag != 0 && serverTag != 0 && serverTag != g_activeRoute.expectedTag)
+			return;
+		const bool udpKind = IsUdpKind(g_activeRoute.kind);
+		if (udpKind != viaEngineUdp)
+			return;
+		if (udpKind ? !(udpFrom == g_activeRoute.udp) : (!via || std::strcmp(via, KindName(g_activeRoute.kind)) != 0))
+			return;
+		for (size_t i = 0; i < g_activeRoute.ringCount; ++i)
+		{
+			auto& slot = g_activeRoute.ring[i];
+			if (slot.timestampUs != timestampUs)
+				continue;
+			if (slot.answered)
+				return; // duplicate PONG
+			slot.answered = true;
+			slot.rttMs = rtt;
+			g_activeRoute.lastPong = Clock::now();
+			return;
+		}
+		return;
+	}
+
 	auto s = CurrentSession();
 	if (!s || (probeId >> 8) != s->generation)
 		return;
@@ -1073,15 +1439,11 @@ void ClientOnPong(uint64 probeId, uint64 timestampUs, const char* via, uint64 se
 		return;
 	}
 	const size_t index = static_cast<size_t>(probeId & 0xFF);
-	const uint64 now = NowMicros();
-	if (timestampUs > now)
-		return;
-	const double rtt = static_cast<double>(now - timestampUs) / 1000.0;
 	std::lock_guard lock(s->mutex);
 	if (index >= s->candidates.size())
 		return;
 	auto& c = s->candidates[index];
-	if (c.state == CandState::Failed)
+	if (c.state == CandState::Failed || c.windowClosed)
 		return;
 	// Only credit a PONG that arrived over its candidate's own transport: the
 	// same probe id could otherwise be satisfied by a packet that rode in on a
@@ -1091,10 +1453,20 @@ void ClientOnPong(uint64 probeId, uint64 timestampUs, const char* via, uint64 se
 		return;
 	if (udpKind ? !(udpFrom == c.udp) : (!via || std::strcmp(via, KindName(c.kind)) != 0))
 		return;
-	// Pings still in flight when the third answer lands would otherwise push
-	// answers past kWantedAnswers and turn the loss penalty into a bonus.
-	if (c.answers >= kWantedAnswers)
+	// Match against recorded probe timestamps so duplicate, forged, or
+	// unsolicited PONGs cannot inflate answers.
+	int slotIndex = -1;
+	for (int i = 0; i < c.sent; ++i)
+	{
+		if (c.sentStamps[i] == timestampUs)
+		{
+			slotIndex = i;
+			break;
+		}
+	}
+	if (slotIndex < 0 || c.answered[slotIndex] || c.answers >= kMaxProbeSamples)
 		return;
+	c.answered[slotIndex] = true;
 	c.state = CandState::Answered;
 	c.samples[c.answers++] = rtt;
 	Debug("pong from %s via %s: %.1f ms\n", KindName(c.kind), via, rtt);
@@ -1183,10 +1555,308 @@ void EnsureEosIdentity(const Ipv6Bytes& address)
 	}).detach();
 }
 
+bool ClientRetryCommand(const char* pszRetryAddress, std::string& outCommand)
+{
+	if (!pszRetryAddress || !*pszRetryAddress)
+		return false;
+	auto s = CurrentSession();
+	if (!s)
+		return false;
+	std::lock_guard lock(s->mutex);
+	if (!s->p2pRoute || s->joinCommand.empty() || s->resolvedAddress.empty())
+		return false;
+	if (!SameConnectAddress(pszRetryAddress, s->resolvedAddress))
+		return false;
+	outCommand = s->joinCommand;
+	return true;
+}
+
+void PrepareRetry(const char* pszRetryAddress)
+{
+	Ipv6Bytes addr{};
+	if (!ParseIpv6ConnectAddress(pszRetryAddress, addr) || !IsEosFakeAddress(addr.data()))
+		return;
+	std::lock_guard lock(g_mutex);
+	if (g_eosIdentityStarted.erase(addr) > 0)
+		Debug("retry: cleared cached EOS identity state for %s\n", pszRetryAddress);
+}
+
+void OnEngineConnect(const char* pszTarget)
+{
+	if (!pszTarget || !*pszTarget)
+		return;
+
+	std::shared_ptr<Session> sessionToClear;
+	bool isP2pConnect = false;
+	bool isPlainFallback = false;
+	{
+		std::lock_guard lock(g_mutex);
+		if (g_pendingConnectKind == PendingConnectKind::P2pRoute &&
+			SameConnectAddress(pszTarget, g_pendingConnectAddress))
+		{
+			g_pendingConnectKind = PendingConnectKind::None;
+			g_pendingConnectAddress.clear();
+			isP2pConnect = true;
+		}
+		else if (g_pendingConnectKind == PendingConnectKind::PlainFallback &&
+				 SameConnectAddress(pszTarget, g_pendingConnectAddress))
+		{
+			g_pendingConnectKind = PendingConnectKind::None;
+			g_pendingConnectAddress.clear();
+			ClearActiveRouteLocked();
+			isPlainFallback = true;
+		}
+		else
+		{
+			g_pendingConnectKind = PendingConnectKind::None;
+			g_pendingConnectAddress.clear();
+			ClearActiveRouteLocked();
+			sessionToClear = g_session;
+		}
+	}
+
+	if (isP2pConnect)
+		return;
+
+	if (!isPlainFallback && sessionToClear)
+	{
+		std::lock_guard lock(sessionToClear->mutex);
+		sessionToClear->p2pRoute = false;
+		sessionToClear->resolvedAddress.clear();
+	}
+	CL_AccountHold_SetServerIdentity(nullptr);
+}
+
+void ClientMonitorFrame(double flRealTime)
+{
+	if (!g_hasActiveRoute.load(std::memory_order_acquire) || IsDedicated() || !g_pClientState)
+		return;
+	if (flRealTime - g_lastMonitorFrameTime < kMonitorFrameStepSec)
+		return;
+	g_lastMonitorFrameTime = flRealTime;
+
+	const SIGNONSTATE signon = g_pClientState->GetSignonState();
+	const Settings settings = GetSettings();
+	const auto now = Clock::now();
+
+	bool shouldSendPing = false;
+	PendingPing pingToSend;
+	std::string failoverCommand;
+	std::string failoverReason;
+
+	{
+		std::lock_guard lock(g_mutex);
+		if (!g_activeRoute.active)
+		{
+			g_hasActiveRoute.store(false, std::memory_order_release);
+			return;
+		}
+		if (g_activeRoute.generation != g_generation.load())
+		{
+			ClearActiveRouteLocked();
+			return;
+		}
+		if (signon < SIGNONSTATE::SIGNONSTATE_CONNECTED)
+		{
+			if (g_activeRoute.monitoring)
+			{
+				g_activeRoute.monitoring = false;
+				g_activeRoute.ringHead = 0;
+				g_activeRoute.ringCount = 0;
+				g_activeRoute.pingsSentSinceStart = 0;
+				g_activeRoute.highLossSince = Clock::time_point{};
+				g_activeRoute.lastLoss = 0.0;
+				g_activeRoute.lastRttP50 = -1.0;
+				g_activeRoute.lastWindowAnswered = 0;
+				g_activeRoute.lastWindowTotal = 0;
+			}
+			return;
+		}
+
+		if (!g_activeRoute.monitoring)
+		{
+			g_activeRoute.monitoring = true;
+			g_activeRoute.lastPing = Clock::time_point{};
+			g_activeRoute.lastPong = now;
+			g_activeRoute.highLossSince = Clock::time_point{};
+			g_activeRoute.pingsSentSinceStart = 0;
+			g_activeRoute.ringHead = 0;
+			g_activeRoute.ringCount = 0;
+		}
+
+		// Compute rolling window loss and p50 RTT over matured pings.
+		int windowTotal = 0;
+		int windowAnswered = 0;
+		double rtts[ActiveRoute::kRingSize];
+		int rttCount = 0;
+		for (size_t i = 0; i < g_activeRoute.ringCount; ++i)
+		{
+			const auto& slot = g_activeRoute.ring[i];
+			if (slot.timestampUs == 0)
+				continue;
+			const auto age = now - slot.sentAt;
+			if (age > kMonitorWindow)
+				continue;
+			if (!slot.answered && age < kMonitorPingMaturity)
+				continue;
+			++windowTotal;
+			if (slot.answered)
+			{
+				++windowAnswered;
+				if (slot.rttMs >= 0.0 && rttCount < static_cast<int>(ActiveRoute::kRingSize))
+					rtts[rttCount++] = slot.rttMs;
+			}
+		}
+
+		const double windowLoss = windowTotal > 0
+			? static_cast<double>(windowTotal - windowAnswered) / static_cast<double>(windowTotal)
+			: 0.0;
+		double p50Rtt = -1.0;
+		if (rttCount > 0)
+		{
+			std::sort(rtts, rtts + rttCount);
+			p50Rtt = Percentile(rtts, rttCount, 0.50);
+		}
+		g_activeRoute.lastLoss = windowLoss;
+		g_activeRoute.lastRttP50 = p50Rtt;
+		g_activeRoute.lastWindowAnswered = windowAnswered;
+		g_activeRoute.lastWindowTotal = windowTotal;
+
+		if (windowTotal >= kMonitorMinPingsForLoss && windowLoss > static_cast<double>(settings.failoverLoss))
+		{
+			if (g_activeRoute.highLossSince.time_since_epoch().count() == 0)
+				g_activeRoute.highLossSince = now;
+		}
+		else
+		{
+			g_activeRoute.highLossSince = Clock::time_point{};
+		}
+
+		const bool sustainedLoss = g_activeRoute.highLossSince.time_since_epoch().count() != 0 &&
+								   (now - g_activeRoute.highLossSince) >= kMonitorSustainedLossDuration;
+		const bool noPongs = g_activeRoute.pingsSentSinceStart >= kMonitorMinPingsForNoPong &&
+							 (now - g_activeRoute.lastPong) >= kMonitorNoPongDuration;
+		const bool cooldownElapsed = (g_lastFailoverRealTime < 0.0) ||
+									 (flRealTime - g_lastFailoverRealTime >= kMonitorFailoverCooldownSec);
+
+		if ((sustainedLoss || noPongs) && cooldownElapsed && !g_activeRoute.joinCommand.empty())
+		{
+			char buf[256];
+			if (noPongs)
+			{
+				const double silentSec = std::chrono::duration<double>(now - g_activeRoute.lastPong).count();
+				std::snprintf(buf, sizeof(buf),
+							  "Active P2P route (%s %s) received no keepalive PONGs for %.1fs; re-probing via %s",
+							  KindName(g_activeRoute.kind), g_activeRoute.label.c_str(), silentSec,
+							  g_activeRoute.joinCommand.c_str());
+			}
+			else
+			{
+				std::snprintf(buf, sizeof(buf),
+							  "Active P2P route (%s %s) sustained %.0f%% packet loss (%d/%d, threshold %.0f%%); re-probing via %s",
+							  KindName(g_activeRoute.kind), g_activeRoute.label.c_str(), windowLoss * 100.0,
+							  windowAnswered, windowTotal, static_cast<double>(settings.failoverLoss) * 100.0,
+							  g_activeRoute.joinCommand.c_str());
+			}
+			failoverReason = buf;
+			failoverCommand = g_activeRoute.joinCommand;
+			g_lastFailoverRealTime = flRealTime;
+			ClearActiveRouteLocked();
+		}
+		else if (g_activeRoute.lastPing.time_since_epoch().count() == 0 ||
+				 (now - g_activeRoute.lastPing) >= kMonitorPingInterval)
+		{
+			uint64 ts = NowMicros();
+			if (g_activeRoute.lastSentStamp != 0 && ts <= g_activeRoute.lastSentStamp)
+				ts = g_activeRoute.lastSentStamp + 1;
+			g_activeRoute.lastSentStamp = ts;
+
+			auto& slot = g_activeRoute.ring[g_activeRoute.ringHead];
+			slot.timestampUs = ts;
+			slot.sentAt = now;
+			slot.rttMs = -1.0;
+			slot.answered = false;
+			g_activeRoute.ringHead = (g_activeRoute.ringHead + 1) % ActiveRoute::kRingSize;
+			if (g_activeRoute.ringCount < ActiveRoute::kRingSize)
+				++g_activeRoute.ringCount;
+			g_activeRoute.lastPing = now;
+			++g_activeRoute.pingsSentSinceStart;
+
+			pingToSend.kind = g_activeRoute.kind;
+			pingToSend.udp = g_activeRoute.udp;
+			pingToSend.probeId = kMonitorProbeFlag | g_activeRoute.generation;
+			pingToSend.muxId = g_activeRoute.muxId;
+			pingToSend.eosAddress = g_activeRoute.eosAddress;
+			pingToSend.timestampUs = ts;
+			pingToSend.padBytes = 0;
+			shouldSendPing = true;
+		}
+	}
+
+	if (!failoverCommand.empty())
+	{
+		Warning(eDLL_T::ENGINE, "[P2P] %s\n", failoverReason.c_str());
+		failoverCommand += '\n';
+		Cbuf_AddText(ECommandTarget_t::CBUF_FIRST_PLAYER, failoverCommand.c_str());
+		return;
+	}
+
+	if (shouldSendPing)
+	{
+		const auto pkt = BuildPing(pingToSend.probeId, pingToSend.timestampUs, 0);
+		switch (pingToSend.kind)
+		{
+		case Kind::Eos:
+			eos_bridge::SendTo(pingToSend.eosAddress, pkt.data(), pkt.size(), Route::Client);
+			break;
+		case Kind::Iroh:
+		case Kind::Tailcat:
+			SendToPeer(pingToSend.muxId, pkt.data(), pkt.size());
+			break;
+		default:
+		{
+			const SOCKET sock = GetEngineSocket(Route::Client);
+			if (sock != INVALID_SOCKET)
+				RealSendTo(sock, pkt, pingToSend.udp);
+			break;
+		}
+		}
+	}
+}
+
 std::string ClientDescribe()
 {
 	std::lock_guard lock(g_mutex);
-	return g_lastSummary.empty() ? "  no connection attempt yet\n" : g_lastSummary;
+	std::string out = g_lastSummary.empty() ? "  no connection attempt yet\n" : g_lastSummary;
+	if (g_activeRoute.active && g_activeRoute.monitoring)
+	{
+		char buf[192];
+		if (g_activeRoute.lastWindowTotal > 0)
+		{
+			if (g_activeRoute.lastRttP50 >= 0.0)
+			{
+				std::snprintf(buf, sizeof(buf), "Active route: %s %s%s - p50 %.1f ms, %d/%d (%.0f%% loss)\n",
+							  KindName(g_activeRoute.kind), g_activeRoute.label.c_str(),
+							  g_activeRoute.relay ? " (relayed)" : "",
+							  g_activeRoute.lastRttP50, g_activeRoute.lastWindowAnswered,
+							  g_activeRoute.lastWindowTotal, g_activeRoute.lastLoss * 100.0);
+			}
+			else
+			{
+				std::snprintf(buf, sizeof(buf), "Active route: %s %s%s - no pongs, 0/%d (100%% loss)\n",
+							  KindName(g_activeRoute.kind), g_activeRoute.label.c_str(),
+							  g_activeRoute.relay ? " (relayed)" : "", g_activeRoute.lastWindowTotal);
+			}
+		}
+		else
+		{
+			std::snprintf(buf, sizeof(buf), "Active route: %s %s%s - monitoring\n",
+						  KindName(g_activeRoute.kind), g_activeRoute.label.c_str(),
+						  g_activeRoute.relay ? " (relayed)" : "");
+		}
+		out += buf;
+	}
+	return out;
 }
 
 } // namespace p2p

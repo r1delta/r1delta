@@ -81,6 +81,13 @@ namespace AppContainerDetail
 		FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_ATTRIBUTES |
 		FILE_WRITE_EA | DELETE | FILE_DELETE_CHILD;
 
+	// Directory-level modify without FILE_DELETE_CHILD: lets the container
+	// create/replace files in '<root>\r1delta' (such as addonlist.txt) without
+	// being able to delete read-only child directories like bin_delta/bin_tfo.
+	constexpr DWORD ACCESS_MODDIR_ROOT = ACCESS_READ |
+		FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_ATTRIBUTES |
+		FILE_WRITE_EA | DELETE;
+
 	inline void AppendWin32Error(std::wstring& svError, const wchar_t* const pszWhat, const DWORD dwError)
 	{
 		wchar_t wszCode[32];
@@ -290,12 +297,18 @@ namespace AppContainerDetail
 		if (dwError != ERROR_SUCCESS)
 			return dwError;
 
+		SECURITY_DESCRIPTOR_CONTROL nControl = 0;
+		DWORD dwRevision = 0;
+		const bool bWasProtected = pSd && GetSecurityDescriptorControl(pSd, &nControl, &dwRevision)
+			&& (nControl & SE_DACL_PROTECTED) != 0;
+
 		EXPLICIT_ACCESS_W ea = {};
 		ea.grfAccessPermissions = dwAccess;
 		ea.grfAccessMode = GRANT_ACCESS;
-		// A recursive grant carries an inheritable ACE (Windows also applies
-		// it to existing descendants). A single-object grant must not inherit:
-		// Windows would otherwise propagate it to the whole existing subtree.
+		// A recursive grant carries an inheritable ACE (Windows automatically
+		// propagates the new ACE to inheriting descendants without clobbering
+		// custom per-child ACLs, unlike TreeSetNamedSecurityInfoW(TREE_SEC_INFO_SET)).
+		// A single-object grant must not inherit.
 		ea.grfInheritance = bRecursive ? SUB_CONTAINERS_AND_OBJECTS_INHERIT : NO_INHERITANCE;
 		ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
 		ea.Trustee.TrusteeType = TRUSTEE_IS_UNKNOWN;
@@ -305,18 +318,12 @@ namespace AppContainerDetail
 		dwError = SetEntriesInAclW(1, &ea, pOldDacl, &pNewDacl);
 		if (dwError == ERROR_SUCCESS)
 		{
-			if (bRecursive)
-			{
-				dwError = TreeSetNamedSecurityInfoW(const_cast<LPWSTR>(svPath.c_str()), SE_FILE_OBJECT,
-					DACL_SECURITY_INFORMATION, nullptr, nullptr, pNewDacl, nullptr,
-					TREE_SEC_INFO_SET, nullptr, ProgressInvokeNever, nullptr);
-			}
-			else
-			{
-				dwError = SetNamedSecurityInfoW(const_cast<LPWSTR>(svPath.c_str()), SE_FILE_OBJECT,
-					DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
-					nullptr, nullptr, pNewDacl, nullptr);
-			}
+			SECURITY_INFORMATION nSecInfo = DACL_SECURITY_INFORMATION;
+			if (bWasProtected)
+				nSecInfo |= PROTECTED_DACL_SECURITY_INFORMATION;
+
+			dwError = SetNamedSecurityInfoW(const_cast<LPWSTR>(svPath.c_str()), SE_FILE_OBJECT,
+				nSecInfo, nullptr, nullptr, pNewDacl, nullptr);
 		}
 
 		if (pNewDacl)
@@ -766,9 +773,10 @@ inline bool AppContainer_IsCurrentProcess()
 //-----------------------------------------------------------------------------
 inline bool AppContainer_IsRequested(const wchar_t* const pwszCmdLine)
 {
-	// The relaunched child carries this marker: never start a second layer
-	// of sandboxing even if the request variable was inherited.
-	if (AppContainerDetail::GetEnvironmentVariableString(L"R1DELTA_APPCONTAINER_CHILD") == L"1")
+	// Only trust the child marker when the process token is genuinely an
+	// AppContainer token; a spoofed R1DELTA_APPCONTAINER_CHILD=1 outside an
+	// AppContainer must never bypass sandboxing.
+	if (AppContainer_IsCurrentProcess())
 		return false;
 
 	if (pwszCmdLine)
@@ -790,6 +798,12 @@ inline bool AppContainer_IsRequested(const wchar_t* const pwszCmdLine)
 
 	const std::wstring svEnv = AppContainerDetail::GetEnvironmentVariableString(L"R1DELTA_APPCONTAINER");
 	return !svEnv.empty() && svEnv != L"0";
+}
+
+inline bool AppContainer_HasSpoofedChildMarker()
+{
+	return !AppContainer_IsCurrentProcess()
+		&& AppContainerDetail::GetEnvironmentVariableString(L"R1DELTA_APPCONTAINER_CHILD") == L"1";
 }
 
 //-----------------------------------------------------------------------------
@@ -815,13 +829,16 @@ inline bool AppContainer_Relaunch(const std::wstring& svExePath, const std::wstr
 	if (!pProfileSid)
 		return false;
 
-	PSID pCapabilitySids[3] = {};
-	const wchar_t* const s_CapabilityStrings[3] =
+	PSID pCapabilitySids[4] = {};
+	const wchar_t* const s_CapabilityStrings[4] =
 	{
 		L"S-1-15-3-1", // internetClient
 		L"S-1-15-3-2", // internetClientServer
 		L"S-1-15-3-3", // privateNetworkClientServer
+		// microphone (derived well-known capability SID for client voice chat)
+		L"S-1-15-3-1024-3996699186-3595629362-3480063212-3905085333-2276303035-3068169911-3004821721-4252886170",
 	};
+	const size_t nCapabilityCount = bDedicated ? 3 : 4;
 
 	bool bSuccess = false;
 	std::wstring svExePathForLaunch = NormalizePath(svExePath);
@@ -829,15 +846,17 @@ inline bool AppContainer_Relaunch(const std::wstring& svExePath, const std::wstr
 
 	do
 	{
-		for (size_t i = 0; i < _countof(pCapabilitySids); i++)
+		bool bCapsOk = true;
+		for (size_t i = 0; i < nCapabilityCount; i++)
 		{
 			if (!ConvertStringSidToSidW(s_CapabilityStrings[i], &pCapabilitySids[i]))
 			{
-				AppendWin32Error(svError, L"ConvertStringSidToSidW failed for a network capability", GetLastError());
+				AppendWin32Error(svError, L"ConvertStringSidToSidW failed for a sandbox capability", GetLastError());
+				bCapsOk = false;
 				break;
 			}
 		}
-		if (pCapabilitySids[2] == nullptr)
+		if (!bCapsOk)
 			break;
 
 		// Strip the request switch from the child's command line and find an
@@ -933,6 +952,39 @@ inline bool AppContainer_Relaunch(const std::wstring& svExePath, const std::wstr
 		if (!svContentDir.empty() && !GrantReadTree(svContentDir, pProfileSid, svError, vVisitedRoots))
 			break;
 
+		// --- Writable 'MOD' directory (<contentDir>\r1: addonlist.txt & addons) ---
+		// r1delta/GameInfo.txt lists 'Game r1' first so the engine's 'MOD' path
+		// resolves to <contentDir>\r1 (where addonlist.txt and addons\ live).
+		// Grant non-inheriting root modify (without FILE_DELETE_CHILD) so
+		// addonlist.txt.tmp can be created/renamed atomically, and recursive
+		// modify only on addons\ so stock r1\ content stays read-only.
+		const std::wstring svR1ModDir = (!svContentDir.empty() ? svContentDir : svNormalizedRoot) + L"\\r1";
+		if (IsDirectory(svR1ModDir))
+		{
+			const std::wstring svFinalR1ModDir = GetFinalDirectoryPath(svR1ModDir);
+			if (!GrantAccess(svR1ModDir, pProfileSid, ACCESS_MODDIR_ROOT, false, svError))
+				break;
+			if (_wcsicmp(svFinalR1ModDir.c_str(), svR1ModDir.c_str()) != 0 &&
+				!GrantAccess(svFinalR1ModDir, pProfileSid, ACCESS_MODDIR_ROOT, false, svError))
+			{
+				break;
+			}
+			const std::wstring svR1AddonList = svR1ModDir + L"\\addonlist.txt";
+			if (IsFile(svR1AddonList) && !GrantAccess(svR1AddonList, pProfileSid, ACCESS_MODIFY, false, svError))
+				break;
+			const std::wstring svR1AddonsDir = svR1ModDir + L"\\addons";
+			if (!EnsureDirectory(svR1AddonsDir, svError))
+				break;
+			const std::wstring svFinalR1AddonsDir = GetFinalDirectoryPath(svR1AddonsDir);
+			if (!GrantAccess(svR1AddonsDir, pProfileSid, ACCESS_MODIFY, true, svError))
+				break;
+			if (_wcsicmp(svFinalR1AddonsDir.c_str(), svR1AddonsDir.c_str()) != 0 && IsDirectory(svFinalR1AddonsDir) &&
+				!GrantAccess(svFinalR1AddonsDir, pProfileSid, ACCESS_MODIFY, true, svError))
+			{
+				break;
+			}
+		}
+
 		// --- Writable mod directory (addons, addonlist.txt, logs, cfg, r2port
 		// cache, shadercache, config) ---
 		const std::wstring svModDir = svNormalizedRoot + L"\\r1delta";
@@ -942,24 +994,26 @@ inline bool AppContainer_Relaunch(const std::wstring& svExePath, const std::wstr
 			break;
 		{
 			// The mod directory root holds the addon list file and its atomic
-			// temp sibling, so the directory itself needs modify access; the
-			// ACE is not inherited, so bin_delta/bin_tfo and the base scripts
-			// stay read-only. Only the data folders below are writable trees.
+			// temp sibling, so grant modify WITHOUT FILE_DELETE_CHILD and
+			// without inheritance, so bin_delta/bin_tfo and base scripts stay
+			// read-only and undeletable. Only the data folders below are
+			// writable trees (created beforehand so clean installs work too).
 			const std::wstring svFinalModDir = GetFinalDirectoryPath(svModDir);
-			if (!GrantAccess(svModDir, pProfileSid, ACCESS_MODIFY, false, svError))
+			if (!GrantAccess(svModDir, pProfileSid, ACCESS_MODDIR_ROOT, false, svError))
 				break;
 			if (_wcsicmp(svFinalModDir.c_str(), svModDir.c_str()) != 0 &&
-				!GrantAccess(svFinalModDir, pProfileSid, ACCESS_MODIFY, false, svError))
+				!GrantAccess(svFinalModDir, pProfileSid, ACCESS_MODDIR_ROOT, false, svError))
 			{
 				break;
 			}
-			// A development layout can link the writable data folders to a
-			// shared tree. The binary folders keep their read-only grant.
-			for (const wchar_t* const pwszSubDir : { L"logs", L"addons", L"cfg", L"r2port", L"shadercache", L"config" })
+			const std::wstring svAddonList = svModDir + L"\\addonlist.txt";
+			if (IsFile(svAddonList) && !GrantAccess(svAddonList, pProfileSid, ACCESS_MODIFY, false, svError))
+				break;
+			for (const wchar_t* const pwszSubDir : { L"logs", L"addons", L"cfg", L"r2port", L"shadercache", L"config", L"crashes" })
 			{
 				const std::wstring svSubDir = svModDir + L"\\" + pwszSubDir;
-				if (!IsDirectory(svSubDir))
-					continue;
+				if (!EnsureDirectory(svSubDir, svError))
+					break;
 				const std::wstring svFinalSubDir = GetFinalDirectoryPath(svSubDir);
 				if (!GrantAccess(svSubDir, pProfileSid, ACCESS_MODIFY, true, svError))
 					break;
@@ -971,16 +1025,29 @@ inline bool AppContainer_Relaunch(const std::wstring& svExePath, const std::wstr
 			}
 			if (!svError.empty())
 				break;
+			// Crash reports and crash stage trace live at <root>\crashes and <root>\crash.
+			for (const wchar_t* const pwszCrashDir : { L"crashes", L"crash" })
+			{
+				const std::wstring svCrashDir = svNormalizedRoot + L"\\" + pwszCrashDir;
+				if (!EnsureDirectory(svCrashDir, svError))
+					break;
+				if (!GrantAccess(svCrashDir, pProfileSid, ACCESS_MODIFY, true, svError))
+					break;
+			}
+			if (!svError.empty())
+				break;
 		}
 
 		// --- Sandbox data directory under LocalAppData (temp and fallback) ---
+		std::wstring svSandboxTemp;
 		const std::wstring svLocalAppData = GetLocalAppData();
 		if (!svLocalAppData.empty())
 		{
 			const std::wstring svSandboxData = svLocalAppData + L"\\R1Delta\\AppContainer";
+			svSandboxTemp = svSandboxData + L"\\temp";
 			if (!EnsureDirectory(svSandboxData, svError))
 				break;
-			if (!EnsureDirectory(svSandboxData + L"\\temp", svError))
+			if (!EnsureDirectory(svSandboxTemp, svError))
 				break;
 			if (!GrantAccess(svSandboxData, pProfileSid, ACCESS_MODIFY, true, svError))
 				break;
@@ -1018,9 +1085,9 @@ inline bool AppContainer_Relaunch(const std::wstring& svExePath, const std::wstr
 				fwprintf(stderr, L"R1Delta: could not add the AppContainer loopback exemption; a client on this machine may not reach a local sandboxed server.\n");
 		}
 
-		// --- Process attributes: AppContainer SID + network capabilities ---
-		SID_AND_ATTRIBUTES capabilityAttrs[3] = {};
-		for (size_t i = 0; i < _countof(capabilityAttrs); i++)
+		// --- Process attributes: AppContainer SID + capabilities (+ explicit std handle list) ---
+		SID_AND_ATTRIBUTES capabilityAttrs[4] = {};
+		for (size_t i = 0; i < nCapabilityCount; i++)
 		{
 			capabilityAttrs[i].Sid = pCapabilitySids[i];
 			capabilityAttrs[i].Attributes = SE_GROUP_ENABLED;
@@ -1029,10 +1096,52 @@ inline bool AppContainer_Relaunch(const std::wstring& svExePath, const std::wstr
 		SECURITY_CAPABILITIES securityCapabilities = {};
 		securityCapabilities.AppContainerSid = pProfileSid;
 		securityCapabilities.Capabilities = capabilityAttrs;
-		securityCapabilities.CapabilityCount = static_cast<DWORD>(_countof(capabilityAttrs));
+		securityCapabilities.CapabilityCount = static_cast<DWORD>(nCapabilityCount);
 
+		HANDLE inheritedHandles[3] = {};
+		DWORD nInheritedHandles = 0;
+		HANDLE hStdIn = nullptr;
+		HANDLE hStdOut = nullptr;
+		HANDLE hStdErr = nullptr;
+		if (bDedicated)
+		{
+			const auto addStdHandle = [&](const DWORD dwStdId, HANDLE& hOut)
+			{
+				const HANDLE h = GetStdHandle(dwStdId);
+				if (!h || h == INVALID_HANDLE_VALUE)
+					return;
+				const DWORD dwType = GetFileType(h);
+				if (dwType == FILE_TYPE_UNKNOWN && GetLastError() != NO_ERROR)
+					return;
+				// Real kernel handles (pipes, files, NUL device) must be listed in
+				// PROC_THREAD_ATTRIBUTE_HANDLE_LIST when STARTF_USESTDHANDLES is set.
+				// Only actual console handles (where GetConsoleMode succeeds) are
+				// omitted from the explicit handle list.
+				DWORD dwConsoleMode = 0;
+				const bool bIsConsole = (dwType == FILE_TYPE_CHAR && GetConsoleMode(h, &dwConsoleMode) != FALSE);
+				if (bIsConsole)
+				{
+					hOut = h;
+					return;
+				}
+				if (!SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT))
+					return;
+				hOut = h;
+				for (DWORD j = 0; j < nInheritedHandles; ++j)
+				{
+					if (inheritedHandles[j] == h)
+						return;
+				}
+				inheritedHandles[nInheritedHandles++] = h;
+			};
+			addStdHandle(STD_INPUT_HANDLE, hStdIn);
+			addStdHandle(STD_OUTPUT_HANDLE, hStdOut);
+			addStdHandle(STD_ERROR_HANDLE, hStdErr);
+		}
+
+		const DWORD nAttrCount = (nInheritedHandles > 0) ? 2u : 1u;
 		SIZE_T nAttrSize = 0;
-		InitializeProcThreadAttributeList(nullptr, 1, 0, &nAttrSize);
+		InitializeProcThreadAttributeList(nullptr, nAttrCount, 0, &nAttrSize);
 		if (!nAttrSize)
 		{
 			AppendWin32Error(svError, L"InitializeProcThreadAttributeList (sizing) failed", GetLastError());
@@ -1041,7 +1150,7 @@ inline bool AppContainer_Relaunch(const std::wstring& svExePath, const std::wstr
 
 		std::vector<BYTE> vAttrBuffer(nAttrSize);
 		auto pAttrList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(vAttrBuffer.data());
-		if (!InitializeProcThreadAttributeList(pAttrList, 1, 0, &nAttrSize))
+		if (!InitializeProcThreadAttributeList(pAttrList, nAttrCount, 0, &nAttrSize))
 		{
 			AppendWin32Error(svError, L"InitializeProcThreadAttributeList failed", GetLastError());
 			break;
@@ -1054,6 +1163,15 @@ inline bool AppContainer_Relaunch(const std::wstring& svExePath, const std::wstr
 			AppendWin32Error(svError, L"UpdateProcThreadAttribute(SECURITY_CAPABILITIES) failed", GetLastError());
 			bAttrListReady = false;
 		}
+		if (bAttrListReady && nInheritedHandles > 0)
+		{
+			if (!UpdateProcThreadAttribute(pAttrList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+				inheritedHandles, nInheritedHandles * sizeof(HANDLE), nullptr, nullptr))
+			{
+				AppendWin32Error(svError, L"UpdateProcThreadAttribute(HANDLE_LIST) failed", GetLastError());
+				bAttrListReady = false;
+			}
+		}
 
 		if (!bAttrListReady)
 		{
@@ -1065,26 +1183,21 @@ inline bool AppContainer_Relaunch(const std::wstring& svExePath, const std::wstr
 		startupInfo.StartupInfo.cb = sizeof(startupInfo);
 		startupInfo.lpAttributeList = pAttrList;
 
-		// The dedicated server must keep its console streams. The GUI loader
-		// has no streams to pass on.
-		BOOL bInheritHandles = bDedicated ? TRUE : FALSE;
-		if (bDedicated)
+		BOOL bInheritHandles = (nInheritedHandles > 0) ? TRUE : FALSE;
+		if (bDedicated && nInheritedHandles > 0)
 		{
-			const HANDLE hInput = GetStdHandle(STD_INPUT_HANDLE);
-			const HANDLE hOutput = GetStdHandle(STD_OUTPUT_HANDLE);
-			const HANDLE hError = GetStdHandle(STD_ERROR_HANDLE);
-			if (hInput && hInput != INVALID_HANDLE_VALUE &&
-				hOutput && hOutput != INVALID_HANDLE_VALUE &&
-				hError && hError != INVALID_HANDLE_VALUE)
-			{
-				startupInfo.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
-				startupInfo.StartupInfo.hStdInput = hInput;
-				startupInfo.StartupInfo.hStdOutput = hOutput;
-				startupInfo.StartupInfo.hStdError = hError;
-			}
+			startupInfo.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
+			startupInfo.StartupInfo.hStdInput = hStdIn;
+			startupInfo.StartupInfo.hStdOutput = hStdOut;
+			startupInfo.StartupInfo.hStdError = hStdErr;
 		}
 
 		std::vector<std::pair<std::wstring, std::wstring>> vEnvOverrides;
+		if (!svSandboxTemp.empty())
+		{
+			vEnvOverrides.emplace_back(L"TEMP", svSandboxTemp);
+			vEnvOverrides.emplace_back(L"TMP", svSandboxTemp);
+		}
 		const std::wstring svTitanfall2 = FindTitanfall2Install();
 		if (!svTitanfall2.empty())
 		{
@@ -1097,6 +1210,15 @@ inline bool AppContainer_Relaunch(const std::wstring& svExePath, const std::wstr
 					fwprintf(stderr, L"R1Delta: the AppContainer could not read the Titanfall 2 install: %ls\n", svR2Error.c_str());
 			}
 			vEnvOverrides.emplace_back(L"R1DELTA_TITANFALL2_PATH", svTitanfall2);
+		}
+		for (const wchar_t* const wszR5Env : { L"R1DELTA_R5_PATH", L"R5PORT_CACHE_DIR" })
+		{
+			const std::wstring svR5Dir = GetEnvironmentVariableString(wszR5Env);
+			if (!svR5Dir.empty() && IsDirectory(svR5Dir))
+			{
+				std::wstring svR5Error;
+				GrantReadTree(svR5Dir, pProfileSid, svR5Error, vVisitedRoots);
+			}
 		}
 
 		std::vector<std::wstring> vEnvironment;
@@ -1111,9 +1233,24 @@ inline bool AppContainer_Relaunch(const std::wstring& svExePath, const std::wstr
 		std::vector<wchar_t> vCmdLine(svCommandLine.begin(), svCommandLine.end());
 		vCmdLine.push_back(L'\0');
 
+		// Bind the child's lifetime to the outer wrapper via a Job Object so
+		// terminating the wrapper never orphans the sandboxed game process.
+		HANDLE hJob = CreateJobObjectW(nullptr, nullptr);
+		if (hJob)
+		{
+			JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli = {};
+			jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+			if (!SetInformationJobObject(hJob, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli)))
+			{
+				CloseHandle(hJob);
+				hJob = nullptr;
+			}
+		}
+
 		PROCESS_INFORMATION processInfo = {};
+		const DWORD dwCreateFlags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED;
 		const BOOL bCreated = CreateProcessW(svExePathForLaunch.c_str(), vCmdLine.data(), nullptr, nullptr,
-			bInheritHandles, EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+			bInheritHandles, dwCreateFlags,
 			const_cast<wchar_t*>(vEnvBlock.data()), svCurrentDir.c_str(), &startupInfo.StartupInfo, &processInfo);
 
 		DWORD dwCreateError = GetLastError();
@@ -1121,16 +1258,24 @@ inline bool AppContainer_Relaunch(const std::wstring& svExePath, const std::wstr
 
 		if (!bCreated)
 		{
+			if (hJob)
+				CloseHandle(hJob);
 			AppendWin32Error(svError, (L"CreateProcessW inside the AppContainer failed for \"" + svExePathForLaunch + L"\"").c_str(), dwCreateError);
 			break;
 		}
 
+		if (hJob)
+			AssignProcessToJobObject(hJob, processInfo.hProcess);
+
+		ResumeThread(processInfo.hThread);
 		CloseHandle(processInfo.hThread);
 
 		WaitForSingleObject(processInfo.hProcess, INFINITE);
 		DWORD dwExitCode = 1;
 		GetExitCodeProcess(processInfo.hProcess, &dwExitCode);
 		CloseHandle(processInfo.hProcess);
+		if (hJob)
+			CloseHandle(hJob);
 
 		if (pdwExitCode)
 			*pdwExitCode = dwExitCode;

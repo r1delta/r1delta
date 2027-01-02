@@ -12,6 +12,7 @@
 #include "engine/host_state.h"
 #include "filesystem/addons.h"
 #include "filesystem/addonlist_state.h"
+#include "filesystem/r5provider.h"
 #include "launcher/launcher.h"
 #include "materialsystem/imaterialsystem.h"
 #include "materialsystem/r2look_shadersources.h"
@@ -76,6 +77,7 @@ std::mutex s_CatalogMutex;
 std::vector<std::unique_ptr<Pack_t>> s_Owners;
 std::vector<const Pack_t*> s_Catalog;
 std::unique_ptr<Pack_t> s_BuiltInR2Pack;
+std::unique_ptr<Pack_t> s_BuiltInR5Pack;
 std::atomic<const Pack_t*> s_Active{ nullptr };
 std::atomic<uint64> s_MaterialGeneration{ 0 };
 const Pack_t* s_CvarsApplied = nullptr;
@@ -142,7 +144,8 @@ bool AllowedCvar(const std::string_view name)
 		"mat_sky_scale", "mat_envmap_scale", "r_rimlight", "mat_rimlightnearstrength", "mat_rimlightfarstrength",
 		"r_hbaoenabled", "r_hbaoready", "r_hbaoradius", "r_hbaointensity", "r_hbaoexponent", "r_hbaoblurradius",
 		"r2port_sso_strength", "r2port_ao_blur", "r2port_ao_detail", "r2port_ao_luma", "r2port_ao_luma_lo",
-		"r2port_ao_luma_hi", "r2port_ao_tech", "r2port_ao_radius", "r2port_ao_intensity", "r2port_ao_exponent"
+		"r2port_ao_luma_hi", "r2port_ao_tech", "r2port_ao_radius", "r2port_ao_intensity", "r2port_ao_exponent",
+		"mat_tonemap_percent_bright_pixels", "mat_tonemap_percent_target", "mat_hdr_manual_tonemap_rate"
 	};
 	for (const char* const allowed : names)
 		if (name == allowed)
@@ -324,20 +327,18 @@ bool BuiltInPackAllowed()
 	return !IsDedicated() && r2port_builtin_shaders.GetBool() && !BuiltInPackDisabledByEnv();
 }
 
-// Lazily initializes the single immutable built-in pack for converted R2/R5
+// Lazily initializes the immutable built-in packs for converted R2 and R5/Apex
 // maps. Never selected for stock Titanfall 1 maps or the menu.
-const Pack_t* GetBuiltInR2PackLocked()
+std::unique_ptr<Pack_t> CreateBuiltInPackLocked(const bool bApex)
 {
-	if (s_BuiltInR2Pack)
-		return s_BuiltInR2Pack.get();
-
 	auto pack = std::make_unique<Pack_t>();
 	pack->addon = "builtin";
-	pack->declaration = "r2_lighting";
+	pack->declaration = bApex ? "r5_lighting" : "r2_lighting";
+	// Share identity/manifest so compiled VCS shaders are reused across R2 and R5.
 	pack->identity = "builtin:r2_lighting";
 	pack->manifest = "builtin:r2_lighting:1";
-	pack->settings.svId = "builtin:r2_lighting";
-	pack->settings.svTag = "r2";
+	pack->settings.svId = bApex ? "builtin:r5_lighting" : "builtin:r2_lighting";
+	pack->settings.svTag = bApex ? "r5" : "r2";
 	pack->settings.svWorldDefines = "R2_T_SO=1;R2_T_LOD=1;R2_T_FENV=1;R2_T_GGX=1";
 	pack->settings.svModelDefines = "R2_T_SO=1;R2_T_LOD=1;R2_T_FENV=1;R2_T_GGX=1";
 	pack->settings.bWorld = true;
@@ -345,7 +346,10 @@ const Pack_t* GetBuiltInR2PackLocked()
 	pack->settings.bPackedMaterials = true;
 	pack->settings.bSso = true;
 	pack->settings.bBicubic = true;
-	pack->settings.flDisplayCurve = 1.0f;
+	// R2 maps use TFO's native Engine_Post + r2look_postfx display curve (v5.1.2).
+	// Apex/R5 maps run Frostbite tonemapping + ST.2084 PQ LUT in r2look_hdr_post,
+	// so keep the secondary display curve at 0.0 to avoid double-curving.
+	pack->settings.flDisplayCurve = bApex ? 0.0f : 1.0f;
 	pack->settings.flSharpenAmount = 0.0f;
 	pack->settings.flSharpenDenoise = 0.5f;
 	pack->settings.flSharpenWidth = 1.0f;
@@ -364,21 +368,49 @@ const Pack_t* GetBuiltInR2PackLocked()
 	pack->sources.emplace("xegtao", Source_t{ "shaders/xegtao.hlsl", std::move(svXeGtao) });
 	pack->includes.emplace("r2_common.hlsli", Source_t{ "shaders/r2_common.hlsli", s_szCommonInclude });
 
-	// R2/R5 lighting preset scoped strictly to converted maps; HostFrame saves
-	// and RestoreCvars restores the player's values on menu and stock R1 maps.
-	pack->cvars =
+	// Lighting preset scoped strictly to converted maps; HostFrame saves and
+	// RestoreCvars restores the player's values on menu, stock R1, and R2<->R5 switches.
+	if (bApex)
 	{
-		{ "mat_sky_scale", "1.6" },
-		{ "mat_envmap_scale", "2" },
-		{ "r_rimlight", "1" },
-		{ "mat_rimlightnearstrength", "0.5" },
-		{ "mat_rimlightfarstrength", "15" },
-		{ "r_hbaoEnabled", "1" },
-		{ "r_hbaoReady", "1" },
-	};
+		pack->cvars =
+		{
+			{ "mat_sky_scale", "1.0" },
+			{ "mat_envmap_scale", "1.0" },
+			{ "r_rimlight", "1" },
+			{ "mat_rimlightnearstrength", "0.35" },
+			{ "mat_rimlightfarstrength", "4.0" },
+			{ "r_hbaoEnabled", "1" },
+			{ "r_hbaoReady", "1" },
+			// Expose for scene midtones (~60th percentile) like Apex's geometric-mean
+			// auto-exposure instead of TFO's 98th-percentile highlight lock (2%/60%).
+			{ "mat_tonemap_percent_bright_pixels", "40.0" },
+			{ "mat_tonemap_percent_target", "37.0" },
+			{ "mat_hdr_manual_tonemap_rate", "2.5" },
+		};
+	}
+	else
+	{
+		pack->cvars =
+		{
+			{ "mat_sky_scale", "1.6" },
+			{ "mat_envmap_scale", "2" },
+			{ "r_rimlight", "1" },
+			{ "mat_rimlightnearstrength", "0.5" },
+			{ "mat_rimlightfarstrength", "15" },
+			{ "r_hbaoEnabled", "1" },
+			{ "r_hbaoReady", "1" },
+		};
+	}
 
-	s_BuiltInR2Pack = std::move(pack);
-	return s_BuiltInR2Pack.get();
+	return pack;
+}
+
+const Pack_t* GetBuiltInPackLocked(const bool bApex)
+{
+	std::unique_ptr<Pack_t>& slot = bApex ? s_BuiltInR5Pack : s_BuiltInR2Pack;
+	if (!slot)
+		slot = CreateBuiltInPackLocked(bApex);
+	return slot.get();
 }
 
 const Pack_t* SelectPackForMapLocked(const std::string& svLowerMap, const bool bConverted)
@@ -389,7 +421,7 @@ const Pack_t* SelectPackForMapLocked(const std::string& svLowerMap, const bool b
 		if (std::find(pack->maps.begin(), pack->maps.end(), svLowerMap) != pack->maps.end())
 			return pack;
 	if (bConverted && BuiltInPackAllowed())
-		return GetBuiltInR2PackLocked();
+		return GetBuiltInPackLocked(R5Provider_IsApexMap(svLowerMap));
 	return nullptr;
 }
 
@@ -834,10 +866,11 @@ static void ShaderPacks_Status(const CCommand&)
 		s_Catalog.size(), BuiltInPackAllowed() ? "enabled" : "disabled",
 		s_Map.empty() ? "menu" : s_Map.c_str(), s_Map.empty() ? "menu" : (bConverted ? "converted" : "stock"),
 		active ? active->settings.svId.c_str() : "native", s_ReloadPending ? "queued for next level" : "not queued");
-	if (const Pack_t* const builtIn = s_BuiltInR2Pack.get())
-		Msg(eDLL_T::MS, "  %s: converted R2/R5 maps, %zu sources, %zu includes; world=%d models=%d sso=%d bicubic=%d\n",
-			builtIn->settings.svId.c_str(), builtIn->sources.size(), builtIn->includes.size(),
-			builtIn->settings.bWorld, builtIn->settings.bModels, builtIn->settings.bSso, builtIn->settings.bBicubic);
+	for (const Pack_t* const builtIn : { s_BuiltInR2Pack.get(), s_BuiltInR5Pack.get() })
+		if (builtIn)
+			Msg(eDLL_T::MS, "  %s: converted %s maps, %zu sources, %zu includes; world=%d models=%d sso=%d bicubic=%d\n",
+				builtIn->settings.svId.c_str(), builtIn->settings.svTag.c_str(), builtIn->sources.size(), builtIn->includes.size(),
+				builtIn->settings.bWorld, builtIn->settings.bModels, builtIn->settings.bSso, builtIn->settings.bBicubic);
 	for (const Pack_t* const pack : s_Catalog)
 		Msg(eDLL_T::MS, "  %s: %zu exact maps, %zu sources, %zu includes; world=%d models=%d sso=%d bicubic=%d\n", pack->settings.svId.c_str(),
 			pack->maps.size(), pack->sources.size(), pack->includes.size(), pack->settings.bWorld, pack->settings.bModels, pack->settings.bSso, pack->settings.bBicubic);

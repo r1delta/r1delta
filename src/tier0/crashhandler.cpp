@@ -14,6 +14,7 @@
 #include "tier0/crash_report_context.h"
 #include "tier0/crash_report_minidump.h"
 #include "tier0/crashhandler_report.h"
+#include "core/logger.h"
 #include "engine/crash_notify.h"
 
 #include <mmsystem.h>
@@ -331,6 +332,7 @@ LONG WINAPI CrashHandler_ExceptionFilter(EXCEPTION_POINTERS* pExceptionInfo)
 		Sleep(CRASH_SOUND_END_DELAY_MS);
 	}
 
+	Logger_Flush();
 	TerminateProcess(GetCurrentProcess(), CRASH_HANDLER_EXIT_CODE);
 
 	CrashHandler_TraceStage("handler exit");

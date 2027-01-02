@@ -15,6 +15,7 @@ add_sources( SOURCE_GROUP "Private"
     "filecache_tests.cpp"
     "kv_merge_tests.cpp"
     "packedstore_tests.cpp"
+    "r5provider_tests.cpp"
 )
 
 add_sources( SOURCE_GROUP "Tested"
@@ -23,6 +24,8 @@ add_sources( SOURCE_GROUP "Tested"
     "${ENGINE_SOURCE_DIR}/filesystem/addonlist_state.cpp"
     "${ENGINE_SOURCE_DIR}/filesystem/filecache.cpp"
     "${ENGINE_SOURCE_DIR}/filesystem/kv_merge.cpp"
+    "${ENGINE_SOURCE_DIR}/filesystem/r5provider_core.cpp"
+    "${ENGINE_SOURCE_DIR}/filesystem/r5reloaded_install.cpp"
 )
 
 end_sources( "${R1D_BINARY_DIR}/tests/" )
@@ -34,4 +37,5 @@ target_include_directories( ${PROJECT_NAME} PRIVATE
 target_link_libraries( ${PROJECT_NAME} PRIVATE
     "vpklib"
     "libzstd"
+    "shell32"
 )

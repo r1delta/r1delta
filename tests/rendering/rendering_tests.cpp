@@ -15,8 +15,9 @@ int main()
 	const int nPropDraw = RunR2LookPropDrawTests();
 	const int nHudwarpVertexAbi = RunHudwarpVertexAbiTests();
 	const int nTextureFormat = RunGfxTextureFormatTests();
+	const int nWideStaticProps = RunWideStaticPropsTests();
 
-	if (nRegionCull != 0 || nEntGlow != 0 || nPropDraw != 0 || nHudwarpVertexAbi != 0 || nTextureFormat != 0)
+	if (nRegionCull != 0 || nEntGlow != 0 || nPropDraw != 0 || nHudwarpVertexAbi != 0 || nTextureFormat != 0 || nWideStaticProps != 0)
 	{
 		std::printf("rendering tests failed\n");
 		return 1;

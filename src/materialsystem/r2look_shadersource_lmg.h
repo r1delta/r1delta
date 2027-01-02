@@ -15,7 +15,7 @@
 
 inline constexpr const char s_szUberLmgSource[] =
     R"HLSL(
-// R2_PS_DYNAMIC 12 7
+// R2_PS_DYNAMIC 12 8
 // R2 port, R1 LightmappedGeneric pixel-shader replacement ("uber"). One source, feature macros chosen per material by the
 // draw-state hook. Everything marked "stock" was reconstructed from the behaviour of the stock ps50 records (resource
 // bindings and constants read through reflection) and is proven against the stock records by tools/uberdiff (all 12
@@ -37,51 +37,65 @@ inline constexpr const char s_szUberLmgSource[] =
 // static combos: 0 single layer, 1 single layer + TEXCOORD1.xy (detail UV), 2 two layers (TEXCOORD3.w = vertex blend),
 // 3 two layers + TEXCOORD1.xy (detail UV), 4 two layers + TEXCOORD1.xy + detail normals (t3 / t4 at the detail UV),
 // 5 / 6 two layers + detail colours + a $blendLayer2Transform (TEXCOORD1 is a float4: xy detail UV, zw layer-2 UV; stock statics
-// v30 = 1 / 2: 6 samples the blend mask at the layer-2 UV, 5 at the base UV). 5 and 6 exist only with R2_DETAIL.
+// v30 = 1 / 2: 6 samples the blend mask at the layer-2 UV, 5 at the base UV; R2_DETAIL only),
+// 7 two layers + $blendLayer2Transform WITHOUT detail colours (LMG VS static 62: TEXCOORD1 is a float2 = layer-2 UV).
 #if R2_STATIC == 1
 #define R2_TC1 1
 #define R2_L2 0
 #define R2_DN 0
 #define R2_L2UV 0
+#define R2_L2UV_XY 0
 #define R2_MASK_L2 0
 #elif R2_STATIC == 2
 #define R2_TC1 0
 #define R2_L2 1
 #define R2_DN 0
 #define R2_L2UV 0
+#define R2_L2UV_XY 0
 #define R2_MASK_L2 0
 #elif R2_STATIC == 3
 #define R2_TC1 1
 #define R2_L2 1
 #define R2_DN 0
 #define R2_L2UV 0
+#define R2_L2UV_XY 0
 #define R2_MASK_L2 0
 #elif R2_STATIC == 4
 #define R2_TC1 1
 #define R2_L2 1
 #define R2_DN 1
 #define R2_L2UV 0
+#define R2_L2UV_XY 0
 #define R2_MASK_L2 0
 #elif R2_STATIC == 5
 #define R2_TC1 1
 #define R2_L2 1
 #define R2_DN 0
 #define R2_L2UV 1
+#define R2_L2UV_XY 0
 #define R2_MASK_L2 0
 #elif R2_STATIC == 6
 #define R2_TC1 1
 #define R2_L2 1
 #define R2_DN 0
 #define R2_L2UV 1
+#define R2_L2UV_XY 0
 #define R2_MASK_L2 1
+#elif R2_STATIC == 7
+#define R2_TC1 1
+#define R2_L2 1
+#define R2_DN 0
+#define R2_L2UV 0
+#define R2_L2UV_XY 1
+#define R2_MASK_L2 0
 #else
 #define R2_TC1 0
 #define R2_L2 0
 #define R2_DN 0
 #define R2_L2UV 0
+#define R2_L2UV_XY 0
 #define R2_MASK_L2 0
 #endif
-// R2_DETAIL (converted Kings Canyon two-layer ground, `$treesway` marker 7710 + 3 * mode(R1 base layer) + mode(layer 2), see
 // r2look_shaderoverride.cpp): the VMT's $detailColor (t4, R1 base layer) and $detailColor2 (t3, layer 2) are blended per layer at that
 // layer's own UV times $detailScale x (base) / y (layer 2): R2_DETAIL_A / R2_DETAIL_B = 0 none, 1 mod2x (albedo * 2 * detail), 2 the
 // Apex terrain overlay in sqrt(albedo) space. The stock detail path (one UV, one scale, 2^2.2 * detail) is not used.
@@ -94,12 +108,37 @@ inline constexpr const char s_szUberLmgSource[] =
 #ifndef R2_DETAIL_B
 #define R2_DETAIL_B 0
 #endif
-// statics that no material of this variant selects are compiled as a stub: 5 / 6 only with R2_DETAIL, and a detail variant only
-// draws 3, 5 and 6 (two layers + detail UV)
+#ifndef R2_BUMP
+#define R2_BUMP 1          // $bumpmap bound (0 = geometric normal only, no tan/bin vertex inputs)
+#endif
+#ifndef R2_SPEC
+#define R2_SPEC 1          // $reflectionTint bound (0 = dielectric diffuse-only)
+#endif
+#ifndef R2_DETAIL_SINGLE
+#define R2_DETAIL_SINGLE 0 // single-layer $detailColor (t4) mod2x at i.uvDetail
+#endif
+#ifndef R2_EMISSIVE
+#define R2_EMISSIVE 0      // world emissive packed in $detailColor (t4) with HDR scale in cb0[1].z ($detailScale.x)
+#endif
+#ifndef R2_WATER
+#define R2_WATER 0         // 0 none, 1 opaque/reflective water, 2 translucent depth-blend water (reads scene depth t30)
+#endif
+#ifndef R2_MASK_L2_S7
+#define R2_MASK_L2_S7 0    // for static 7: 1 when $blendModulateUseLayer2 is set
+#endif
+// statics that no material of this variant selects are compiled as a stub:
+// 5 / 6 exist with R2_DETAIL or R2_EMISSIVE (two-layer b2t with $detailColor emissive + $blendLayer2Transform);
+// !R2_BUMP only uses static 0 / 1; R2_DETAIL_SINGLE only uses static 1.
 #if R2_DETAIL
 #define R2_STUB (R2_STATIC != 3 && R2_STATIC != 5 && R2_STATIC != 6)
+#elif !R2_BUMP
+#define R2_STUB (R2_STATIC >= 2)
+#elif R2_DETAIL_SINGLE
+#define R2_STUB (R2_STATIC != 1)
+#elif R2_EMISSIVE
+#define R2_STUB (R2_STATIC == 4)
 #else
-#define R2_STUB (R2_STATIC >= 5)
+#define R2_STUB (R2_STATIC == 5 || R2_STATIC == 6)
 #endif
 #if R2_STUB
 float4 PSMain() : SV_Target { return float4(1.0, 0.0, 1.0, 1.0); }
@@ -161,6 +200,13 @@ float4 PSMain() : SV_Target { return float4(1.0, 0.0, 1.0, 1.0); }
 cbuffer CBufLightmappedStatic : register(b0) { float4 cb0[21]; };
 cbuffer CBufCommonPerCamera : register(b2) { float4 cb2[28]; };
 cbuffer CBufModelInstance : register(b3) { float4 cb3[9]; };
+cbuffer CBufR2StaticSunShadow : register(b5)
+{
+    float4 c_staticShadowRow0;
+    float4 c_staticShadowRow1;
+    float4 c_staticShadowRow2;
+    float4 c_staticShadowParams; // x = invRes, y = normalBias (world units), z = zBias, w = enabled (0/1)
+};
 
 struct Light { float3 color; int shadowIndex; float4 pos; float4 spot; float4 att; float4 axisX; float4 axisY; };
 struct TonemapElement { float c_lightScale; uint c_historyPos; float c_hist[10]; };
@@ -169,15 +215,23 @@ StructuredBuffer<Light> g_lights : register(t18);
 Texture2D<uint4> g_rtl : register(t20);
 
 Texture2D<float4> baseTexture : register(t0);
+#if R2_BUMP
 Texture2D<float4> bumpTexture : register(t1);
+#endif
+#if R2_SPEC
 Texture2D<float4> reflectionTintTexture : register(t2);
-#if R2_T_PACK && !R2_DN && !R2_L2
-Texture2D<float4> packedTexture : register(t4);
+#endif
+#if (R2_T_PACK && !R2_DN && !R2_L2) || R2_DETAIL_SINGLE || R2_EMISSIVE
+Texture2D<float4> detailSlot4Texture : register(t4);
 #endif
 #if R2_L2
 Texture2D<float4> baseTexture2 : register(t11);
+#if R2_BUMP
 Texture2D<float4> bumpTexture2 : register(t12);
+#endif
+#if R2_SPEC
 Texture2D<float4> reflectionTintTexture2 : register(t13);
+#endif
 Texture2D<float4> blendTexture : register(t15);
 #endif
 #if R2_DN
@@ -187,6 +241,10 @@ Texture2D<float4> detailNormalTexture2 : register(t4);
 #if R2_DETAIL && R2_L2
 Texture2D<float4> detailColorTexture : register(t4);    // $detailColor: the R1 base layer's detail
 Texture2D<float4> detailColorTexture2 : register(t3);   // $detailColor2: layer 2's detail
+#endif
+Texture2D<float> staticSunShadow : register(t29);
+#if R2_WATER == 2
+Texture2D<float> waterSceneDepth : register(t30);
 #endif
 #if R2_ENV
 TextureCube<float4> envTexture : register(t5);
@@ -201,15 +259,23 @@ Texture2D<float4> cloudMask : register(t8);
 Texture2D<float4> lightmap0 : register(t9);
 Texture2D<float4> lightmap1 : register(t10);
 SamplerState baseSampler : register(s0);
+#if R2_BUMP
 SamplerState bumpSampler : register(s1);
+#endif
+#if R2_SPEC
 SamplerState reflectionTintSampler : register(s2);
-#if R2_T_PACK && !R2_DN && !R2_L2
-SamplerState packedSampler : register(s4);
+#endif
+#if (R2_T_PACK && !R2_DN && !R2_L2) || R2_DETAIL_SINGLE || R2_EMISSIVE
+SamplerState detailSlot4Sampler : register(s4);
 #endif
 #if R2_L2
 SamplerState baseSampler2 : register(s11);
+#if R2_BUMP
 SamplerState bumpSampler2 : register(s12);
+#endif
+#if R2_SPEC
 SamplerState reflectionTintSampler2 : register(s13);
+#endif
 SamplerState blendSampler : register(s15);
 #endif
 #if R2_DN
@@ -231,7 +297,7 @@ struct PSIn
 #if R2_L2UV
     centroid float4 uvDetail : TEXCOORD1; // xy detail UV (stock: base UV * $detailScale, not used), zw layer-2 UV ($blendLayer2Transform of the mesh UV)
 #elif R2_TC1
-    centroid float2 uvDetail : TEXCOORD1; // declared only to keep the register layout of the detail vertex-shader combos
+    centroid float2 uvDetail : TEXCOORD1; // detail UV (statics 1/3/4) or layer-2 UV (static 7)
 #endif
     centroid float3 pos : TEXCOORD2;     // camera-relative position
 #if R2_L2
@@ -239,10 +305,38 @@ struct PSIn
 #else
     centroid float3 nrm : TEXCOORD3;
 #endif
+#if R2_BUMP
     centroid float3 tan : TEXCOORD4;
     centroid float3 bin : TEXCOORD5;
+#endif
     float4 color : COLOR0;
 };
+
+float StaticSunShadow(float3 worldPos, float3 geoN)
+{
+    if (c_staticShadowParams.w < 0.5)
+        return 1.0;
+    const float3 wp = worldPos + geoN * c_staticShadowParams.y;
+    const float u = dot(wp, c_staticShadowRow0.xyz) + c_staticShadowRow0.w;
+    const float v = dot(wp, c_staticShadowRow1.xyz) + c_staticShadowRow1.w;
+    const float z = dot(wp, c_staticShadowRow2.xyz) + c_staticShadowRow2.w;
+    if (u <= 0.002 || u >= 0.998 || v <= 0.002 || v >= 0.998 || z <= 0.0 || z >= 1.0)
+        return 1.0;
+    uint sw = 0u, sh = 0u;
+    staticSunShadow.GetDimensions(sw, sh);
+    if (sw == 0u || sh == 0u)
+        return 1.0;
+    const float2 tc = float2(u, v) * float2(float(sw), float(sh)) - 0.5;
+    const int2 baseTc = int2(floor(tc));
+    const float2 f = tc - float2(baseTc);
+    const int2 maxTc = int2(int(sw) - 1, int(sh) - 1);
+    const float zCmp = z - c_staticShadowParams.z;
+    const float s00 = (zCmp < staticSunShadow.Load(int3(clamp(baseTc + int2(0, 0), int2(0, 0), maxTc), 0))) ? 1.0 : 0.0;
+    const float s10 = (zCmp < staticSunShadow.Load(int3(clamp(baseTc + int2(1, 0), int2(0, 0), maxTc), 0))) ? 1.0 : 0.0;
+    const float s01 = (zCmp < staticSunShadow.Load(int3(clamp(baseTc + int2(0, 1), int2(0, 0), maxTc), 0))) ? 1.0 : 0.0;
+    const float s11 = (zCmp < staticSunShadow.Load(int3(clamp(baseTc + int2(1, 1), int2(0, 0), maxTc), 0))) ? 1.0 : 0.0;
+    return lerp(lerp(s00, s10, f.x), lerp(s01, s11, f.x), f.y);
+}
 
 float Pcf(float2 uv, float z)
 {
@@ -355,19 +449,44 @@ float3 DetailBlend(float3 albedo, float3 dLinear, int mode)
 #endif
 
 float4 PSMain(PSIn i
-#if R2_DEBUG >= 6
+#if R2_DEBUG >= 6 || R2_WATER == 2
     , float4 sp : SV_Position
 #endif
     ) : SV_Target
 {
     float4 base = baseTexture.Sample(baseSampler, i.uv.xy);
+#if R2_DETAIL_SINGLE && !R2_L2
+    {
+        // Stock R1 single-layer $detailColor (t4) is sampled through an sRGB view; 2^2.2 = 4.59479 makes sRGB 128 neutral.
+        const float3 det = detailSlot4Texture.Sample(detailSlot4Sampler, i.uvDetail).rgb;
+        base.rgb *= det * 4.594790;
+    }
+#endif
     float4 lm0 = lightmap0.Sample(lightmap0Sampler, i.uv.zw);
     const float4 lm1 = lightmap1.Sample(lightmap1Sampler, i.uv.zw);
     const float3 lmEnergy = lm0.rgb * (lm0.a * 3.984375 + 0.015625);
     const float3 lmDir = lm1.rgb * 2.007874 - 1.0;
     const float bakedSun = 1.0 - lm1.a;
 
+#if R2_BUMP
+#if R2_WATER && !R2_L2
+    // Dual cross-scrolling water ripple normals driven by cb2[13].w (c_gameTime) so water shimmers organically.
+    float3 nts;
+    {
+        const float wt = cb2[13].w;
+        const float2 uvW1 = i.uv.xy + float2(0.014, -0.011) * wt;
+        const float2 uvW2 = i.uv.xy * float2(0.67, 0.73) + float2(-0.009, 0.013) * wt + float2(0.37, 0.19);
+        const float3 n1 = bumpTexture.Sample(bumpSampler, uvW1).xyz * cb0[9].yzw + cb0[10].xyz;
+        const float3 n2 = bumpTexture.Sample(bumpSampler, uvW2).xyz * cb0[9].yzw + cb0[10].xyz;
+        nts = float3((n1.xy + n2.xy) * 0.50, max(n1.z * n2.z, 0.55));
+    }
+#else
     float3 nts = bumpTexture.Sample(bumpSampler, i.uv.xy).xyz * cb0[9].yzw + cb0[10].xyz;
+#endif
+#else
+    float3 nts = float3(0.0, 0.0, 1.0);
+#endif
+#if R2_SPEC
     float4 rt = reflectionTintTexture.Sample(reflectionTintSampler, i.uv.xy);
     float3 rtc = rt.x + cb0[3].w * (rt.xyz - rt.x);                       // stock: tint colour (lerp grey / colour)
     float3 f0 = rtc * cb0[2].xyz;
@@ -379,15 +498,30 @@ float4 PSMain(PSIn i
     float fresnelAmount = cb0[10].w;
     float fresnelMax = cb0[11].x;
     float fresnelSharp = cb0[12].w;
+#else
+    float4 rt = float4(0.0, 0.0, 0.0, 0.0);
+    float3 rtc = 0.0;
+    float3 f0 = 0.0;
+    float3 envTint = 0.0;
+    float envLambertian = 0.0;
+    float envLightScale = 0.0;
+    float specExp = 1.0;
+    float rtAlpha = 0.0;
+    float fresnelAmount = 0.0;
+    float fresnelMax = 0.0;
+    float fresnelSharp = 0.0;
+#endif
     float ao = 1.0, cav = 1.0;
 #if R2_L2
     // layer blend: stock smoothstep over the range given by the blend texture's r / g and the vertex alpha (TEXCOORD3.w)
 #if R2_L2UV
     const float2 uv2 = i.uvDetail.zw;   // $blendLayer2Transform applied by the vertex shader to the mesh UV
+#elif R2_L2UV_XY
+    const float2 uv2 = i.uvDetail.xy;   // static 7: $blendLayer2Transform without detail UV (LMG VS static 62)
 #else
     const float2 uv2 = i.uv.xy;
 #endif
-#if R2_MASK_L2
+#if R2_MASK_L2 || (R2_L2UV_XY && R2_MASK_L2_S7)
     const float4 bm = blendTexture.Sample(blendSampler, uv2);
 #else
     const float4 bm = blendTexture.Sample(blendSampler, i.uv.xy);
@@ -407,7 +541,21 @@ float4 PSMain(PSIn i
 #else
     base = lerp(base, baseTexture2.Sample(baseSampler2, uv2), blend);
 #endif
+#if R2_BUMP
+#if R2_WATER
+    {
+        // Dual cross-scrolling ripple normals on the water layer (layer 2 = R1 base2 = Apex layer 0)
+        const float wt = cb2[13].w;
+        const float2 uvW1 = uv2 + float2(0.012, -0.010) * wt;
+        const float2 uvW2 = uv2 * float2(0.71, 0.67) + float2(-0.008, 0.011) * wt + float2(0.29, 0.43);
+        const float3 n1 = bumpTexture2.Sample(bumpSampler2, uvW1).xyz * cb0[17].yzw + cb0[18].xyz;
+        const float3 n2 = bumpTexture2.Sample(bumpSampler2, uvW2).xyz * cb0[17].yzw + cb0[18].xyz;
+        const float3 nts2 = float3((n1.xy + n2.xy) * 0.50, max(n1.z * n2.z, 0.55));
+        nts = lerp(nts, nts2, blend);
+    }
+#else
     nts = lerp(nts, bumpTexture2.Sample(bumpSampler2, uv2).xyz * cb0[17].yzw + cb0[18].xyz, blend);
+#endif
 #if R2_DN
     {   // detail normals (one per layer) at the detail UV, combined as in the stock shader
         float3 dn = detailNormalTexture.Sample(detailSampler, i.uvDetail).xyz * cb0[11].yzw + cb0[12].xyz;
@@ -417,6 +565,8 @@ float4 PSMain(PSIn i
         nts.z *= 0.5;   // stock: the combined normal's z is halved before the tangent basis (measured on static 9493)
     }
 #endif
+#endif
+#if R2_SPEC
     const float4 rt2 = reflectionTintTexture2.Sample(reflectionTintSampler2, uv2);
     const float3 rtc2 = rt2.x + cb0[16].w * (rt2.xyz - rt2.x);
     rtc = lerp(rtc, rtc2, blend);
@@ -429,18 +579,23 @@ float4 PSMain(PSIn i
     fresnelAmount = lerp(cb0[10].w, cb0[18].w, blend);
     fresnelMax = lerp(cb0[11].x, cb0[19].x, blend);
     fresnelSharp = lerp(cb0[12].w, cb0[20].w, blend);
+#endif
 #if R2_T_PACK
     ao = bm.w; cav = bm.z;   // DXT5 carrier: RGB = (mask, mask, cavity), A = AO
 #endif
 #elif R2_T_PACK
     {
-        const float2 pkk = packedTexture.Sample(packedSampler, i.uv.xy).rg;   // DXT1 (AO only: R = 255) or BC5 carrier: R = cavity, G = AO
+        const float2 pkk = detailSlot4Texture.Sample(detailSlot4Sampler, i.uv.xy).rg;   // DXT1 (AO only: R = 255) or BC5 carrier: R = cavity, G = AO
         ao = pkk.y; cav = pkk.x;
     }
 #endif
+#if R2_SPEC
     const float expo = abs(min(1.0 / pow(cb0[4].z - cb0[4].w * rtAlpha, 2.0), -specExp));   // stock phong exponent
+#else
+    const float expo = 1.0;
+#endif
     // R2 terms read gloss from the alpha of the reflection tint texture, F0 from its (stored, not sRGB-decoded) colour
-#if R2_T_GGX || R2_T_LOD || R2_T_FENV
+#if R2_T_GGX || R2_T_LOD || R2_T_FENV || R2_WATER
     float3 f0R2 = rtc;
 #if R2_SPEC_SRGB
     f0R2 = (f0R2 <= 0.0031308) ? f0R2 * 12.92 : 1.055 * pow(max(f0R2, 1e-6), 1.0 / 2.4) - 0.055;
@@ -462,7 +617,11 @@ float4 PSMain(PSIn i
 #if R2_DEBUG == 6
     {   // 4 x 2 panels (1920 x 1080): pk, N, rt x 20, base / lightmap x 10, F0 x 100, expo / 1000, 1-dot(N,geo normal)
         const uint panel = uint(sp.x / 480.0) + 4u * uint(sp.y / 540.0);
+#if R2_BUMP
         float3 nn = normalize(nts.x * i.tan + nts.y * i.bin + nts.z * i.nrm.xyz);
+#else
+        float3 nn = normalize(i.nrm.xyz);
+#endif
         float3 v[8] = { pk, nn * 0.5 + 0.5, rt.rgb * 20.0, base.rgb, lmEnergy * 10.0, f0 * 100.0, expo.xxx / 1000.0, (1.0 - dot(nn, normalize(i.nrm.xyz))).xxx * 4.0 };
         return float4(v[min(panel, 7u)], 1.0);
     }
@@ -474,7 +633,11 @@ float4 PSMain(PSIn i
     alpha = 1.0;
 #endif
 
+#if R2_BUMP
     float3 N = normalize(nts.x * i.tan + nts.y * i.bin + nts.z * i.nrm.xyz);
+#else
+    float3 N = normalize(i.nrm.xyz);
+#endif
     float distSq = dot(i.pos, i.pos);
     float invDist = rsqrt(distSq);
     float3 V = i.pos * invDist;                 // camera -> pixel
@@ -497,12 +660,18 @@ float4 PSMain(PSIn i
         AddLight(idx + 32, true, N, V, worldPos, rough, expo, ndv, diffRtl, specRtl);
     }
 
-    // sun with CSM + cloud mask, lightmap, bumped sky weight
-    float shadow = Shadow(i.pos, bakedSun);
+    // sun with CSM + whole-map static sun shadow + cloud mask, lightmap, bumped sky weight
+    const float staticVis = StaticSunShadow(worldPos, normalize(i.nrm.xyz));
+    float shadow = Shadow(i.pos, min(bakedSun, staticVis));
     float2 cloudUv = i.pos.x * cb2[26].zw + cb2[26].xy;
     cloudUv = i.pos.y * cb2[27].xy + cloudUv;
     cloudUv = i.pos.z * cb2[27].zw + cloudUv;
-    float3 sunVis = shadow * cloudMask.Sample(cloudSampler, cloudUv).xyz;
+    const float3 cloudVal = cloudMask.Sample(cloudSampler, cloudUv).xyz;
+    float3 sunVis = shadow * cloudVal;
+#if R2_WATER
+    // Translucent water bypasses CSM and often has bakedSun=0 on its decal lightmap; use whole-map static sun visibility.
+    const float3 waterSunVis = max(sunVis, StaticSunShadow(worldPos, float3(0.0, 0.0, 1.0)) * cloudVal);
+#endif
     float ndg = dot(N, i.nrm.xyz);
     float ng2 = ndg * ndg;
     float lenSq = dot(lmDir, lmDir);
@@ -512,13 +681,25 @@ float4 PSMain(PSIn i
     float3 sunCol = sun * cb2[12].yzw;
     float3 hs = cb2[13].xyz - V;
     float sunNh = saturate(dot(N, hs) * rsqrt(dot(hs, hs)));
-    float3 specAcc = sunCol * SpecLobe(sunNh, saturate(dot(N, cb2[13].xyz)), ndv, rough, expo) + specRtl;
+#if R2_T_GGX
+    // Lift indoor bounce (where sky visibility skyW is low) and local-light energy to match Apex interiors,
+    // while keeping sunlit outdoor crevices deep and punchy.
+    const float indoorMask = 1.0 - smoothstep(0.15, 0.55, skyW);
+    const float3 lmBounce = lmEnergy * lerp(1.10, 2.05, indoorMask);
+    const float3 rtlDiff = diffRtl * 2.15;
+    const float3 rtlSpec = specRtl * 1.85;
+#else
+    const float3 lmBounce = lmEnergy;
+    const float3 rtlDiff = diffRtl;
+    const float3 rtlSpec = specRtl;
+#endif
+    float3 specAcc = sunCol * SpecLobe(sunNh, saturate(dot(N, cb2[13].xyz)), ndv, rough, expo) + rtlSpec;
 
-    float3 lmTerm = lmEnergy * ng2 + skyW * cb2[11].xyz + sunCol;
-    float3 diffAcc = cb0[7].xyz * lmTerm + diffRtl;
+    float3 lmTerm = lmBounce * ng2 + skyW * cb2[11].xyz + sunCol;
+    float3 diffAcc = cb0[7].xyz * lmTerm + rtlDiff;
 #if R2_T_PACK
     // AO on the baked / sky / ambient part only (never on the sun or the real-time lights)
-    diffAcc = cb0[7].xyz * (lmEnergy * ng2 + skyW * cb2[11].xyz) * ao + cb0[7].xyz * sunCol + diffRtl;
+    diffAcc = cb0[7].xyz * (lmBounce * ng2 + skyW * cb2[11].xyz) * ao + cb0[7].xyz * sunCol + rtlDiff;
     diffAcc += cb0[8].xyz * ao;
 #else
     diffAcc += cb0[8].xyz;
@@ -543,7 +724,80 @@ float4 PSMain(PSIn i
 #endif
 
     // specular: stock fresnel mix of the light-list specular
+#if R2_WATER
+    // Physical water Schlick Fresnel (F0 = max(f0R2, 0.02)): energy-conserved diffuse (1 - F) + crisp HdotV GGX sun sparkle.
+    const float waterB = 1.0 - ndv;
+    const float waterB2 = waterB * waterB;
+    const float waterF5 = waterB2 * waterB2 * waterB;
+    const float3 waterF0 = max(f0R2, float3(0.02, 0.02, 0.02));
+    const float3 waterFresnel = waterF0 + (1.0 - waterF0) * waterF5;
+    const float waterHdv = saturate(dot(normalize(hs), -V));
+    const float waterHb = 1.0 - waterHdv;
+    const float waterHb2 = waterHb * waterHb;
+    const float3 waterSpecF = waterF0 + (1.0 - waterF0) * (waterHb2 * waterHb2 * waterHb);
+    const float waterRough = min(max(rough * 0.45, 0.030), 0.050);
+    const float waterA = waterRough * waterRough;
+    const float waterA2 = waterA * waterA;
+    const float waterD = sunNh * sunNh * (waterA2 - 1.0) + 1.0;
+    const float waterSunSparkle = min(waterA2 / max(3.14159265 * waterD * waterD, 1e-4), 48.0) * saturate(dot(N, cb2[13].xyz));
+#if R2_L2
+    // On mud-to-water layered surfaces, apply water Fresnel/absorption only to the water fraction (blend).
+    const float waterMask = blend;
+#else
+    const float waterMask = 1.0;
+#endif
+    float3 waterAlbedo = albedo;
+#if R2_WATER == 2
+    // Scene-depth edge blend and Beer-Lambert depth absorption (reads t30 snapshotted by R2LookWaterDepth).
+    {
+        uint dw = 0, dh = 0;
+        waterSceneDepth.GetDimensions(dw, dh);
+        if (dw > 0u && dh > 0u)
+        {
+            const float hwDepth = waterSceneDepth.Load(int3(int2(sp.xy), 0));
+            const float pixelZ = dot(float4(i.pos, 1.0), cb2[4]);
+            const float zScaleOverW = (abs(cb2[4].x) + abs(cb2[4].y) + abs(cb2[4].z)) > 1e-6
+                ? dot(cb2[3].xyz, cb2[4].xyz) / max(dot(cb2[4].xyz, cb2[4].xyz), 1e-6)
+                : 1.0;
+            const float denom = hwDepth - zScaleOverW;
+            if (abs(denom) > 1e-6 && pixelZ > 0.01)
+            {
+                const float sceneZ = cb2[3].w / denom;
+                const float depthDiff = sceneZ - pixelZ;
+                if (depthDiff >= -2.0)
+                {
+                    const float rayDepth = max(depthDiff, 0.0);
+                    const float verticalDepth = rayDepth * abs(dot(-V, normalize(i.nrm.xyz)));
+                    const float depthBlendScalar = (cb0[4].x <= -100.0) ? clamp((-cb0[4].x - 100.0) * 0.001, 0.02, 2.0) : 0.16;
+                    const float edgeFade = saturate(verticalDepth * depthBlendScalar);
+                    alpha *= edgeFade;
+                    // Beer-Lambert optical darkening as water deepens (shallow = clearer, deep = richer/darker).
+                    const float absorb = exp(-verticalDepth * 0.012);
+                    waterAlbedo *= lerp(0.55, 1.0, absorb);
+                }
+            }
+        }
+    }
+#endif
 #if R2_T_GGX
+    float fw = fr * fresnelAmount;
+    float3 fresnel = f0R2 + fw * (fresnelMax - f0R2);
+    float3 landColor = albedo * diffAcc + fresnel * specAcc * cav;
+#else
+    float fw = rtAlpha * fr * fresnelAmount;
+    float3 fresnel = f0 + fw * (fresnelMax - f0);
+    float3 landColor = albedo * diffAcc + fresnel * specAcc;
+#endif
+    const float3 waterDiff = waterAlbedo * diffAcc * (1.0 - waterFresnel);
+    const float3 waterSunCol = waterSunVis * cb2[12].yzw;
+    const float3 waterSpec = waterFresnel * (specAcc * 0.30) + waterSpecF * (waterSunCol * waterSunSparkle * 1.4);
+    float3 waterEnvAcc = 0.0;
+    float3 color = lerp(landColor, waterDiff + waterSpec, waterMask);
+#elif !R2_SPEC
+    float fw = 0.0;
+    float3 fresnel = 0.0;
+    float3 color = albedo * diffAcc;
+#elif R2_T_GGX
     float fw = fr * fresnelAmount;
     float3 fresnel = f0R2 + fw * (fresnelMax - f0R2);
     float3 color = albedo * diffAcc + fresnel * specAcc * cav;
@@ -552,29 +806,57 @@ float4 PSMain(PSIn i
     float3 fresnel = f0 + fw * (fresnelMax - f0);
     float3 color = albedo * diffAcc + fresnel * specAcc;
 #endif
+#if R2_EMISSIVE
+    color += detailSlot4Texture.Sample(detailSlot4Sampler, i.uv.xy).rgb * max(cb0[1].z, 1.0);
+#endif
 #if R2_ENV
     {
+#if R2_WATER
+        // Clamp water reflection ray above the horizon so ripples reflect open sky, never underground orange/green dirt.
+        const float3 reflRaw = V + 2.0 * ndvRaw * N;
+        const float3 refl = lerp(reflRaw, normalize(float3(reflRaw.x, reflRaw.y, max(abs(reflRaw.z), 0.14))), waterMask);
+#else
         const float3 refl = V + 2.0 * ndvRaw * N;
+#endif
         float3 envFactor;
         float lod;
         float envW;
 #if R2_T_LOD
         uint cw, ch, cmips;
         envTexture.GetDimensions(0, cw, ch, cmips);
+#if R2_WATER
+        lod = min(lerp(rough, min(rough, 0.14), waterMask) * 6.0 + R2_CUBE_LOD_BIAS, float(cmips - 1u));
+#else
         lod = min(rough * 6.0 + R2_CUBE_LOD_BIAS, float(cmips - 1u));
+#endif
 #else
         lod = cb0[4].y * log2(max(expo * 0.25 - 2.0, 0.25)) + cb0[4].x;
 #endif
         const float4 cube = envTexture.SampleLevel(envSampler, refl, lod);
-#if R2_T_FENV
-        {   // R2 analytic environment BRDF (no light-scale / lambertian shaping of the stock term)
+#if R2_T_FENV || R2_WATER
+        const float f0Peak = max(f0R2.r, max(f0R2.g, f0R2.b));
+        const float metalness = saturate((f0Peak - 0.10) * 3.0);
+        const float pbrEnvGain = lerp(R2_ENV_GAIN * 1.15, 1.55, metalness);
+#else
+        const float metalness = 0.0;
+#endif
+#if R2_WATER
+        {
             const float h = (1.0 - rough) * (1.0 - rough);
             const float b = 1.0 - abs(ndvRaw);
             const float b2 = b * b;
-            // Per-material gain from $envmapSharpnessBias <= -100 (-value / 100), as in the VLG shader (cb0[4].x is the stock lod bias here);
-            // every other material multiplies by exactly 1.
+            const float3 landEnvFactor = lerp(f0R2, max(f0R2, h.xxx), b2 * b2 * b) * pbrEnvGain;
+            // Water uses true physical Schlick Fresnel (transparent looking down into shallow riverbed, glassy at grazing angles).
+            envFactor = lerp(landEnvFactor, waterFresnel * 0.85, waterMask);
+            envW = cb2[12].x;
+        }
+#elif R2_T_FENV
+        {   // R2 analytic environment BRDF with metallic energy conservation (prevents 4x dark-metal crush).
+            const float h = (1.0 - rough) * (1.0 - rough);
+            const float b = 1.0 - abs(ndvRaw);
+            const float b2 = b * b;
             const float envGain = (cb0[4].x <= -100.0) ? cb0[4].x * -0.01 : 1.0;
-            envFactor = lerp(f0R2, max(f0R2, h.xxx), b2 * b2 * b) * (R2_ENV_GAIN * envGain);
+            envFactor = lerp(f0R2, max(f0R2, h.xxx), b2 * b2 * b) * (pbrEnvGain * envGain);
             envW = cb2[12].x;
         }
 #else
@@ -585,13 +867,28 @@ float4 PSMain(PSIn i
         }
 #endif
         float3 env = (envW * (cube.a * 3.984375 + 0.015625)) * cube.rgb;
+#if R2_WATER
+        {
+            // Desaturate local canyon cubemap bounce and blend neutral cool-silver sky sheen (matches Apex river reflections).
+            const float envLum = dot(env, float3(0.299, 0.587, 0.114));
+            const float3 coolEnv = lerp(envLum.xxx, env, 0.22) * float3(0.88, 0.94, 1.00);
+            const float skyLum = dot(cb2[11].xyz, float3(0.299, 0.587, 0.114));
+            const float3 skyRefl = lerp(skyLum.xxx, cb2[11].xyz, 0.25) * float3(0.42, 0.48, 0.52);
+            env = lerp(env, lerp(coolEnv, skyRefl, 0.50), waterMask);
+        }
+#endif
 #if R2_T_SO
-        {   // R2's k (world uber PS): saturate(cubemap ambient * (luma(lightmap 0) + |lightmap 1 dir| * luma(sky colour))). Only the
-            // baked indirect light and the sky: not the sun or the real-time lights, which made every sunlit surface unoccluded (k = 1).
-            // The cube's ambient multiplier (CMA) is folded into the converted cube by bspdown rule 13b.
+        {   // Specular occlusion with local-light awareness and metallic floor (prevents double-occluding local interior cubemaps).
             const float3 lumaW = float3(0.299, 0.587, 0.114);
-            const float k = saturate(dot(lmEnergy, lumaW) + sqrt(lenSq) * dot(cb2[11].xyz, lumaW));
-            env = env * lerp(1.0, k, max(envLightScale, R2_SO_SCALE));
+            const float k = saturate(dot(lmBounce + rtlDiff * 0.5, lumaW) + sqrt(lenSq) * dot(cb2[11].xyz, lumaW));
+            const float soFloor = lerp(0.32, 0.70, metalness);
+            const float soVis = max(sqrt(k), soFloor);
+#if R2_WATER
+            const float soScale = lerp(max(envLightScale, R2_SO_SCALE), 0.10, waterMask);
+            env = env * lerp(1.0, soVis, soScale);
+#else
+            env = env * lerp(1.0, soVis, max(envLightScale, R2_SO_SCALE));
+#endif
         }
 #elif R2_ENV == 2
         env = env * lerp(1.0, saturate(diffAcc), envLightScale);
@@ -599,7 +896,24 @@ float4 PSMain(PSIn i
 #if R2_T_PACK
         env *= cav;
 #endif
+#if R2_WATER
+        waterEnvAcc = env * envFactor;
+        color += waterEnvAcc;
+#else
         color += env * envFactor;
+#endif
+    }
+#endif
+#if R2_WATER == 2 && !R2_L2
+    {
+        // Translucent optical water: Fresnel sky reflection & sun sparkles sit on the air-water surface and must not
+        // be attenuated away by shallow body alpha under standard SRC_ALPHA / INV_SRC_ALPHA blending.
+        const float3 waterSurface = waterSpec + waterEnvAcc;
+        const float surfLuma = max(waterSurface.r, max(waterSurface.g, waterSurface.b));
+        const float reflAlpha = saturate(waterFresnel.r * 0.55 + surfLuma * 0.14);
+        const float outAlpha = saturate(alpha + reflAlpha * (1.0 - alpha));
+        color = (waterDiff * alpha + waterSurface) / max(outAlpha, 1e-3);
+        alpha = outAlpha;
     }
 #endif
 #if R2_DEBUG == 7

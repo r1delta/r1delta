@@ -14,6 +14,7 @@
 #include "tier1/convar.h"
 #include "tier1/cvar.h"
 #include "materialsystem/shaderpacks.h"
+#include "materialsystem/r2look_hdr_post.h"
 #include "engine/host.h"
 #include "tier1/KeyValues.h"
 #include "game/client/r2look_postfx.h"
@@ -130,6 +131,11 @@ static float R2LookPostFx_Setting(const ConVar& variable, const float flAuthored
 
 static float R2LookPostFx_Curve(const ShaderPackSettings_t& pack)
 {
+	// When r2look_hdr_post applies the Apex PQ LUT + Frostbite tonemapper inside
+	// Engine_Post, suppress the legacy 65-entry R2 display curve so r2port_maps.cfg
+	// never stacks two curves on top of each other.
+	if (R2LookHdrPost_IsActive())
+		return 0.0f;
 	return R2LookPostFx_Clamp01(R2LookPostFx_Setting(r2port_display_curve, pack.flDisplayCurve));
 }
 

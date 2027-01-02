@@ -7,12 +7,18 @@
 #include "core/init.h"
 #include "tier1/convar.h"
 #include "engine/host.h"
+#include "engine/baseclientstate.h"
+#include "engine/cmd.h"
+#include "engine/net_chan.h"
+#include "filesystem/addonmanager.h"
+#include "filesystem/vpkmount.h"
 #include "game/server/util_server.h"
 #include "game/shared/parity_common.h"
 #include "game/shared/script_sync_parity.h"
 
 #include <algorithm>
 #include <iterator>
+#include <filesystem>
 
 static ConVar delta_scriptsync_check("delta_scriptsync_check", "1", FCVAR_GAMEDLL,
 	"Clients whose remote functions, server/entity vars or registered strings differ from this server's disconnect (0 = they only get a warning)");
@@ -88,6 +94,124 @@ struct ScriptSyncClientState_t
 };
 
 static ScriptSyncClientState_t s_SyncClient;
+static string s_svScriptSyncAutoDisabledAddr;
+static uint64 s_nScriptSyncAutoDisabledRevision = 0;
+
+static string ScriptSync_CurrentServerAddress()
+{
+	if (!g_pClientState)
+		return {};
+
+	const CNetChan* const pChannel = g_pClientState->GetNetChannel();
+	const char* const pszAddr = pChannel ? pChannel->GetAddress() : nullptr;
+	return pszAddr ? string(pszAddr) : string();
+}
+
+static bool ScriptSync_IsLoopbackAddress(const string& svAddr)
+{
+	return svAddr == "loopback"
+		|| svAddr.rfind("[::1]", 0) == 0
+		|| svAddr.rfind("127.0.0.1", 0) == 0;
+}
+
+static bool ScriptSync_HasRegularFileUnder(const std::filesystem::path& dir)
+{
+	std::error_code ec;
+	if (!std::filesystem::is_directory(dir, ec) || ec)
+		return false;
+
+	std::filesystem::recursive_directory_iterator it(dir, ec);
+	for (const std::filesystem::recursive_directory_iterator end; !ec && it != end; it.increment(ec))
+	{
+		std::error_code fileEc;
+		if (it->is_regular_file(fileEc) && !fileEc)
+			return true;
+	}
+
+	return false;
+}
+
+static bool ScriptSync_AddonOverridesScripts(const AddonInfo_t& addon)
+{
+	const string svAddonsDir = Addons_GetDirectory();
+	if (svAddonsDir.empty())
+		return false;
+
+	const std::filesystem::path addonPath = std::filesystem::path(svAddonsDir) / addon.m_Name;
+	if (!addon.m_bIsArchive)
+	{
+		return ScriptSync_HasRegularFileUnder(addonPath / "scripts" / "vscripts")
+			|| ScriptSync_HasRegularFileUnder(addonPath / "overrides" / "scripts" / "vscripts");
+	}
+
+	std::shared_ptr<const CPackedStore> pStore = VPKMount_FindAddonStore(addonPath);
+	if (!pStore)
+		pStore = CPackedStore::CreateFromArchive(addonPath);
+	if (!pStore)
+		return false;
+
+	for (const auto& [svKey, _] : pStore->GetEntries())
+	{
+		if (svKey.rfind("scripts/vscripts/", 0) == 0
+			|| svKey.rfind("overrides/scripts/vscripts/", 0) == 0)
+		{
+			return true;
+		}
+	}
+
+	return false;
+}
+
+static bool ScriptSync_TryAutoDisableAndRetry()
+{
+	if (IsDedicated())
+		return false;
+
+	const string svAddr = ScriptSync_CurrentServerAddress();
+	if (ScriptSync_IsLoopbackAddress(svAddr))
+		return false;
+
+	if (!s_svScriptSyncAutoDisabledAddr.empty()
+		&& s_svScriptSyncAutoDisabledAddr == svAddr
+		&& s_nScriptSyncAutoDisabledRevision == Addons_GetRevision())
+	{
+		return false;
+	}
+
+	vector<AddonInfo_t> vecAddons;
+	if (!Addons_GetList(vecAddons))
+		return false;
+
+	vector<string> vecDisabled;
+	for (const AddonInfo_t& addon : vecAddons)
+	{
+		if (!addon.m_bEnabled || !ScriptSync_AddonOverridesScripts(addon))
+			continue;
+
+		if (Addons_SetEnabled(addon.m_Name.c_str(), false))
+			vecDisabled.push_back(addon.m_Name);
+	}
+
+	if (vecDisabled.empty())
+		return false;
+
+	Addons_Apply();
+	Addons_RequestScriptReload();
+	s_svScriptSyncAutoDisabledAddr = svAddr;
+	s_nScriptSyncAutoDisabledRevision = Addons_GetRevision();
+
+	string svList;
+	for (size_t i = 0; i < vecDisabled.size(); ++i)
+	{
+		if (i)
+			svList += ", ";
+		svList += vecDisabled[i];
+	}
+
+	Parity_Report(true, "R1Delta script sync: disabled incompatible script mod(s): %s; retrying connection\n", svList.c_str());
+	Cbuf_AddText(ECommandTarget_t::CBUF_FIRST_PLAYER, "retry\n");
+	return true;
+}
 
 static void ScriptSync_PrintNames(const char* const pszCategory, const char* const pszSide, const vector<string>& names)
 {
@@ -114,6 +238,9 @@ static void ScriptSync_RetailMismatch()
 		Parity_Report(true, "R1Delta script sync: the server uses different script remotes (allowed by the server)\n");
 		return;
 	}
+
+	if (ScriptSync_TryAutoDisableAndRetry())
+		return;
 
 	Parity_DisconnectWithReason("Server uses different script remotes, disconnecting");
 }
@@ -195,6 +322,11 @@ static void ScriptSync_TryVerdict()
 
 		if (c.m_bRetailMismatch)
 			ScriptSync_RetailMismatch();
+		else
+		{
+			s_svScriptSyncAutoDisabledAddr.clear();
+			s_nScriptSyncAutoDisabledRevision = 0;
+		}
 
 		return;
 	}
@@ -216,7 +348,23 @@ static void ScriptSync_TryVerdict()
 	c.m_bRetailHandled = true;
 
 	if (c.m_bEnforce)
+	{
+		bool bClientSideMismatch = false;
+		for (int nCategory = 0; nCategory < SCRIPTSYNC_CATEGORY_COUNT; ++nCategory)
+		{
+			if (!clientOnly[nCategory].empty()
+				|| (differs[nCategory] && clientOnly[nCategory].empty() && serverOnly[nCategory].empty()))
+			{
+				bClientSideMismatch = true;
+				break;
+			}
+		}
+
+		if (bClientSideMismatch && ScriptSync_TryAutoDisableAndRetry())
+			return;
+
 		Parity_DisconnectWithReason(szReason);
+	}
 }
 
 static void ScriptSync_Command_f(const CCommand& args)

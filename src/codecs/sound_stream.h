@@ -19,5 +19,21 @@ class CBaseFileSystem;
 // complete, including decode failures and unavailable thread-pool workers.
 bool SoundStream_Read(CBaseFileSystem* pFileSystem, const FileAsyncRequest_t& request);
 
+// True while a teardown, rebuild or stream-buffer reset has closed new stream
+// submissions. Safe to call from any thread (lock-free fast path).
+bool SoundStream_IsPaused();
+
+// Blocks new stream reads and waits until every in-flight decode job finishes
+// and releases its cache entry reference. Supports nesting.
+class SoundStream_ScopedPause
+{
+public:
+	SoundStream_ScopedPause();
+	~SoundStream_ScopedPause();
+
+	SoundStream_ScopedPause(const SoundStream_ScopedPause&) = delete;
+	SoundStream_ScopedPause& operator=(const SoundStream_ScopedPause&) = delete;
+};
+
 
 #endif // SOUND_STREAM_H

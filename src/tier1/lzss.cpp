@@ -480,19 +480,32 @@ constexpr const char* SEC_GUARD_LZSS = "lzss_bounds";
 
 static thread_local const void* s_pScopeInput = nullptr;
 static thread_local size_t s_nScopeInputSize = 0;
+static thread_local bool s_bScopeActive = false;
 
 CSecLzssInputScope::CSecLzssInputScope(const void* const pInput, const size_t nInputSize)
 	: m_pPreviousInput(s_pScopeInput)
 	, m_nPreviousSize(s_nScopeInputSize)
+	, m_bPreviousActive(s_bScopeActive)
 {
 	s_pScopeInput = pInput;
 	s_nScopeInputSize = nInputSize;
+	s_bScopeActive = true;
 }
 
 CSecLzssInputScope::~CSecLzssInputScope()
 {
 	s_pScopeInput = m_pPreviousInput;
 	s_nScopeInputSize = m_nPreviousSize;
+	s_bScopeActive = m_bPreviousActive;
+}
+
+size_t CSecLzssInputScope::CurrentSizeFor(const void* const pInput)
+{
+	if (!s_bScopeActive || !pInput)
+		return LZSS_INPUT_SIZE_UNKNOWN;
+	if (s_pScopeInput == nullptr || s_pScopeInput == pInput)
+		return s_nScopeInputSize;
+	return LZSS_INPUT_SIZE_UNKNOWN;
 }
 
 //-----------------------------------------------------------------------------
@@ -501,7 +514,7 @@ CSecLzssInputScope::~CSecLzssInputScope()
 //-----------------------------------------------------------------------------
 unsigned int CLZSS::SafeUncompress(const uint8* pInput, uint8* pOutput, unsigned int nOutputSize)
 {
-	const size_t nInputSize = (pInput && pInput == s_pScopeInput) ? s_nScopeInputSize : LZSS_INPUT_SIZE_UNKNOWN;
+	const size_t nInputSize = CSecLzssInputScope::CurrentSizeFor(pInput);
 
 	if (NetCompress_IsZstdStream(pInput, nInputSize))
 		return NetCompress_DecodeZstd(pInput, nInputSize, pOutput, nOutputSize);

@@ -20,10 +20,10 @@
 #define R1D_DISPLAY_VERSION "dev"
 #endif // !R1D_DISPLAY_VERSION
 
-// Oldest server version the server browser offers. R1Delta 5.0 is not network
-// compatible with earlier builds (the connect handshake requires matching major.minor).
+// Oldest server version the server browser offers. R1Delta 5.2+ uses Zstd
+// network compression and expanded 16-bit world bounds, incompatible with 5.1.3.
 #ifndef R1D_MINIMUM_VERSION
-#define R1D_MINIMUM_VERSION "v5.0.0"
+#define R1D_MINIMUM_VERSION "v5.2.0"
 #endif // !R1D_MINIMUM_VERSION
 
 // Source revision the binary was built from; empty for local builds.

@@ -37,6 +37,14 @@ void ClientOnIdentifyAck(const Id16& nonce, uint8 verdict);
 // present it over EOS in the background. Cheap after the first call.
 void EnsureEosIdentity(const Ipv6Bytes& address);
 
+// Retry and direct-connect coordination with engine CL_Retry / CL_Connect_f.
+bool ClientRetryCommand(const char* pszRetryAddress, std::string& outCommand);
+void PrepareRetry(const char* pszRetryAddress);
+void OnEngineConnect(const char* pszTarget);
+
+// Per-frame active P2P route keepalive monitor and failover trigger.
+void ClientMonitorFrame(double flRealTime);
+
 std::string ClientDescribe();
 
 uint64 NowMicros();

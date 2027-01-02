@@ -24,6 +24,7 @@ add_sources( SOURCE_GROUP "Scaled collision"
 add_sources( SOURCE_GROUP "Mindists"
     "physics_mindist.cpp"
     "physics_mindist_logic.h"
+    "physics_keyvalues.cpp"
 )
 
 end_sources()

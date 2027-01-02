@@ -12,6 +12,7 @@
 #include "materialsystem/shaderapidx11/shaderdevicedx11.h"
 #include "materialsystem/r2look_ao_internal.h"
 #include "materialsystem/shaderpacks.h"
+#include "game/client/r2look_dof.h"
 #include "security/command_policy.h"
 #include "security/guard.h"
 
@@ -41,15 +42,15 @@ static ConVar r2port_ao_blur("r2port_ao_blur", "0", FCVAR_RELEASE | FCVAR_ARCHIV
 	"0 = r_hbaoBlurRadius decides, 2 / 4 / 8 = force the HBAO+ blur radius in pixels.");
 static ConVar r2port_ao_detail("r2port_ao_detail", "0", FCVAR_RELEASE | FCVAR_ARCHIVE_PLAYERPROFILE,
 	"0 = off (stock DetailAO 0). 0.2 to 1 adds HBAO+ detail AO (finer contact shadows).", true, 0.0f, false, 0.0f);
-static ConVar r2port_ao_luma("r2port_ao_luma", "0", FCVAR_RELEASE | FCVAR_ARCHIVE_PLAYERPROFILE,
-	"0 = stock multiply. 0..1 = fade the AO out on bright (sunlit) pixels.", true, 0.0f, true, 1.0f);
-static ConVar r2port_ao_luma_lo("r2port_ao_luma_lo", "0.03", FCVAR_RELEASE | FCVAR_ARCHIVE_PLAYERPROFILE,
+static ConVar r2port_ao_luma("r2port_ao_luma", "0.35", FCVAR_RELEASE | FCVAR_ARCHIVE_PLAYERPROFILE,
+	"0 = stock multiply. 0..1 = fade the AO out on bright (sunlit) pixels to prevent dark halos.", true, 0.0f, true, 1.0f);
+static ConVar r2port_ao_luma_lo("r2port_ao_luma_lo", "0.05", FCVAR_RELEASE | FCVAR_ARCHIVE_PLAYERPROFILE,
 	"Linear scene luma below which r2port_ao_luma leaves the AO untouched.", true, 0.0f, true, 4.0f);
-static ConVar r2port_ao_luma_hi("r2port_ao_luma_hi", "0.35", FCVAR_RELEASE | FCVAR_ARCHIVE_PLAYERPROFILE,
+static ConVar r2port_ao_luma_hi("r2port_ao_luma_hi", "0.55", FCVAR_RELEASE | FCVAR_ARCHIVE_PLAYERPROFILE,
 	"Linear scene luma above which r2port_ao_luma removes the AO completely.", true, 0.0f, true, 4.0f);
-static ConVar r2port_ao_tech("r2port_ao_tech", "0", FCVAR_RELEASE | FCVAR_ARCHIVE_PLAYERPROFILE,
-	"AO backend: 0 = NVIDIA HBAO+ (stock), 1 = XeGTAO high quality full resolution, 2 = XeGTAO high half resolution, "
-	"3 = XeGTAO medium half resolution. Needs r_hbaoEnabled 1 and a feature level 11 device; falls back to HBAO+ on any failure.",
+static ConVar r2port_ao_tech("r2port_ao_tech", "2", FCVAR_RELEASE | FCVAR_ARCHIVE_PLAYERPROFILE,
+	"AO backend on converted maps: 0 = NVIDIA HBAO+ (stock), 1 = XeGTAO high quality full resolution, 2 = XeGTAO high half resolution (default), "
+	"3 = XeGTAO medium half resolution. Needs r_hbaoEnabled 1 and a feature level 11_0 device; falls back cleanly to HBAO+ on any failure.",
 	true, 0.0f, true, static_cast<float>(AO_TECH_MAX));
 static ConVar r2port_ao_radius("r2port_ao_radius", "0", FCVAR_RELEASE | FCVAR_ARCHIVE_PLAYERPROFILE,
 	"Override the AO radius in metres (0 = r_hbaoRadius).", true, 0.0f, false, 0.0f);
@@ -129,6 +130,9 @@ DECLARE_HOOK(R2LookAo_RenderAo, "GFSDK_SSAO.win64.dll + 0xFA40 : 40 53 57 48 81 
 	memcpy(params, pParams, sizeof(params));
 	float* const pFloats = reinterpret_cast<float*>(params);
 
+	const int nTech = std::clamp(r2port_ao_tech.GetInt(), 0, AO_TECH_MAX);
+	const bool bWillTryXeGtao = nTech > 0 && !R2LookAo_XeGtaoFailed();
+
 	const int nBlur = R2LookAo_BlurOverride();
 	if (nBlur >= 0)
 		reinterpret_cast<int*>(params)[R2LOOKAO_PARAM_BLUR] = nBlur;
@@ -136,11 +140,19 @@ DECLARE_HOOK(R2LookAo_RenderAo, "GFSDK_SSAO.win64.dll + 0xFA40 : 40 53 57 48 81 
 		pFloats[R2LOOKAO_PARAM_DETAIL] = r2port_ao_detail.GetFloat();
 	if (r2port_ao_radius.GetFloat() > 0.0f)
 		pFloats[R2LOOKAO_PARAM_RADIUS] = r2port_ao_radius.GetFloat();
+	else if (bWillTryXeGtao)
+		pFloats[R2LOOKAO_PARAM_RADIUS] = std::clamp(pFloats[R2LOOKAO_PARAM_RADIUS], 0.65f, 1.35f);
 	if (r2port_ao_intensity.GetFloat() > 0.0f)
 		pFloats[R2LOOKAO_PARAM_INTENSITY] = r2port_ao_intensity.GetFloat();
 	if (r2port_ao_exponent.GetFloat() > 0.0f)
 		pFloats[R2LOOKAO_PARAM_EXPONENT] = r2port_ao_exponent.GetFloat();
-
+	else if (bWillTryXeGtao && r2port_ao_intensity.GetFloat() <= 0.0f)
+	{
+		// Match Apex gtao_intensity (~1.65 -> effective power ~1.85) so interiors stay readable
+		// and contact shadows ground props cleanly without crushing corners or foliage.
+		constexpr float XE_GTAO_DEFAULT_EXPONENT = 1.85f;
+		pFloats[R2LOOKAO_PARAM_EXPONENT] = std::min(pFloats[R2LOOKAO_PARAM_EXPONENT], XE_GTAO_DEFAULT_EXPONENT);
+	}
 	R2LookAoComposite_t composite;
 	composite.flLuma = r2port_ao_luma.GetFloat();
 	composite.flLumaLo = r2port_ao_luma_lo.GetFloat();
@@ -149,7 +161,6 @@ DECLARE_HOOK(R2LookAo_RenderAo, "GFSDK_SSAO.win64.dll + 0xFA40 : 40 53 57 48 81 
 	composite.bSsoDebug = r2port_sso_debug.GetBool();
 
 	const int nTiming = r2port_ao_timing.GetInt();
-	const int nTech = std::clamp(r2port_ao_tech.GetInt(), 0, AO_TECH_MAX);
 	R2LookAoTimingSlot_t* const pSlot = nTiming == 1 ? R2LookAo_BeginTiming(pContext) : nullptr;
 
 	// Redirect the AO into our texture whenever something needs its value.
@@ -177,11 +188,25 @@ DECLARE_HOOK(R2LookAo_RenderAo, "GFSDK_SSAO.win64.dll + 0xFA40 : 40 53 57 48 81 
 
 		if (!bXeGtao)
 		{
+			// Restore original HBAO+ params if XeGTAO fell back so HBAO+ runs with native/user-requested tuning.
+			if (bWillTryXeGtao)
+			{
+				memcpy(params, pParams, sizeof(params));
+				if (nBlur >= 0)
+					reinterpret_cast<int*>(params)[R2LOOKAO_PARAM_BLUR] = nBlur;
+				if (r2port_ao_detail.GetFloat() > 0.0f)
+					pFloats[R2LOOKAO_PARAM_DETAIL] = r2port_ao_detail.GetFloat();
+				if (r2port_ao_radius.GetFloat() > 0.0f)
+					pFloats[R2LOOKAO_PARAM_RADIUS] = r2port_ao_radius.GetFloat();
+				if (r2port_ao_intensity.GetFloat() > 0.0f)
+					pFloats[R2LOOKAO_PARAM_INTENSITY] = r2port_ao_intensity.GetFloat();
+				if (r2port_ao_exponent.GetFloat() > 0.0f)
+					pFloats[R2LOOKAO_PARAM_EXPONENT] = r2port_ao_exponent.GetFloat();
+			}
 			QueryPerformanceCounter(&start);
 			nResult = s_pfnRenderAo(thisptr, pContext, pInput, params, R2LookAo_GetAoTarget(), nMask);
 			QueryPerformanceCounter(&end);
 		}
-
 		R2LookAo_MarkAoDone(pContext, pSlot);
 
 		if (nResult == 0)
@@ -272,6 +297,8 @@ DECLARE_HOOK(HBAO_Render, "materialsystem_dx11.dll + 0x6CD50 : 48 8B C4 55 48 8D
 	R2LookAo_ReconcilePack();
 	s_nWrapperCalls.fetch_add(1, std::memory_order_relaxed);
 	ID3D11DeviceContext* const pContext = *g_ppD3DImmediateContext;
+	if (g_ppD3DDevice && *g_ppD3DDevice && pContext)
+		R2LookDof_CaptureWorldDepth(*g_ppD3DDevice, pContext);
 
 	if (s_pBoundOcclusion && pContext)
 	{

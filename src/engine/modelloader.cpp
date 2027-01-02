@@ -14,6 +14,7 @@
 #include "filesystem/basefilesystem.h"
 #include "filesystem/r2cache.h"
 #include "filesystem/titanfall2_install.h"
+#include "filesystem/r5provider.h"
 #include "datacache/mdlcache.h"
 #include "materialsystem/cmaterialsystem.h"
 #include "game/client/soundscape_system.h"
@@ -104,7 +105,7 @@ bool CModelLoader::IsConvertedMap(const char* pszMapName)
 	for (const char* const pszCandidate : s_pszApexMaps)
 		if (NameEquals(pszMapName, pszCandidate))
 			return true;
-	return false;
+	return R5Provider_IsApexMap(pszMapName);
 }
 
 static constexpr size_t MAX_LEVEL_CALLBACKS = 16;
@@ -874,9 +875,10 @@ static bspdown::Options R2Map_ConverterOptions(const std::string& svMapName, con
 	options.orderProps = true;          // rule 27: TFO's static prop draw list saturates at 1024 batches
 
 	// Rule 26 (mesh order): only for the maps with more than 2048 material runs
-	// when every mesh is visible (mp_eden 5252, mp_thaw 2780); the TFO world
-	// submission stops at 2048 runs (engine.dll 0xD5333).
-	options.orderMeshes = svMapName == "mp_eden" || svMapName == "mp_thaw";
+	// when every mesh is visible (mp_eden 5252, mp_thaw 2780) or the heaviest
+	// SP campaign maps with 15k-21k total meshes (sp_s2s, sp_timeshift_spoke02).
+	options.orderMeshes = svMapName == "mp_eden" || svMapName == "mp_thaw"
+		|| svMapName == "sp_s2s" || svMapName == "sp_timeshift_spoke02";
 
 	R2Map_ApplyVariant(options, R2Map_ConverterVariant());
 	return options;

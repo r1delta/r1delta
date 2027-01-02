@@ -33,10 +33,15 @@ Performance and map transitions
         memory release and return-to-lobby time. On one transition, three clients
         stopped responding at signon state 3 after acknowledging all 16 fragments
         of the first lobby data block. The server recorded no choke for them.
-        Measured (delta_load_profile): KC dedicated load 18.11 s, private delta
-        +10.42 GB, peak WS 10.06 GB; returning to lobby left ~10.15 GB private
-        and ~9.47 GB WS allocated. Harmony Mines for comparison: 2.27 s,
-        +954 MB private, 1.05 GB WS.
+        Measured (delta_load_profile + RCON status/process sampling):
+        - Baseline (pre-wide-props): KC dedicated load 8.89 s (ready via status
+          10.36 s), private 379.5 -> 10929.4 MB (+10432.2 MB), WS 117.5 ->
+          10189.3 MB; return to mp_lobby in 0.31 s, settling at 9666.7 MB
+          private / 8955.2 MB WS.
+        - Wide static props (447,105 props, zero cluster files): KC dedicated
+          load 6.45 s, 4,604 MB private / 4,137 MB WS; return to mp_lobby ready
+          in +6.02 s dedi / +12.08 s connected client with no signon state 3
+          stall, settling at 3,599 MB dedi / 4,481 MB client.
 [x] 11. Profile and fix server hitches when a player joins.
 [x] 12. Profile and fix server hitches when a player leaves.
 
@@ -79,10 +84,16 @@ Prediction
 Modding and isolation
 
 [x] 23. Automatically disable only the mods blocking a server join and retry.
-        Keep compatible mods enabled.
+        Keep compatible mods enabled. Verified live: client booted with
+        e2e_samesession_bad_weapons (1:72f9fb27a1d5fdea) and
+        e2e_samesession_compat (no manifest) against a 10:647bce54ef66601c
+        dedi; only bad_weapons was set to 0, compat stayed 1.
 [x] 24. Apply all mod changes, including dynamic weapon changes, without
         restarting the game. Verify that players can join after mods change
-        in the same game session.
+        in the same game session. Verified live in the same client PID: after
+        reject/auto-disable changed the roster from 1:72f9fb27a1d5fdea to
+        10:647bce54ef66601c, the client registered the 6 missing dynamic weapon
+        classes live, reconnected, and reached E_NMLOG_FULLY_CONNECTED.
 [x] 25. Support per-key KeyValues (KV) overrides instead of whole-file replacement.
         Cover playlists, weapon KeyValues and player class .set files.
 [x] 26. Add Squirrel hooks and extensions so multiple mods can change behavior
@@ -99,11 +110,14 @@ Map limits
 
 [x] 31. Increase the engine's world bounds so the entire Kings Canyon map
         fits at its original scale without cropping playable areas.
-        Runtime bounds are now [-32768, +65536] with 16-bit cell encoding and
-        MP-integral BitCoord; the CORE LegalOrigin/ClampToWorldspace clamps were
-        updated to match. The existing converted KC VPK was built offline with
-        symmetric 32760 clipping; regenerating the full map requires rerunning
-        the offline Apex converter with the asymmetric box.
+        Runtime bounds are now [-32768, +65536] with 16-bit cell encoding
+        (including client C_BaseGrenade/C_Missile constructors at 11 / 2048)
+        and 16-bit classic + MP-integral BitCoord across engine.dll,
+        server_local.dll, and client.dll (including Float_SkipProp +0x1E0D1E);
+        CORE LegalOrigin/ClampToWorldspace updated to match. Breaks wire
+        compatibility with unpatched builds.
+        Kings Canyon rebuilt offline with asymmetric bounds and 447,105
+        32-bit-wide static props (zero cluster files).
 
 Rendering backports
 

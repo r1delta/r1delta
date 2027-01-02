@@ -231,6 +231,9 @@ add_sources( SOURCE_GROUP "Static props"
     "staticprop_clutter_rule.cpp"
     "staticprop_clutter_rule.h"
     "r2look_propdraw_filter.h"
+    "wide_staticprops.cpp"
+    "wide_staticprops.h"
+    "wide_staticprops_core.h"
 )
 
 end_sources()

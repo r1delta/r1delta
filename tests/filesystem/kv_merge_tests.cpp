@@ -18,7 +18,8 @@ static void TestTargets()
 	Check(CanonicalTarget("tfoplaylists.txt", svCanonical) && svCanonical == "playlists.txt",
 		"tfoplaylists.txt aliases playlists.txt as an override target");
 	Check(IsOverrideTarget("scripts\\weapons\\mp_weapon_car.txt"), "weapon KeyValues are an override target");
-	Check(IsOverrideTarget("scripts\\weapons\\mp_weapon_car.ctx"), "weapon .ctx KeyValues are an override target");
+	Check(IsOverrideTarget("scripts\\mp_weapon_car.txt"), "fallback scripts/<weapon>.txt is an override target");
+	Check(!IsOverrideTarget("scripts\\weapons\\mp_weapon_car.ctx"), "encrypted .ctx weapon binaries are not KV targets");
 	Check(IsOverrideTarget("scripts\\players\\mp\\pilot_grunt.set"), "player class .set is an override target");
 	Check(IsOverrideTarget("scripts\\players\\mp\\titan_ctt.set"), "titan class .set is an override target");
 	Check(!IsOverrideTarget("scripts\\weapons\\nested\\mp_weapon_car.txt"), "nested weapon paths are not targets");
@@ -123,11 +124,56 @@ static void TestMalformed()
 		"reject a malformed base");
 }
 
+static void TestConditionalsAndRawPaths()
+{
+	const std::string svBase =
+		"\"WeaponData\"\n"
+		"{\n"
+		"\t\"viewmodel\"\t\"models\\weapons\\car\\ptpov_car.mdl\"\n"
+		"\t\"damage_near_value\"\t\"25\" [!$X360]\n"
+		"\t\"damage_near_value\"\t\"99\" [$DURANGO]\n"
+		"\t\"ConsoleBlock\" [$DURANGO]\n"
+		"\t{\n"
+		"\t\t\"bad\"\t\"1\"\n"
+		"\t}\n"
+		"\t\"LocalizedStrings\"\n"
+		"\t{\n"
+		"\t\t\"lang\"\t\"english\"\n"
+		"\t\t\"lang\"\t\"french\"\n"
+		"\t}\n"
+		"}\n";
+	const std::vector<std::string> vecPatches =
+	{
+		"\"WeaponData\"\n"
+		"{\n"
+		"\t\"damage_near_value\"\t\"30\"\n"
+		"\t\"LocalizedStrings\"\n"
+		"\t{\n"
+		"\t\t\"lang\"\t\"english_override\"\n"
+		"\t\t\"lang\"\t\"french_override\"\n"
+		"\t}\n"
+		"}\n"
+	};
+
+	std::string svMerged;
+	std::string svError;
+	Check(Apply(svBase, vecPatches, svMerged, svError), "merge weapon KV with conditionals, raw Windows paths, and duplicate siblings");
+	Check(svMerged.find("\"models\\weapons\\car\\ptpov_car.mdl\"") != std::string::npos,
+		"raw Windows backslash paths are not doubled");
+	Check(svMerged.find("\"damage_near_value\"\t\t\"30\"") != std::string::npos,
+		"PC conditional key merged cleanly");
+	Check(svMerged.find("ConsoleBlock") == std::string::npos, "false [$DURANGO] block skipped");
+	Check(svMerged.find("\"english_override\"") != std::string::npos
+		&& svMerged.find("\"french_override\"") != std::string::npos,
+		"duplicate sibling keys updated by occurrence");
+}
+
 void KvMerge_RunTests()
 {
 	TestTargets();
 	TestPlaylistMerge();
 	TestSetFileAndDirectives();
 	TestEscapesAndEmptyBase();
+	TestConditionalsAndRawPaths();
 	TestMalformed();
 }

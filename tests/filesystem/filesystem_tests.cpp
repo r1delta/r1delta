@@ -84,6 +84,7 @@ int main()
 		AddonImage_RunTests();
 		FileCache_RunTests();
 		KvMerge_RunTests();
+		R5Provider_RunTests();
 	}
 	catch (const std::exception& error)
 	{

@@ -53,6 +53,11 @@ void TestReasons()
 	Check(CL_ReasonIsTimeout("#DISCONNECT_TIMEDOUT") && CL_ReasonIsTimeout("Connection to server timed out")
 		&& !CL_ReasonIsTimeout("Disconnect by user.") && !CL_ReasonIsTimeout(""),
 		"accounthold: timeout reason detection");
+	Check(CL_ReasonIsUserDisconnect("Disconnect by user.")
+		&& CL_ReasonIsUserDisconnect("Disconnect: DISCONNECT BY USER.\n")
+		&& !CL_ReasonIsUserDisconnect("Server is full")
+		&& !CL_ReasonIsUserDisconnect(nullptr),
+		"accounthold: user disconnect reason detection");
 }
 
 void TestFirstJoinKeepsIdentity()
@@ -110,6 +115,14 @@ void TestStalenessAndLimits()
 	{
 		CAccountHoldEpisode episode;
 		episode.NoteTimeout(8, 0);
+		Check(CAccountHoldEpisode::OWN_TIMEOUT_WINDOW_MS == 180000,
+			"accounthold: hold window covers 3 minutes for server timeout + P2P reprobe");
+		Check(episode.OnHeldRefusal(kAccount, 150 * kSecond) == CAccountHoldEpisode::EVerdict::Recover,
+			"accounthold: refusal within 3-minute window recovers");
+	}
+	{
+		CAccountHoldEpisode episode;
+		episode.NoteTimeout(8, 0);
 		Check(episode.OnHeldRefusal(kAccount, CAccountHoldEpisode::OWN_TIMEOUT_WINDOW_MS + 1)
 			== CAccountHoldEpisode::EVerdict::NoEarlierConnection,
 			"accounthold: stale timeout no longer explains refusal");
@@ -143,6 +156,158 @@ void TestStalenessAndLimits()
 			"accounthold: non-numeric id is never rewritten");
 	}
 }
+
+void TestChallengeTimeoutAfterConnectPacket()
+{
+	const TestTarget_t server(3);
+
+	// Timeout at SIGNONSTATE_CHALLENGE (1) after C2S_CONNECT went out rotates:
+	// server marks the slot CONNECTED on C2S_CONNECT even if S2C_CONNACCEPT is lost.
+	{
+		CAccountHoldEpisode episode;
+		Check(!episode.BeginConnectAttempt(server.bytes, 10 * kSecond) && episode.ConnectPacketSent(),
+			"accounthold: connect packet marks attempt in flight");
+		episode.NoteTimeout(CAccountHoldEpisode::SIGNON_CHALLENGE, 25 * kSecond);
+		Check(!episode.ConnectPacketSent(),
+			"accounthold: timeout clears in-flight connect packet flag");
+		Check(episode.OnHeldRefusal(kAccount, 26 * kSecond) == CAccountHoldEpisode::EVerdict::Recover
+			&& episode.DerivedId() == kDerived,
+			"accounthold: signon-1 timeout after connect packet rotates");
+	}
+
+	// Timeout at SIGNONSTATE_NONE (0) never rotates even after a connect packet.
+	{
+		CAccountHoldEpisode episode;
+		episode.BeginConnectAttempt(server.bytes, 10 * kSecond);
+		episode.NoteTimeout(0, 20 * kSecond);
+		Check(episode.OnHeldRefusal(kAccount, 21 * kSecond) == CAccountHoldEpisode::EVerdict::NoEarlierConnection,
+			"accounthold: signon-0 timeout does not rotate");
+	}
+
+	// Explicit server reject clears in-flight flag so immediate cleanup cannot arm rotation.
+	{
+		CAccountHoldEpisode episode;
+		episode.BeginConnectAttempt(server.bytes, 10 * kSecond);
+		episode.NoteConnectRejected();
+		Check(!episode.ConnectPacketSent(),
+			"accounthold: connect rejection clears in-flight connect packet flag");
+		episode.NoteTimeout(CAccountHoldEpisode::SIGNON_CHALLENGE, 12 * kSecond);
+		Check(episode.OnHeldRefusal(kAccount, 13 * kSecond) == CAccountHoldEpisode::EVerdict::NoEarlierConnection,
+			"accounthold: signon-1 timeout after connect rejection does not rotate");
+	}
+
+	// After a stale timeout, another signon-1 timeout with NO new connect packet does not re-arm.
+	{
+		CAccountHoldEpisode episode;
+		episode.BeginConnectAttempt(server.bytes, 10 * kSecond);
+		episode.NoteTimeout(CAccountHoldEpisode::SIGNON_CHALLENGE, 20 * kSecond);
+		const uint64 nAfterWindow = 20 * kSecond + CAccountHoldEpisode::OWN_TIMEOUT_WINDOW_MS + 10 * kSecond;
+		episode.NoteTimeout(CAccountHoldEpisode::SIGNON_CHALLENGE, nAfterWindow);
+		Check(episode.OnHeldRefusal(kAccount, nAfterWindow + kSecond) == CAccountHoldEpisode::EVerdict::NoEarlierConnection,
+			"accounthold: signon-1 timeout without a new connect packet does not re-arm");
+	}
+}
+
+void TestVoluntaryDisconnectRecovery()
+{
+	const TestTarget_t server(5);
+
+	CAccountHoldEpisode episode;
+	episode.BeginConnectAttempt(server.bytes, 10 * kSecond);
+	episode.NoteLostConnection(12 * kSecond);
+	Check(!episode.ConnectPacketSent(),
+		"accounthold: lost connection clears in-flight connect packet flag");
+	Check(episode.OnHeldRefusal(kAccount, 15 * kSecond) == CAccountHoldEpisode::EVerdict::Recover
+		&& episode.DerivedId() == kDerived,
+		"accounthold: voluntary disconnect after connect allows rotation");
+
+	// Voluntary disconnect window also expires after OWN_TIMEOUT_WINDOW_MS.
+	CAccountHoldEpisode stale;
+	stale.NoteLostConnection(0);
+	Check(stale.OnHeldRefusal(kAccount, CAccountHoldEpisode::OWN_TIMEOUT_WINDOW_MS + 1)
+		== CAccountHoldEpisode::EVerdict::NoEarlierConnection,
+		"accounthold: stale voluntary disconnect does not rotate");
+}
+
+void TestLogicalServerIdentityAcrossP2PRoutes()
+{
+	const TestTarget_t routeTurn(1);
+	const TestTarget_t routeIroh(2);
+	const TestTarget_t routePunch(3);
+	const TestTarget_t otherServer(4);
+
+	// Same logical server key keeps derived id across different netadr_t routes and retry.
+	{
+		CAccountHoldEpisode episode;
+		episode.SetServerIdentity("203.0.113.10:37015");
+		episode.BeginConnectAttempt(routeTurn.bytes, 10 * kSecond);
+		episode.NoteTimeout(CAccountHoldEpisode::SIGNON_CHALLENGE, 20 * kSecond);
+		Check(episode.OnHeldRefusal(kAccount, 22 * kSecond) == CAccountHoldEpisode::EVerdict::Recover
+			&& episode.RetryPending(),
+			"accounthold: P2P server refusal arms pending retry");
+
+		// Re-stating the same logical server identity during retry preserves pending state.
+		episode.SetServerIdentity("203.0.113.10:37015");
+		Check(episode.RetryPending(),
+			"accounthold: same server identity keeps retry pending");
+
+		Check(!episode.BeginConnectAttempt(routeIroh.bytes, 25 * kSecond)
+			&& episode.Active() && !episode.RetryPending(),
+			"accounthold: retry on new P2P route netadr keeps derived id");
+		Check(!episode.BeginConnectAttempt(routePunch.bytes, 50 * kSecond) && episode.Active(),
+			"accounthold: subsequent P2P route switch with same server key keeps derived id");
+
+		// Switching to a genuinely different server key ends the episode and restores original id.
+		episode.SetServerIdentity("198.51.100.20:37015");
+		Check(episode.BeginConnectAttempt(otherServer.bytes, 55 * kSecond)
+			&& !episode.Active() && episode.OriginalId() == kAccount,
+			"accounthold: different server key ends episode and restores original id");
+	}
+
+	// Switching server key even while retry is pending ends the episode.
+	{
+		CAccountHoldEpisode episode;
+		episode.SetServerIdentity("server-a");
+		episode.NoteLostConnection(10 * kSecond);
+		Check(episode.OnHeldRefusal(kAccount, 12 * kSecond) == CAccountHoldEpisode::EVerdict::Recover,
+			"accounthold: armed episode on server-a");
+		episode.SetServerIdentity("server-b");
+		Check(episode.BeginConnectAttempt(otherServer.bytes, 14 * kSecond)
+			&& !episode.Active() && !episode.RetryPending() && episode.OriginalId() == kAccount,
+			"accounthold: switching to another server key cancels pending retry and restores id");
+	}
+
+	// Clearing server identity (direct connect) to a different target ends the episode.
+	{
+		CAccountHoldEpisode episode;
+		episode.SetServerIdentity("server-a");
+		episode.NoteTimeout(8, 10 * kSecond);
+		Check(episode.OnHeldRefusal(kAccount, 12 * kSecond) == CAccountHoldEpisode::EVerdict::Recover,
+			"accounthold: armed episode before direct connect switch");
+		Check(!episode.BeginConnectAttempt(routeTurn.bytes, 13 * kSecond),
+			"accounthold: retry keeps derived id");
+		episode.SetServerIdentity(nullptr);
+		Check(episode.BeginConnectAttempt(otherServer.bytes, 15 * kSecond)
+			&& !episode.Active() && episode.OriginalId() == kAccount,
+			"accounthold: cleared server identity with different target restores original id");
+	}
+
+	// Same server key restores original id once the hold window expires (even after a later disconnect).
+	{
+		CAccountHoldEpisode episode;
+		episode.SetServerIdentity("server-a");
+		episode.NoteTimeout(8, 10 * kSecond);
+		Check(episode.OnHeldRefusal(kAccount, 12 * kSecond) == CAccountHoldEpisode::EVerdict::Recover,
+			"accounthold: episode starts at t=10s hold");
+		Check(!episode.BeginConnectAttempt(routeTurn.bytes, 13 * kSecond),
+			"accounthold: retry connects with derived id");
+		const uint64 nAfterMatch = 10 * kSecond + CAccountHoldEpisode::OWN_TIMEOUT_WINDOW_MS + 60 * kSecond;
+		episode.NoteLostConnection(nAfterMatch);
+		Check(episode.BeginConnectAttempt(routeIroh.bytes, nAfterMatch + 2 * kSecond)
+			&& !episode.Active() && episode.OriginalId() == kAccount,
+			"accounthold: reconnect to same server after hold window expires restores original id");
+	}
+}
 }
 
 void AccountHold_RunTests()
@@ -152,4 +317,7 @@ void AccountHold_RunTests()
 	TestFirstJoinKeepsIdentity();
 	TestRecoveryAfterOwnTimeout();
 	TestStalenessAndLimits();
+	TestChallengeTimeoutAfterConnectPacket();
+	TestVoluntaryDisconnectRecovery();
+	TestLogicalServerIdentityAcrossP2PRoutes();
 }

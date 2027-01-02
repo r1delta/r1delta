@@ -5,15 +5,17 @@
 //=============================================================================//
 #include "core/stdafx.h"
 #include "filesystem/basefilesystem.h"
+#include "engine/audio/sound_main_client.h"
 #include "codecs/sound_cache.h"
 #include "codecs/sound_source.h"
 #include "codecs/sound_stream.h"
+#include "codecs/sound_stream_gate.h"
 
 // Read failures are reported up to this many times per session; the engine
 // keeps requesting a failing stream.
 constexpr int SOUND_STREAM_WARNING_BUDGET = 8;
 static std::atomic<int> s_nWarningBudget{ SOUND_STREAM_WARNING_BUDGET };
-
+static CSoundStreamGate s_StreamGate;
 struct SoundStreamJob_t
 {
 	std::shared_ptr<const SoundCacheEntry_t> m_pEntry;
@@ -82,6 +84,9 @@ static bool SoundStream_Decode(const SoundStreamJob_t& job, std::vector<FileAsyn
 //-----------------------------------------------------------------------------
 static void CALLBACK SoundStream_Run(PTP_CALLBACK_INSTANCE /*pInstance*/, void* const pContext)
 {
+	// Declared before pJob so pJob (and its SoundCacheEntry_t reference) is
+	// destroyed before EndJob() wakes a waiting Sound_Rebuild / S_Shutdown.
+	CSoundStreamGate::CScopedJob jobGuard(s_StreamGate);
 	const std::unique_ptr<SoundStreamJob_t> pJob(static_cast<SoundStreamJob_t*>(pContext));
 
 	std::vector<FileAsyncChunk_t> vecChunks;
@@ -98,9 +103,25 @@ static void CALLBACK SoundStream_Run(PTP_CALLBACK_INSTANCE /*pInstance*/, void* 
 	pJob->m_pFileSystem->CompleteDecodedRead(pJob->m_Request, &chunks, bOk ? FSASYNC_OK : FSASYNC_ERR_READING);
 }
 
+bool SoundStream_IsPaused()
+{
+	return s_StreamGate.IsPaused();
+}
+
+SoundStream_ScopedPause::SoundStream_ScopedPause()
+{
+	s_StreamGate.BeginPauseAndDrain();
+}
+
+SoundStream_ScopedPause::~SoundStream_ScopedPause()
+{
+	s_StreamGate.EndPause();
+}
+
 //-----------------------------------------------------------------------------
 // Purpose: supplies decoded PCM for the SDK's own sound-cache records.
-//          S_Shutdown waits for every accepted read to complete.
+//          S_Shutdown / Sound_Rebuild drain every accepted read through
+//          s_StreamGate before freeing the engine's stream buffer.
 //-----------------------------------------------------------------------------
 bool SoundStream_Read(CBaseFileSystem* const pFileSystem, const FileAsyncRequest_t& request)
 {
@@ -108,7 +129,20 @@ bool SoundStream_Read(CBaseFileSystem* const pFileSystem, const FileAsyncRequest
 	if (!pEntry)
 		return false;
 
+	// Refuse to touch request.pData if the stream buffer is torn down or
+	// currently being rebuilt. Complete synchronously with an error so the
+	// engine marks the slot failed (state 3) and does not fall through to the
+	// native Vorbis reader.
+	if (!g_ppStreamBuffer || !*g_ppStreamBuffer || !s_StreamGate.TryBeginJob())
+	{
+		FileAsyncChunkList_t emptyChunks = { nullptr, nullptr, nullptr };
+		pFileSystem->CompleteDecodedRead(request, &emptyChunks, FSASYNC_ERR_READING);
+		return true;
+	}
+
+	CSoundStreamGate::CScopedJob jobGuard(s_StreamGate);
 	SoundStreamJob_t* const pJob = new SoundStreamJob_t{ std::move(pEntry), request, pFileSystem };
+	jobGuard.Release();
 
 	// No pool thread: decode on the caller, which completes it too.
 	if (!TrySubmitThreadpoolCallback(&SoundStream_Run, pJob, nullptr))

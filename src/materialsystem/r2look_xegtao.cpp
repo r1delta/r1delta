@@ -68,7 +68,7 @@ enum Kind { kPrefilter, kNormals, kMain, kDenoise, kDenoiseLast, kDownsample, kU
 
 struct State {
     ComPtr<ID3D11Device> dev;
-    ComPtr<ID3D11SamplerState> samp;
+    ComPtr<ID3D11SamplerState> samp, sampLin;
     ComPtr<ID3D11Buffer> cbFull, cbHalf, cbSrcVp, cbSrcHalf;
     const ShaderPackSettings_t* pack = nullptr;
     std::map<uint32, ComPtr<ID3D11ComputeShader>> shaders;
@@ -81,7 +81,6 @@ bool fail(const std::string& s) { g.err = s; return false; }
 
 ComPtr<ID3D11ComputeShader> getShader(Kind kind, int quality, bool fp32)
 {
-    if (kind == kDownsample || kind == kUpsample) fp32 = false;
     if (kind != kMain) quality = 0;
     uint32 key = (uint32)kind | ((uint32)quality << 4) | ((uint32)fp32 << 8);
     auto it = g.shaders.find(key); if (it != g.shaders.end()) return it->second;
@@ -169,9 +168,9 @@ bool formatUavStore(DXGI_FORMAT f)
 
 void unbind(ID3D11DeviceContext* ctx)
 {
-    ID3D11ShaderResourceView* ns[3] = {}; ID3D11UnorderedAccessView* nu[5] = {}; ID3D11Buffer* nb[2] = {}; ID3D11SamplerState* nsamp[1] = {};
+    ID3D11ShaderResourceView* ns[3] = {}; ID3D11UnorderedAccessView* nu[5] = {}; ID3D11Buffer* nb[2] = {}; ID3D11SamplerState* nsamp[2] = {};
     ctx->CSSetShaderResources(0, 3, ns); ctx->CSSetUnorderedAccessViews(0, 5, nu, nullptr); ctx->CSSetConstantBuffers(0, 2, nb);
-    ctx->CSSetSamplers(0, 1, nsamp); ctx->CSSetShader(nullptr, nullptr, 0);
+    ctx->CSSetSamplers(0, 2, nsamp); ctx->CSSetShader(nullptr, nullptr, 0);
 }
 
 } // namespace
@@ -192,10 +191,12 @@ bool Init(ID3D11Device* device)
     for (DXGI_FORMAT f : need) if (!formatUavStore(f)) return fail("typed UAV store unsupported for DXGI format " + std::to_string((int)f));
     D3D11_SAMPLER_DESC sd = {}; sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT; sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP; sd.MaxLOD = D3D11_FLOAT32_MAX;
     if (FAILED(g.dev->CreateSamplerState(&sd, &g.samp))) return fail("CreateSamplerState failed");
+    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    if (FAILED(g.dev->CreateSamplerState(&sd, &g.sampLin))) return fail("CreateSamplerState(linear) failed");
     if (!makeCB(g.cbFull, sizeof(GTAOConstants)) || !makeCB(g.cbHalf, sizeof(GTAOConstants)) || !makeCB(g.cbSrcVp, sizeof(SourceConstants)) || !makeCB(g.cbSrcHalf, sizeof(SourceConstants))) return false;
-    // compile the default (fp16, all tiers) set now so that Render() never hitches
-    for (Kind k : { kPrefilter, kNormals, kDenoise, kDenoiseLast, kDownsample, kUpsample }) if (!getShader(k, 0, false)) return false;
-    for (int q = 0; q < 3; q++) if (!getShader(kMain, q, false)) return false;
+    // compile the default (fp32, all tiers) set now so that Render() never hitches
+    for (Kind k : { kPrefilter, kNormals, kDenoise, kDenoiseLast, kDownsample, kUpsample }) if (!getShader(k, 0, true)) return false;
+    for (int q = 0; q < 3; q++) if (!getShader(kMain, q, true)) return false;
     g.err.clear(); return true;
 }
 
@@ -231,20 +232,20 @@ bool Render(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* depthSrv, const 
     if (half) { ctx->UpdateSubresource(g.cbHalf.Get(), 0, nullptr, &ch, 0, 0); ctx->UpdateSubresource(g.cbSrcHalf.Get(), 0, nullptr, &shf, 0, 0); }
 
     auto csPre = getShader(kPrefilter, 0, fp32), csNrm = getShader(kNormals, 0, fp32), csMain = getShader(kMain, quality, fp32), csDen = getShader(kDenoise, 0, fp32),
-         csLast = getShader(kDenoiseLast, 0, fp32), csDown = getShader(kDownsample, 0, false), csUp = getShader(kUpsample, 0, false);
+         csLast = getShader(kDenoiseLast, 0, fp32), csDown = getShader(kDownsample, 0, fp32), csUp = getShader(kUpsample, 0, fp32);
     if (!csPre || !csNrm || !csMain || !csDen || !csLast || !csDown || !csUp) return false;
 
     auto groups = [](int n, int d) { return (UINT)((n + d - 1) / d); };
     ID3D11Buffer* cbs[2];
     auto setCbs = [&](ID3D11Buffer* b0, ID3D11Buffer* b1) { cbs[0] = b0; cbs[1] = b1; ctx->CSSetConstantBuffers(0, 2, cbs); };
-    ID3D11SamplerState* samp = g.samp.Get(); ctx->CSSetSamplers(0, 1, &samp);
+    ID3D11SamplerState* samps[2] = { g.samp.Get(), g.sampLin.Get() }; ctx->CSSetSamplers(0, 2, samps);
     ID3D11Buffer* aB0 = half ? g.cbHalf.Get() : g.cbFull.Get(); ID3D11Buffer* aB1 = half ? g.cbSrcHalf.Get() : g.cbSrcVp.Get();   // AO-resolution constants
     ID3D11ShaderResourceView* aoDepthSrv = half ? g.halfDepth.srv.Get() : depthSrv;
 
     if (half) {   // 0. downsample the viewport region of the depth texture
         setCbs(g.cbFull.Get(), g.cbSrcVp.Get()); ctx->CSSetShader(csDown.Get(), nullptr, 0); ctx->CSSetShaderResources(0, 1, &depthSrv);
         ID3D11UnorderedAccessView* u = g.halfDepth.uav[0].Get(); ctx->CSSetUnorderedAccessViews(0, 1, &u, nullptr); ctx->Dispatch(groups(aw, 8), groups(ah, 8), 1); unbind(ctx);
-        ctx->CSSetSamplers(0, 1, &samp);
+        ctx->CSSetSamplers(0, 2, samps);
     }
     {   // 1. normals from depth
         setCbs(aB0, aB1); ctx->CSSetShader(csNrm.Get(), nullptr, 0); ctx->CSSetShaderResources(0, 1, &aoDepthSrv);

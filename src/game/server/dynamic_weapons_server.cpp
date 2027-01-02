@@ -8,6 +8,9 @@
 #include "core/init.h"
 #include "engine/filesystem_engine.h"
 #include "engine/baseserver.h"
+#include "filesystem/addonmanager.h"
+#include "filesystem/basefilesystem.h"
+#include "filesystem/filecache.h"
 #include "inetchannel.h"
 #include "game/server/dynamic_weapons_server.h"
 #include "game/server/util_server.h"
@@ -33,7 +36,24 @@ static SendProp* g_pServerProjectileTrailWeaponIdProp;
 static void(*v_CGameServer__AssignClassIds)(void* pServerGameDLL);
 static void** g_ppLocalServerGameDLL;
 static void** g_ppMultiServerGameDLL;
+// server_local.dll weapon KV cache (g_WeaponInfoDict / ResetWeaponInfoEntry / weapon_reparse_server)
+static void(*v_ServerWeaponInfo_ResetEntry)(void* pInfo);
+static void(*v_ServerWeapon_Reparse)();
+static void** g_ppServerGameRules;            // server_local.dll + 0xC31140
+static void*** g_pppServerWeaponInfoBase;     // server_local.dll + 0xB6B588
+static uint16* g_pnServerWeaponInfoCount;     // server_local.dll + 0xB6B5A2 (WORD1(qword_180B6B5A0))
+static uint8* g_pbServerWeaponSpringsParsed;  // server_local.dll + 0xC4216F
+static int* g_pnServerWeaponSpringsCount;     // server_local.dll + 0xC42304
+static uint64 s_nServerWeaponCacheRevision = 0;
+static uint64 s_nServerWeaponCacheStamp = 0;
 #include "game/shared/dynamic_weapons.h"
+
+constexpr size_t SERVER_WEAPON_INFO_PARSED_OFFSET = 0x0A;
+constexpr size_t SERVER_WEAPON_INFO_HUD_LOADED_OFFSET = 0x0B;
+constexpr size_t SERVER_WEAPON_INFO_PRECACHED_OFFSET = 0x0C;
+constexpr size_t SERVER_WEAPON_INFO_CLASSNAME_OFFSET = 0x0D;
+constexpr uint64 SERVER_WEAPON_STAMP_FNV_OFFSET = 14695981039346656037ULL;
+constexpr uint64 SERVER_WEAPON_STAMP_FNV_PRIME = 1099511628211ULL;
 
 #include <algorithm>
 #include <memory>
@@ -569,6 +589,157 @@ static void ServerWeapon_ReconcileConnectedClients(const DynamicWeaponsRoster_t&
 	}
 }
 
+static void ServerWeapon_HashU64(uint64& nHash, const uint64 nValue)
+{
+	nHash ^= nValue;
+	nHash *= SERVER_WEAPON_STAMP_FNV_PRIME;
+}
+
+static void ServerWeapon_HashString(uint64& nHash, const char* const pszText)
+{
+	if (!pszText)
+		return;
+
+	for (const unsigned char* p = reinterpret_cast<const unsigned char*>(pszText); *p; ++p)
+	{
+		nHash ^= *p;
+		nHash *= SERVER_WEAPON_STAMP_FNV_PRIME;
+	}
+}
+
+static void ServerWeapon_HashFileStamp(uint64& nHash, const char* const pszRelativePath)
+{
+	ServerWeapon_HashString(nHash, pszRelativePath);
+
+	char szNorm[MODFILE_MAX_PATH];
+	char szResolved[MODFILE_MAX_PATH];
+	if (CModFileCache::NormalizePath(pszRelativePath, szNorm, sizeof(szNorm)) > 0
+		&& ModFileCache().Resolve(szNorm, szResolved, sizeof(szResolved)))
+	{
+		WIN32_FILE_ATTRIBUTE_DATA attr = {};
+		if (GetFileAttributesExA(szResolved, GetFileExInfoStandard, &attr))
+		{
+			const uint64 nTime = (static_cast<uint64>(attr.ftLastWriteTime.dwHighDateTime) << 32)
+				| static_cast<uint64>(attr.ftLastWriteTime.dwLowDateTime);
+			const uint64 nSize = (static_cast<uint64>(attr.nFileSizeHigh) << 32)
+				| static_cast<uint64>(attr.nFileSizeLow);
+			ServerWeapon_HashU64(nHash, nTime);
+			ServerWeapon_HashU64(nHash, nSize);
+		}
+	}
+
+	if (g_pFullFileSystem)
+	{
+		const int64 nFsSize = g_pFullFileSystem->Size(pszRelativePath, "GAME");
+		if (nFsSize >= 0)
+			ServerWeapon_HashU64(nHash, static_cast<uint64>(nFsSize));
+	}
+}
+
+static void ServerWeapon_HashWeaponScriptStamp(uint64& nHash, const char* const pszWeaponName)
+{
+	if (!pszWeaponName || !pszWeaponName[0])
+		return;
+
+	char szPath[MODFILE_MAX_PATH];
+	snprintf(szPath, sizeof(szPath), "scripts/weapons/%s.txt", pszWeaponName);
+	ServerWeapon_HashFileStamp(nHash, szPath);
+
+	snprintf(szPath, sizeof(szPath), "overrides/scripts/weapons/%s.txt", pszWeaponName);
+	ServerWeapon_HashFileStamp(nHash, szPath);
+
+	snprintf(szPath, sizeof(szPath), "scripts/weapons/%s.ctx", pszWeaponName);
+	ServerWeapon_HashFileStamp(nHash, szPath);
+}
+
+static uint64 ServerWeapon_ComputeContentStamp(const DynamicWeaponsRoster_t* const pRoster)
+{
+	uint64 nHash = SERVER_WEAPON_STAMP_FNV_OFFSET;
+	ServerWeapon_HashU64(nHash, Addons_GetRevision());
+
+	if (pRoster)
+		ServerWeapon_HashString(nHash, pRoster->m_Token.c_str());
+
+	ServerWeapon_HashFileStamp(nHash, "scripts/weapon_manifest.txt");
+	ServerWeapon_HashFileStamp(nHash, "scripts/weapons/springs.txt");
+
+	if (g_pppServerWeaponInfoBase && g_pnServerWeaponInfoCount)
+	{
+		void** const pEntries = *g_pppServerWeaponInfoBase;
+		const uint16 nCount = *g_pnServerWeaponInfoCount;
+		for (uint16 i = 0; pEntries && i < nCount; ++i)
+		{
+			const uint8* const pInfo = static_cast<const uint8*>(pEntries[3u * i + 2u]);
+			if (pInfo && pInfo[SERVER_WEAPON_INFO_CLASSNAME_OFFSET] != 0)
+				ServerWeapon_HashWeaponScriptStamp(nHash, reinterpret_cast<const char*>(pInfo + SERVER_WEAPON_INFO_CLASSNAME_OFFSET));
+		}
+	}
+
+	if (pRoster)
+	{
+		for (const std::string& svName : pRoster->m_Names)
+			ServerWeapon_HashWeaponScriptStamp(nHash, svName.c_str());
+	}
+
+	return nHash;
+}
+
+static void ServerWeapon_InvalidateWeaponInfoCache(const uint64 nNewStamp)
+{
+	if (!g_pppServerWeaponInfoBase || !g_pnServerWeaponInfoCount)
+		return;
+
+	void** const pEntries = *g_pppServerWeaponInfoBase;
+	const uint16 nCount = *g_pnServerWeaponInfoCount;
+	const bool bCanReparseLive = g_ppServerGameRules && *g_ppServerGameRules && v_ServerWeapon_Reparse;
+
+	if (pEntries && nCount > 0)
+	{
+		for (uint16 i = 0; i < nCount; ++i)
+		{
+			uint8* const pInfo = static_cast<uint8*>(pEntries[3u * i + 2u]);
+			if (!pInfo)
+				continue;
+			if (!bCanReparseLive && v_ServerWeaponInfo_ResetEntry)
+				v_ServerWeaponInfo_ResetEntry(pInfo);
+			pInfo[SERVER_WEAPON_INFO_PARSED_OFFSET] = 0;
+			pInfo[SERVER_WEAPON_INFO_HUD_LOADED_OFFSET] = 0;
+			pInfo[SERVER_WEAPON_INFO_PRECACHED_OFFSET] = 0;
+		}
+	}
+
+	if (bCanReparseLive)
+	{
+		v_ServerWeapon_Reparse();
+	}
+	else
+	{
+		if (g_pnServerWeaponSpringsCount)
+			*g_pnServerWeaponSpringsCount = 0;
+		if (g_pbServerWeaponSpringsParsed)
+			*g_pbServerWeaponSpringsParsed = 0;
+	}
+
+	s_nServerWeaponCacheRevision = Addons_GetRevision();
+	s_nServerWeaponCacheStamp = nNewStamp;
+}
+
+bool DynamicWeapons_ValidateServerRoster()
+{
+	std::lock_guard<std::mutex> lock(s_ServerMutex);
+	if (!s_bServerRegistered)
+		return true;
+
+	DynamicWeaponsRoster_t roster;
+	std::string svError;
+	if (!DynamicWeapons_ReadRoster(roster, svError))
+	{
+		Warning(eDLL_T::SERVER, "R1Delta dynamic weapons: %s; the map is not loaded\n", svError.c_str());
+		return false;
+	}
+	return true;
+}
+
 bool DynamicWeapons_PrepareServerGame(const bool /*bServerDead*/)
 {
 	bool bChanged = false;
@@ -611,6 +782,10 @@ bool DynamicWeapons_PrepareServerGame(const bool /*bServerDead*/)
 			Msg(eDLL_T::SERVER, "R1Delta dynamic weapons: this game's weapon roster: %zu classes (%s)\n", roster.m_Names.size(), roster.m_Token.c_str());
 	}
 
+	const uint64 nStamp = ServerWeapon_ComputeContentStamp(&roster);
+	if (s_nServerWeaponCacheRevision != Addons_GetRevision() || s_nServerWeaponCacheStamp != nStamp)
+		ServerWeapon_InvalidateWeaponInfoCache(nStamp);
+
 	// What SV_InitGameDLL (engine.dll 0x150960) does once: number the classes
 	// again, now with the new ones (the list is sorted by name, so later IDs
 	// shift); CGameServer::SpawnServer copies the count and its bit width
@@ -645,6 +820,8 @@ static void ServerWeapon_OnAddonsChanged()
 		Msg(eDLL_T::SERVER, "R1Delta dynamic weapons: the addon selection changed; the next game applies the new weapon roster\n");
 		return;
 	}
+
+	ServerWeapon_InvalidateWeaponInfoCache(ServerWeapon_ComputeContentStamp(nullptr));
 
 	bool bChanged = false;
 	DynamicWeaponsRoster_t roster;
@@ -705,8 +882,30 @@ ON_DLL_LOAD("server_local.dll", DynamicWeaponServerBindings, [](CModule& module)
 	// before their SendPropInt calls.
 	g_pServerProjectileWeaponIdProp = Module_CheckedRVA(module, 0x59EF1A, "48 8D 0D 8F DB 90 00").ResolveRelativeAddress(3, 7).RCast<SendProp*>();
 	g_pServerProjectileTrailWeaponIdProp = Module_CheckedRVA(module, 0x5A0BAB, "48 8D 0D 56 C4 90 00").ResolveRelativeAddress(3, 7).RCast<SendProp*>();
+	Module_CheckedRVA(module, 0x62D450, "40 53 48 83 EC 20 48 8B 91 08 02 00 00 48 8B D9 48 85 D2 74").GetPtr(v_ServerWeaponInfo_ResetEntry);
+	Module_CheckedRVA(module, 0x630EC0, "48 83 EC 38 48 83 3D 74 02 60 00 00 0F 84 33 01 00 00 48 89 7C 24 30 B1").GetPtr(v_ServerWeapon_Reparse);
+	g_ppServerGameRules = module.Offset(0xC31140).RCast<void**>();
+	g_pppServerWeaponInfoBase = module.Offset(0xB6B588).RCast<void***>();
+	g_pnServerWeaponInfoCount = module.Offset(0xB6B5A2).RCast<uint16*>();
+	g_pbServerWeaponSpringsParsed = module.Offset(0xC4216F).RCast<uint8*>();
+	g_pnServerWeaponSpringsCount = module.Offset(0xC42304).RCast<int*>();
+	s_nServerWeaponCacheRevision = Addons_GetRevision();
+	s_nServerWeaponCacheStamp = 0;
 	s_ServerRegistry = { "server", g_pServerWeaponRegistry, v_ServerWeaponRegistry__Insert, v_ServerCrt_strdup };
 	FileSystem_AddAddonsChangedCallback(&ServerWeapon_OnAddonsChanged);
+});
+
+// Deferred post-teardown roster sync: runs inside CGameServer::SpawnServer right
+// after CGameServer::Clear() tears down the old level and right before SpawnServer
+// copies m_nServerClasses (engine.dll+0x153695), so ServerClass unlinking/renumbering
+// never mutates class IDs while live entities from the previous level still exist.
+DECLARE_HOOK(DynamicWeapons_PostServerClearSync,
+	"engine.dll + 0x14FCB0 : 48 83 EC 28 80 3D BB F7 19 02 00 0F 84 93 00 00 00 48 8B 0D A8 B9 1A 02",
+	[](auto& hook) -> char
+{
+	const char nRes = hook.Original();
+	DynamicWeapons_PrepareServerGame(true);
+	return nRes;
 });
 
 ON_DLL_LOAD("engine.dll", DynamicWeaponServerEngineBindings, [](CModule& module)

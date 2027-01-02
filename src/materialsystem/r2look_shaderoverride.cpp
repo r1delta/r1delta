@@ -19,8 +19,9 @@
 #include "materialsystem/r1content_shadercombos.h"
 #include "materialsystem/shaderpacks.h"
 #include "materialsystem/r2look_shaderoverride.h"
+#include "materialsystem/r2look_water_depth.h"
+#include "materialsystem/shaderapidx11/shaderdevicedx11.h"
 #include "materialsystem/IShader.h"
-
 #include <set>
 
 // Selector output (pComboOut).
@@ -77,18 +78,33 @@ constexpr int LMG_PACK_MARKER = 7701;                // $treesway 7701: converte
 // $detailColor2 = layer 2, $detailScale = [scale base, scale layer 2]); A, B = 0 none, 1 mod2x, 2 Apex overlay (R2_DETAIL in the LMG source)
 constexpr int LMG_DETAIL_MARKER = 7710;
 constexpr int LMG_DETAIL_MARKER_COUNT = 9;
+constexpr int LMG_EMISSIVE_MARKER = 7720;            // $treesway 7720: world HDR emissive packed in $detailColor (t4) with scale in $detailScale.x
+constexpr int R2_WATER_OPAQUE_MARKER = 7730;         // $treesway 7730: reflective water (dual-scroll normals, Schlick Fresnel, GGX sun sparkle)
+constexpr int R2_WATER_DEPTH_MARKER = 7731;          // $treesway 7731: translucent depth-blend water (above + scene-depth t30 edge fade & absorption)
+constexpr int LMG_DETAIL_WATER_MARKER = 7740;        // $treesway 7740 + 3*A + B: two-layer detail + water on layer 2 (mud-to-water blends)
+constexpr int LMG_DETAIL_PACK_MARKER = 7750;         // $treesway 7750 + 3*A + B: two-layer detail + AO/cavity packed in $blendModulateTexture (b/a)
+constexpr int VLG_FOLIAGE_MARKER = 7760;             // $treesway 7760: alpha-tested foliage / thin fabric with wrap-diffuse + backlit sun transmittance
+constexpr int VLG_FOLIAGE_PACK_MARKER = 7761;        // $treesway 7761: foliage + AO/cavity packed in $detailColor (t4)
 
 // VertexLitGeneric (R1-layout static ids after VR1ContentShaderCombos).
 constexpr uint32 VLG_STOCK_DYNAMIC_COMBOS = 36;
 constexpr uint32 VLG_VERTEX_STATIC_STRIDE = 48;
-constexpr uint32 VLG_MAX_VERTEX_STATIC = 3;
+constexpr uint32 VLG_MAX_VERTEX_STATIC = 7;          // 0..3 plain/vc/va, 4..7 + detail UV (TEXCOORD0.zw)
 constexpr uint32 VLG_ARRAY_BIT = 0x4000;
 constexpr uint32 VLG_DITHER_BIT = 0x8000;
-constexpr uint32 VLG_STATIC_PLAIN = 4180;
-constexpr uint32 VLG_STATIC_SELFILLUM = 4212;
-constexpr uint32 VLG_STATIC_ALPHATEST_ENV = 135252;
+constexpr uint32 VLG_ALPHATEST_BIT = 0x20000;        // bit 17 in R1 layout
+constexpr uint32 VLG_DETAIL_BIT = 0x1;
+constexpr uint32 VLG_ENV_BIT = 0x4;
+constexpr uint32 VLG_BUMP_BIT = 0x10;
+constexpr uint32 VLG_SELFILLUM_BIT = 0x20;
+constexpr uint32 VLG_SPEC_BIT = 0x40;
+constexpr uint32 VLG_VCOL_TINT_BIT = 0x100;          // $vertColorIsTint (v5[45] != 0)
+constexpr uint32 VLG_BASE_STATIC = 0x1000;           // 4096 (v53 = 32 -> 4096)
+constexpr uint32 VLG_ALLOWED_FEATURE_MASK =
+	VLG_DETAIL_BIT | VLG_ENV_BIT | VLG_BUMP_BIT | VLG_SELFILLUM_BIT | VLG_SPEC_BIT | VLG_VCOL_TINT_BIT | VLG_ALPHATEST_BIT;
 constexpr size_t VLG_FLAGS2 = 4;
 constexpr uint32 VLG_FLAGS2_REJECT = 0x2000000;
+constexpr size_t VLG_TREESWAY = 24;
 constexpr size_t VLG_BASETEXTURE = 32;
 constexpr size_t VLG_DETAIL = 88;
 constexpr size_t VLG_DETAIL2 = 96;
@@ -100,7 +116,6 @@ constexpr size_t VLG_LIGHTWARP = 200;
 constexpr size_t VLG_SELFILLUMMASK = 208;
 constexpr size_t VLG_REJECT_TEXTURES[] = { 216, 224, 232, 240 };
 constexpr size_t VLG_REFLECTIONTINT = 248;
-
 // UnlitTwoTexture: dword 51 of the parameter block is $godrayMinFadeDist, which
 // the class ignores while $godray is 0; 7700 + id selects an override.
 constexpr int UT2_MARKER_DWORD = 51;
@@ -166,19 +181,30 @@ static const char* R2LookShaderOverride_StableName(const std::string& svName)
 struct R2LookLmgFeatures_t
 {
 	int nStaticIndex = 0;   // 0 single layer, 1 + detail UV, 2 two layers, 3 two layers + detail UV, 4 two layers + detail normals,
-	                        // 5 / 6 detail layers + $blendLayer2Transform (blend mask at the base / layer-2 UV; R2_DETAIL only)
+	                        // 5 / 6 detail layers + $blendLayer2Transform (blend mask at base / layer-2 UV; R2_DETAIL),
+	                        // 7 two layers + $blendLayer2Transform without detail UV (TEXCOORD1.xy = layer-2 UV)
 	int nEnv = 0;           // 0 none, 1 $envmap, 2 $envmap with $envmapLightScale > 0
+	bool bBump = true;      // $bumpmap present (0 = geometric normal only)
+	bool bSpec = true;      // $reflectionTint present
 	bool bAlphaTest = false;
 	bool bPack = false;
+	bool bDetailSingle = false; // single-layer stock $detailColor (t4)
+	bool bEmissive = false;     // world HDR emissive in $detailColor (t4)
+	bool bMaskL2Static7 = false;
+	int nWater = 0;         // 0 none, 1 reflective water, 2 depth-blend translucent water
 	bool bArray = false;    // shadow-array statics (t7 light shadow maps)
 	int nDetailA = -1;      // detail layers (R2_DETAIL): mode of the R1 base layer's detail, -1 = no detail layers
 	int nDetailB = 0;       // mode of layer 2's detail (0 none, 1 mod2x, 2 Apex overlay)
 };
 
+static bool R2LookShaderOverride_IsDepthWaterMarker(const int nTreeSway)
+{
+	return nTreeSway == R2_WATER_DEPTH_MARKER;
+}
+
 //-----------------------------------------------------------------------------
-// Purpose: 0 when a LightmappedGeneric snapshot has exactly the inputs the
-//          replica declares, otherwise the reason code of the first failed
-//          condition
+// Purpose: 0 when a LightmappedGeneric snapshot has inputs the replica handles,
+//          otherwise the reason code of the first failed condition
 //-----------------------------------------------------------------------------
 static int R2LookShaderOverride_LmgEligible(const unsigned char* const pParams, void* const pComboOut, const bool bAllowPack, const bool bAllowDetail, R2LookLmgFeatures_t& features)
 {
@@ -202,75 +228,147 @@ static int R2LookShaderOverride_LmgEligible(const unsigned char* const pParams, 
 		return 3;
 
 	// Vertex combo / 2 = 2 * bump + 3 * detail + 6 * x, x bits 8, 16, 32 =
-	// TEXCOORD1 as float4 ($blendLayer2Transform is not the identity: zw = layer-2 UV, xy = detail UV), COLOR1 outputs
-	// (TFO 0x7B1C0: v49, v52, v60; vertex shader statics 17 / 65 read: TEXCOORD1.xy = base UV * $detailScale, .zw = M * mesh UV + t).
+	// TEXCOORD1 ($blendLayer2Transform non-identity), COLOR1 outputs (TFO 0x7B1C0).
 	const uint32 nVertexCombo = R2LookComboOut<uint32>(pComboOut, COMBO_OUT_VERTEX_SHADER_INDEX) / LMG_VERTEX_COMBO_STRIDE;
-	if (nVertexCombo % 6 != 2 && nVertexCombo % 6 != 5)
+	const uint32 nVertMod = nVertexCombo % 6;
+	if (nVertMod != 0 && nVertMod != 2 && nVertMod != 3 && nVertMod != 5)
 		return 4;
 	if ((nVertexCombo / 6) & (16 | 32))
 		return 3;
+	const bool bVertBump = (nVertMod == 2 || nVertMod == 5);
 	const bool bLayer2Uv = ((nVertexCombo / 6) & 8) != 0;
-	const bool bDetailUv = nVertexCombo % 6 == 5;
+	const bool bDetailUv = (nVertMod == 3 || nVertMod == 5);
 
-	if (!R2LookParamSet(pParams, LMG_BASETEXTURE) || !R2LookParamSet(pParams, LMG_BUMPMAP) || !R2LookParamSet(pParams, LMG_REFLECTIONTINT))
+	const bool bHasBase = R2LookParamSet(pParams, LMG_BASETEXTURE);
+	const bool bHasBump = R2LookParamSet(pParams, LMG_BUMPMAP);
+	const bool bHasSpec = R2LookParamSet(pParams, LMG_REFLECTIONTINT);
+	if (!bHasBase || (bHasBump != bVertBump))
 		return 5;
 
 	const bool bLayered = R2LookParamSet(pParams, LMG_REFLECTIONTINT2) || R2LookParamSet(pParams, LMG_BUMPMAP2)
 		|| R2LookParamSet(pParams, LMG_BASETEXTURE2) || R2LookParamSet(pParams, LMG_BLENDMODULATE);
-	if (bLayered && !(R2LookParamSet(pParams, LMG_REFLECTIONTINT2) && R2LookParamSet(pParams, LMG_BUMPMAP2)
-		&& R2LookParamSet(pParams, LMG_BASETEXTURE2) && R2LookParamSet(pParams, LMG_BLENDMODULATE)))
+	if (bLayered)
 	{
-		return 6;
+		if (!R2LookParamSet(pParams, LMG_BASETEXTURE2) || !R2LookParamSet(pParams, LMG_BLENDMODULATE))
+			return 6;
+		if (!bHasBump || !R2LookParamSet(pParams, LMG_BUMPMAP2))
+			return 6;
+		if (bHasSpec != R2LookParamSet(pParams, LMG_REFLECTIONTINT2))
+			return 6;
 	}
 
-	// Detail textures count only with a non-zero mode (the selector ignores them otherwise). Two detail colours on a layered
-	// material are drawn only for the converter's detail marker (R2_DETAIL), which also allows a $blendLayer2Transform.
+	// Decode $treesway converter markers.
+	const int nTreeSway = R2LookParam<int>(pParams, LMG_TREESWAY);
 	const bool bDetailColor = R2LookParamSet(pParams, LMG_DETAILCOLOR) && R2LookParam<uint32>(pParams, LMG_DETAILCOLOR_MODE) != 0;
 	const bool bDetailColor2 = R2LookParamSet(pParams, LMG_DETAILCOLOR2) && R2LookParam<uint32>(pParams, LMG_DETAILCOLOR2_MODE) != 0;
-	const int nDetailMarker = R2LookParam<int>(pParams, LMG_TREESWAY) - LMG_DETAIL_MARKER;
-	const bool bDetailLayers = bAllowDetail && bLayered && bDetailColor && bDetailColor2 && bDetailUv
-		&& nDetailMarker >= 1 && nDetailMarker < LMG_DETAIL_MARKER_COUNT;
+	const bool bEmissiveMarker = (nTreeSway == LMG_EMISSIVE_MARKER) && bDetailColor && !bDetailColor2;
+
+	int nDetailMarker = -1;
+	int nWater = 0;
+	bool bDetailPack = false;
+	if (nTreeSway >= LMG_DETAIL_MARKER + 1 && nTreeSway < LMG_DETAIL_MARKER + LMG_DETAIL_MARKER_COUNT)
+	{
+		nDetailMarker = nTreeSway - LMG_DETAIL_MARKER;
+	}
+	else if (nTreeSway >= LMG_DETAIL_WATER_MARKER + 1 && nTreeSway < LMG_DETAIL_WATER_MARKER + LMG_DETAIL_MARKER_COUNT)
+	{
+		nDetailMarker = nTreeSway - LMG_DETAIL_WATER_MARKER;
+		nWater = 1;
+	}
+	else if (nTreeSway >= LMG_DETAIL_PACK_MARKER + 1 && nTreeSway < LMG_DETAIL_PACK_MARKER + LMG_DETAIL_MARKER_COUNT)
+	{
+		nDetailMarker = nTreeSway - LMG_DETAIL_PACK_MARKER;
+		bDetailPack = true;
+	}
+	else if (nTreeSway == R2_WATER_OPAQUE_MARKER)
+	{
+		nWater = 1;
+	}
+	else if (nTreeSway == R2_WATER_DEPTH_MARKER)
+	{
+		nWater = 2;
+	}
+
+	const bool bDetailLayers = bAllowDetail && bLayered && bDetailColor && bDetailColor2 && bDetailUv && nDetailMarker >= 1;
 	if ((bDetailColor2 && !bDetailLayers) || (R2LookParamSet(pParams, LMG_DETAILNORMAL2) && R2LookParam<uint32>(pParams, LMG_DETAILNORMAL2_MODE) != 0))
 		return 6;
 
 	const bool bDetailNormal = R2LookParamSet(pParams, LMG_DETAILNORMAL) && R2LookParam<uint32>(pParams, LMG_DETAILNORMAL_MODE) != 0;
-	if (bDetailNormal && (!bLayered || !bDetailUv || bDetailLayers))
+	if (bDetailNormal && (!bLayered || !bDetailUv || bDetailLayers || !bHasSpec))
 		return 6;
-	if (bLayer2Uv && !bDetailLayers)
+	if (bLayer2Uv && (!bLayered || bDetailNormal))
 		return 3;
 
 	bool bPack = false;
+	bool bDetailSingle = false;
 	if (bLayered)
 	{
-		if (bDetailColor && !bDetailLayers)
+		if (bDetailColor && !bDetailLayers && !bEmissiveMarker)
 			return 8;
-		bPack = bAllowPack && !bDetailLayers && R2LookParam<int>(pParams, LMG_TREESWAY) == LMG_PACK_MARKER;
+		bPack = bAllowPack && ((!bDetailLayers && nTreeSway == LMG_PACK_MARKER) || (bDetailLayers && bDetailPack));
 	}
 	else if (bDetailColor)
 	{
-		// A stock detail colour (Titanfall 1 maps) is not reproduced; only r2tex's AO / cavity carrier (marked) is drawn by the uber shader.
-		if (!bAllowPack || R2LookParam<int>(pParams, LMG_TREESWAY) != LMG_PACK_MARKER)
+		if (bEmissiveMarker)
+		{
+			// t4 carries world HDR emissive texture
+		}
+		else if (bAllowPack && nTreeSway == LMG_PACK_MARKER)
+		{
+			bPack = true;
+		}
+		else if (bDetailUv && R2LookParam<uint32>(pParams, LMG_DETAILCOLOR_MODE) == 1)
+		{
+			// Single-layer mod2x detail color (e.g. chalk rock / sand / painted metal)
+			bDetailSingle = true;
+		}
+		else
+		{
 			return 8;
-		bPack = true;
+		}
 	}
 
 	int nEnv = 0;
-	if (R2LookParamSet(pParams, LMG_ENVMAP))
+	if (bHasSpec && R2LookParamSet(pParams, LMG_ENVMAP))
 	{
 		const float flLightScale = R2LookParam<float>(pParams, LMG_ENVMAP_LIGHTSCALE);
 		const float flLightScale2 = R2LookParam<float>(pParams, LMG_ENVMAP_LIGHTSCALE2);
 		nEnv = (flLightScale > 0.0f || (bLayered && flLightScale2 > 0.0f)) ? 2 : 1;
 	}
 
-	features.nStaticIndex = bLayered ? (bDetailNormal ? 4 : bLayer2Uv ? (R2LookParam<int>(pParams, LMG_BLENDMODULATE_USELAYER2) != 0 ? 6 : 5) : bDetailUv ? 3 : 2) : (bDetailUv ? 1 : 0);
+	const bool bMaskL2 = R2LookParam<int>(pParams, LMG_BLENDMODULATE_USELAYER2) != 0;
+	if (bLayered)
+	{
+		if (bDetailNormal)
+			features.nStaticIndex = 4;
+		else if (bLayer2Uv && bDetailUv)
+			features.nStaticIndex = bMaskL2 ? 6 : 5;
+		else if (bLayer2Uv)
+			features.nStaticIndex = 7;
+		else if (bDetailUv)
+			features.nStaticIndex = 3;
+		else
+			features.nStaticIndex = 2;
+	}
+	else
+	{
+		features.nStaticIndex = bDetailUv ? 1 : 0;
+	}
+
 	if (bDetailLayers)
 	{
 		features.nDetailA = nDetailMarker / 3;
 		features.nDetailB = nDetailMarker % 3;
 	}
 	features.nEnv = nEnv;
+	features.bBump = bHasBump;
+	features.bSpec = bHasSpec;
 	features.bAlphaTest = (R2LookParam<uint32>(pParams, LMG_FLAGS) & MATERIAL_FLAG_ALPHATEST) != 0;
 	features.bPack = bPack;
+	features.bDetailSingle = bDetailSingle;
+	features.bEmissive = bEmissiveMarker;
+	features.bMaskL2Static7 = (features.nStaticIndex == 7 && bMaskL2);
+	features.nWater = bHasSpec ? nWater : 0;
 	features.bArray = bArrayStatic;
 	return 0;
 }
@@ -301,19 +399,25 @@ int64 LightmappedGeneric::CShader::SelectStaticCombos(CShader* const thisptr, vo
 
 	// Preserve the native family input and dynamic-combo ABI. Shading terms
 	// and source text belong to the selected addon, not this adapter.
-	char szVariant[64];
-	char szMacros[256];
-	char szDetailName[8] = "";
-	char szDetailMacros[64] = "";
+	char szVariant[96];
+	char szMacros[384];
+	char szDetailName[16] = "";
+	char szDetailMacros[96] = "";
 	if (features.nDetailA >= 0)
 	{
 		snprintf(szDetailName, sizeof(szDetailName), "d%d%d", features.nDetailA, features.nDetailB);
 		snprintf(szDetailMacros, sizeof(szDetailMacros), "R2_DETAIL=1;R2_DETAIL_A=%d;R2_DETAIL_B=%d;", features.nDetailA, features.nDetailB);
 	}
-	snprintf(szVariant, sizeof(szVariant), "lmg_e%da%dp%ds%d%s", features.nEnv, features.bAlphaTest ? 1 : 0, features.bPack ? 1 : 0,
-		features.bArray ? 1 : 0, szDetailName);
-	snprintf(szMacros, sizeof(szMacros), "R2_ENV=%d;R2_ATEST=%d;%s%s%s", features.nEnv, features.bAlphaTest ? 1 : 0,
-		features.bPack ? "R2_T_PACK=1;" : "", features.bArray ? "R2_ARR=1;" : "", szDetailMacros);
+	snprintf(szVariant, sizeof(szVariant), "lmg_e%da%dp%ds%db%dk%dd%dm%dw%dl%d%s",
+		features.nEnv, features.bAlphaTest ? 1 : 0, features.bPack ? 1 : 0, features.bArray ? 1 : 0,
+		features.bBump ? 1 : 0, features.bSpec ? 1 : 0, features.bDetailSingle ? 1 : 0,
+		features.bEmissive ? 1 : 0, features.nWater, features.bMaskL2Static7 ? 1 : 0, szDetailName);
+	snprintf(szMacros, sizeof(szMacros), "R2_ENV=%d;R2_ATEST=%d;R2_BUMP=%d;R2_SPEC=%d;%s%s%s%s%s%s%s",
+		features.nEnv, features.bAlphaTest ? 1 : 0, features.bBump ? 1 : 0, features.bSpec ? 1 : 0,
+		features.bPack ? "R2_T_PACK=1;" : "", features.bArray ? "R2_ARR=1;" : "",
+		features.bDetailSingle ? "R2_DETAIL_SINGLE=1;" : "", features.bEmissive ? "R2_EMISSIVE=1;" : "",
+		features.nWater == 2 ? "R2_WATER=2;" : (features.nWater == 1 ? "R2_WATER=1;" : ""),
+		features.bMaskL2Static7 ? "R2_MASK_L2_S7=1;" : "", szDetailMacros);
 	const std::string svMacros = std::string(szMacros) + pPack->svWorldDefines;
 	std::string svPixelName;
 	if (!ShaderPacks_EnsureVariant("world", szVariant, svMacros.c_str(), svPixelName))
@@ -322,7 +426,6 @@ int64 LightmappedGeneric::CShader::SelectStaticCombos(CShader* const thisptr, vo
 			Warning(eDLL_T::MS, "Shader pack '%s': world program failed; native shader retained\n", pPack->svId.c_str());
 		return nResult;
 	}
-
 	R2LookComboOut<const char*>(pComboOut, COMBO_OUT_PIXEL_SHADER_NAME) = R2LookShaderOverride_StableName(svPixelName);
 	R2LookComboOut<uint32>(pComboOut, COMBO_OUT_PIXEL_SHADER_INDEX) = static_cast<uint32>(features.nStaticIndex) * LMG_UBER_DYNAMIC_COMBOS;
 	if (s_nLmgApplied.fetch_add(1, std::memory_order_relaxed) == 0)
@@ -336,7 +439,7 @@ DECLARE_HOOK(LightmappedGeneric_SelectStaticCombos, "materialsystem_dx11.dll + 0
 
 //-----------------------------------------------------------------------------
 // Purpose: 0 when a VertexLitGeneric snapshot (R1-layout static id) is one the
-//          replica reproduces exactly
+//          replica handles
 //-----------------------------------------------------------------------------
 static int R2LookShaderOverride_VlgEligible(const unsigned char* const pParams, void* const pComboOut)
 {
@@ -347,19 +450,18 @@ static int R2LookShaderOverride_VlgEligible(const unsigned char* const pParams, 
 
 	const uint32 nStock = R2LookComboOut<uint32>(pComboOut, COMBO_OUT_PIXEL_SHADER_INDEX) / VLG_STOCK_DYNAMIC_COMBOS;
 	const uint32 nPlain = nStock & ~(VLG_ARRAY_BIT | VLG_DITHER_BIT);
-	if (nPlain != VLG_STATIC_PLAIN && nPlain != VLG_STATIC_SELFILLUM && nPlain != VLG_STATIC_ALPHATEST_ENV)
+	if ((nPlain & ~VLG_ALLOWED_FEATURE_MASK) != VLG_BASE_STATIC)
 		return 2;
 	if ((nStock & VLG_DITHER_BIT) && !(nStock & VLG_ARRAY_BIT))
 		return 2;
 
-	// Vertex statics 0..3 differ only in vertex colour / alpha; 0 and 2 have matching output signatures.
-	if (R2LookComboOut<uint32>(pComboOut, COMBO_OUT_VERTEX_SHADER_INDEX) / VLG_VERTEX_STATIC_STRIDE > VLG_MAX_VERTEX_STATIC)
+	// Vertex statics 0..3 (plain/vc/va) and 4..7 (+ detail UV in TEXCOORD0.zw).
+	const uint32 nVertStatic = R2LookComboOut<uint32>(pComboOut, COMBO_OUT_VERTEX_SHADER_INDEX) / VLG_VERTEX_STATIC_STRIDE;
+	if (nVertStatic > VLG_MAX_VERTEX_STATIC)
 		return 3;
-	if (!R2LookParamSet(pParams, VLG_BASETEXTURE) || !R2LookParamSet(pParams, VLG_ENVMAP) || !R2LookParamSet(pParams, VLG_BUMPMAP)
-		|| !R2LookParamSet(pParams, VLG_REFLECTIONTINT))
-	{
+
+	if (!R2LookParamSet(pParams, VLG_BASETEXTURE))
 		return 4;
-	}
 	if ((R2LookParam<uint32>(pParams, VLG_FLAGS2) & VLG_FLAGS2_REJECT) || R2LookParamSet(pParams, VLG_LIGHTWARP))
 		return 5;
 	for (const size_t nOffset : VLG_REJECT_TEXTURES)
@@ -367,12 +469,15 @@ static int R2LookShaderOverride_VlgEligible(const unsigned char* const pParams, 
 		if (R2LookParamSet(pParams, nOffset))
 			return 5;
 	}
-	if ((R2LookParamSet(pParams, VLG_DETAIL) && R2LookParam<uint32>(pParams, VLG_DETAIL_MODE))
-		|| (R2LookParamSet(pParams, VLG_DETAIL2) && R2LookParam<uint32>(pParams, VLG_DETAIL2_MODE)))
-	{
+
+	const bool bDetail1 = R2LookParamSet(pParams, VLG_DETAIL) && R2LookParam<uint32>(pParams, VLG_DETAIL_MODE) != 0;
+	const bool bDetail2 = R2LookParamSet(pParams, VLG_DETAIL2) && R2LookParam<uint32>(pParams, VLG_DETAIL2_MODE) != 0;
+	if (bDetail2 || (bDetail1 && R2LookParam<uint32>(pParams, VLG_DETAIL_MODE) != 1))
 		return 6;
-	}
-	if (nPlain == VLG_STATIC_SELFILLUM && !R2LookParamSet(pParams, VLG_SELFILLUMMASK))
+	if (bDetail1 != ((nPlain & VLG_DETAIL_BIT) != 0) || bDetail1 != (nVertStatic >= 4))
+		return 6;
+
+	if ((nPlain & VLG_SELFILLUM_BIT) && !R2LookParamSet(pParams, VLG_SELFILLUMMASK))
 		return 7;
 	return 0;
 }
@@ -397,12 +502,30 @@ static void R2LookShaderOverride_VertexLitGeneric(void* const pParams, void* con
 
 	const uint32 nStock = R2LookComboOut<uint32>(pComboOut, COMBO_OUT_PIXEL_SHADER_INDEX) / VLG_STOCK_DYNAMIC_COMBOS;
 	const uint32 nPlain = nStock & ~(VLG_ARRAY_BIT | VLG_DITHER_BIT);
-	char szVariant[48];
-	char szMacros[128];
-	snprintf(szVariant, sizeof(szVariant), "vlg_s%u", nStock);
-	snprintf(szMacros, sizeof(szMacros), "R2_SELFILLUM=%d;R2_ATEST=%d;R2_ARR=%d;R2_DITHER=%d;",
-		nPlain == VLG_STATIC_SELFILLUM ? 1 : 0, nPlain == VLG_STATIC_ALPHATEST_ENV ? 1 : 0,
-		(nStock & VLG_ARRAY_BIT) ? 1 : 0, (nStock & VLG_DITHER_BIT) ? 1 : 0);
+	const bool bEnv = (nPlain & VLG_ENV_BIT) != 0;
+	const bool bBump = (nPlain & VLG_BUMP_BIT) != 0;
+	const bool bSpec = (nPlain & VLG_SPEC_BIT) != 0;
+	const bool bDet = (nPlain & VLG_DETAIL_BIT) != 0;
+	const bool bSelfIllum = (nPlain & VLG_SELFILLUM_BIT) != 0;
+	const bool bAlphaTest = (nPlain & VLG_ALPHATEST_BIT) != 0;
+	const bool bVcol = (nPlain & VLG_VCOL_TINT_BIT) != 0;
+	const int nTreeSway = R2LookParam<int>(pBlock, VLG_TREESWAY);
+	const int nWater = (bSpec && nTreeSway == R2_WATER_DEPTH_MARKER) ? 2 : ((bSpec && nTreeSway == R2_WATER_OPAQUE_MARKER) ? 1 : 0);
+	const bool bPack = pPack->bPackedMaterials && bDet && (nTreeSway == LMG_PACK_MARKER || nTreeSway == VLG_FOLIAGE_PACK_MARKER);
+	const bool bRealDet = bDet && !bPack;
+	const bool bFoliage = (nTreeSway == VLG_FOLIAGE_MARKER || nTreeSway == VLG_FOLIAGE_PACK_MARKER) && nWater == 0;
+
+	char szVariant[96];
+	char szMacros[300];
+	snprintf(szVariant, sizeof(szVariant), "vlg_s%u_w%df%dp%d", nStock, nWater, bFoliage ? 1 : 0, bPack ? 1 : 0);
+	snprintf(szMacros, sizeof(szMacros),
+		"R2_ENV=%d;R2_BUMP=%d;R2_SPEC=%d;R2_DET=%d;R2_VCOL=%d;R2_SELFILLUM=%d;R2_ATEST=%d;R2_ARR=%d;R2_DITHER=%d;%s%s%s",
+		bEnv ? 1 : 0, bBump ? 1 : 0, bSpec ? 1 : 0, bRealDet ? 1 : 0, bVcol ? 1 : 0,
+		bSelfIllum ? 1 : 0, bAlphaTest ? 1 : 0,
+		(nStock & VLG_ARRAY_BIT) ? 1 : 0, (nStock & VLG_DITHER_BIT) ? 1 : 0,
+		bPack ? "R2_T_PACK=1;" : "",
+		nWater == 2 ? "R2_WATER=2;" : (nWater == 1 ? "R2_WATER=1;" : ""),
+		bFoliage ? "R2_FOLIAGE=1;" : "");
 	const std::string svMacros = std::string(szMacros) + pPack->svModelDefines;
 	std::string svPixelName;
 	if (!ShaderPacks_EnsureVariant("models", szVariant, svMacros.c_str(), svPixelName))
@@ -417,6 +540,37 @@ static void R2LookShaderOverride_VertexLitGeneric(void* const pParams, void* con
 	if (s_nVlgApplied.fetch_add(1, std::memory_order_relaxed) == 0)
 		Msg(eDLL_T::MS, "Shader pack '%s': model program active (%s)\n", pPack->svId.c_str(), svPixelName.c_str());
 }
+
+//-----------------------------------------------------------------------------
+// Purpose: draw-time hooks on LightmappedGeneric::Draw (0x7C1E0) and
+//          VertexLitGeneric::Draw (0x84650) that snapshot scene depth to PS t30
+//          only when a depth-blend water material ($treesway 7731) draws
+//-----------------------------------------------------------------------------
+DECLARE_HOOK(LightmappedGeneric_DrawWaterDepth,
+	"materialsystem_dx11.dll + 0x7C1E0 : 48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 48 8B 05 62 07 13 00 48 8D",
+	[](auto& hook, void* pThis, void* pArg2, void* pParams, void* pInstance) -> uint32
+{
+	if (pParams && ShaderPacks_GetActive())
+	{
+		const unsigned char* const pBlock = *static_cast<const unsigned char* const*>(pParams);
+		if (pBlock && R2LookShaderOverride_IsDepthWaterMarker(R2LookParam<int>(pBlock, LMG_TREESWAY)))
+			R2LookWaterDepth_PrepareForDraw(ShaderDevice_GetImmediateContext());
+	}
+	return hook.Original(pThis, pArg2, pParams, pInstance);
+}, [] { return !IsDedicated(); });
+
+DECLARE_HOOK(VertexLitGeneric_DrawWaterDepth,
+	"materialsystem_dx11.dll + 0x84650 : 48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 20 57 41 54 41 55 41 56 41 57",
+	[](auto& hook, void* pThis, void* pArg2, void* pParams, void* pInstance) -> uint32
+{
+	if (pParams && ShaderPacks_GetActive())
+	{
+		const unsigned char* const pBlock = *static_cast<const unsigned char* const*>(pParams);
+		if (pBlock && R2LookShaderOverride_IsDepthWaterMarker(R2LookParam<int>(pBlock, VLG_TREESWAY)))
+			R2LookWaterDepth_PrepareForDraw(ShaderDevice_GetImmediateContext());
+	}
+	return hook.Original(pThis, pArg2, pParams, pInstance);
+}, [] { return !IsDedicated(); });
 
 int64 UnlitTwoTexture::CShader::SelectStaticCombos(CShader* const thisptr, void* const pParams, void* const pShadowState, void* const pComboOut)
 {

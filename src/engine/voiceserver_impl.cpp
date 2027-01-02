@@ -9,6 +9,7 @@
 #include "engine/server/sv_server.h"
 #include "common/netmessages.h"
 #include "engine/net_chan.h"
+#include "game/shared/voice_gamemgr.h"
 
 static constexpr int LISTEN_MASK_WORD_BITS = 64;
 static constexpr int LISTEN_MASK_WORDS = (MAX_CLIENTS_SDK + LISTEN_MASK_WORD_BITS - 1) / LISTEN_MASK_WORD_BITS;
@@ -33,6 +34,7 @@ void VoiceServer_ClearListenMask(IClient* const pClient)
 		return;
 
 	memset(s_ListenMasks[nSlot], 0, sizeof(s_ListenMasks[nSlot]));
+	VoiceGameMgr_OnListenMaskCleared(static_cast<int>(nSlot));
 }
 
 

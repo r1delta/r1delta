@@ -26,9 +26,9 @@ struct WorldBorderConfig_t
 	bool m_bActive = false;
 	EWorldBorderShape m_Shape = EWorldBorderShape::BOX;
 	float m_flMinX = -31800.0f;
-	float m_flMaxX = 31800.0f;
+	float m_flMaxX = 64500.0f;
 	float m_flMinY = -31800.0f;
-	float m_flMaxY = 31800.0f;
+	float m_flMaxY = 64500.0f;
 	float m_flCenterX = 0.0f;
 	float m_flCenterY = 0.0f;
 	float m_flRadius = 12000.0f;

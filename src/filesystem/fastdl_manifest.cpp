@@ -494,6 +494,26 @@ bool FastDL_ReadReceipt(const std::filesystem::path& addonsDir, const std::strin
 	return outReceipt.m_svAddonId == svAddonId && FastDL_IsValidSha256Hex(outReceipt.m_svSha256);
 }
 
+static bool FastDL_IsReceiptPayloadActive(const std::filesystem::path& addonsDir, const FastDlReceipt_t& receipt)
+{
+	std::error_code ec;
+	const std::filesystem::path installedPath = addonsDir / receipt.m_svInstalledName;
+	if (receipt.m_svFormat == "vpk")
+		return std::filesystem::is_regular_file(installedPath, ec);
+
+	if (!std::filesystem::is_directory(installedPath, ec))
+		return false;
+
+	// An existing '<id>.vpk' shadows '<id>/' in AddonManager_ScanInstalled;
+	// treat a shadowed directory receipt as not cleanly installed so it reinstalls.
+	std::error_code shadowEc;
+	const std::filesystem::path shadowVpk = addonsDir / (receipt.m_svAddonId + ".vpk");
+	if (std::filesystem::is_regular_file(shadowVpk, shadowEc))
+		return false;
+
+	return true;
+}
+
 std::vector<FastDlReceipt_t> FastDL_ScanReceipts(const std::filesystem::path& addonsDir)
 {
 	std::vector<FastDlReceipt_t> vecReceipts;
@@ -521,13 +541,8 @@ std::vector<FastDlReceipt_t> FastDL_ScanReceipts(const std::filesystem::path& ad
 		if (!FastDL_ReadReceipt(addonsDir, svAddonId, receipt))
 			continue;
 
-		// Only report receipts whose installed payload is still present on disk.
-		const std::filesystem::path installedPath = addonsDir / receipt.m_svInstalledName;
-		const bool bExists = receipt.m_svFormat == "vpk"
-			? std::filesystem::is_regular_file(installedPath, fileEc)
-			: std::filesystem::is_directory(installedPath, fileEc);
-
-		if (bExists)
+		// Only report receipts whose installed payload is active and unshadowed.
+		if (FastDL_IsReceiptPayloadActive(addonsDir, receipt))
 			vecReceipts.push_back(std::move(receipt));
 	}
 
@@ -544,13 +559,7 @@ bool FastDL_IsAddonInstalledWithHash(const std::filesystem::path& addonsDir,
 	if (!FastDL_ReadReceipt(addonsDir, svAddonId, receipt))
 		return false;
 
-	std::error_code ec;
-	const std::filesystem::path installedPath = addonsDir / receipt.m_svInstalledName;
-	const bool bExists = receipt.m_svFormat == "vpk"
-		? std::filesystem::is_regular_file(installedPath, ec)
-		: std::filesystem::is_directory(installedPath, ec);
-
-	if (!bExists)
+	if (!FastDL_IsReceiptPayloadActive(addonsDir, receipt))
 		return false;
 
 	if (svExpectedSha256Prefix.empty())

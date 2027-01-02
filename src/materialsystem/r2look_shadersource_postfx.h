@@ -1,25 +1,27 @@
 //=============================================================================//
 //
-// Purpose: Built-in R2/R5 post-processing shader (65-entry display curve +
-//          AMD FidelityFX FSR 1 RCAS sharpening). Used only on converted
+// Purpose: Built-in R2/R5 post-processing shader (optional legacy display curve
+//          + AMD FidelityFX FSR 1 RCAS sharpening). Used only on converted
 //          R2/R5 maps through the built-in shader pack (shaderpacks.cpp).
+//          When r2look_hdr_post handles Frostbite tonemapping + ST.2084 PQ LUT
+//          directly in Engine_Post, flDisplayCurve stays 0.0 to avoid double-curving.
 //
 //=============================================================================//
 #ifndef MATERIALSYSTEM_R2LOOK_SHADERSOURCE_POSTFX_H
 #define MATERIALSYSTEM_R2LOOK_SHADERSOURCE_POSTFX_H
 
 inline constexpr const char s_szPostfxSource[] = R"HLSL(
-// R2-style display curve (65-entry lookup) and RCAS sharpening.
-// Curve values migrated unchanged from the former embedded shader.
+// Optional legacy R2 display curve (65-entry lookup, off by default when native
+// HDR Engine_Post Frostbite tonemapping is active) and AMD FidelityFX FSR 1 RCAS
+// sharpening.
 // Resources (screenspace_general convention): t0 = $basetexture = _rt_FullFrameFB holding the final image (1:1 texels, read
 // with Load), b0 = the 20 floats $c0_x .. $c4_w:
 //   c0.x  sharpen amount 0..1 (RCAS lobe scale, 0 = no sharpening)
 //   c0.y  sharpen denoise 0..1 (scale of RCAS's noise attenuation, 0.5 = AMD's FSR_RCAS_DENOISE)
 //   c0.z  sharpen width in pixels (tap spacing, rounded, >= 1)
 //   c0.w  source encoding: < 0.5 the texture holds display-encoded values, >= 0.5 it holds linear values (sRGB view)
-//   c1.x  display curve strength 0..1 (0 = identity)
+//   c1.x  display curve strength 0..1 (0 = identity; keep 0 when r2port_hdr_post is active to prevent double-curving)
 //   c1.y  view width in pixels, c1.z view height in pixels (taps clamp to this rectangle)
-// RCAS follows AMD FidelityFX FSR 1 (ffx_fsr1.h v1.20210629, MIT licence): 5-tap cross, luma-proxy noise detector,
 // per-channel clip-free lobe, limit 0.25 - 1/16, output (lobe*(n+e+w+s)+m)/(4*lobe+1). It runs after the curve.
 // Akabenko (https://github.com/Akabenko) gave hints on the sharpening filter (credited in docs/r2port.md and README.md); the code here is original.
 //
@@ -102,14 +104,16 @@ float4 PSMain(float4 sv : SV_Position) : SV_Target
     Src.GetDimensions(tw, th);
     const int2 maxp = min(int2(int(c[1].y + 0.5) - 1, int(c[1].z + 0.5) - 1), int2(int(tw) - 1, int(th) - 1));
     const int2 sp = int2(sv.xy);
-    const bool useCurve = c[1].x > 0.0;
+    const bool useCurve = c[1].x > 1e-4;
     const float amount = saturate(c[0].x);
 
     const float4 src = Src.Load(int3(clamp(sp, int2(0, 0), maxp), 0));
+    if (!useCurve && amount <= 0.0)
+        return src;
+
     const float3 e = useCurve ? Curve(ToEncoded(src.rgb)) : ToEncoded(src.rgb);
     if (amount <= 0.0)
         return float4(FromEncoded(e), src.a);
-
     const int step = max(1, int(c[0].z + 0.5));
     const float3 b = Fetch(sp + int2(0, -step), maxp, useCurve);
     const float3 d = Fetch(sp + int2(-step, 0), maxp, useCurve);
